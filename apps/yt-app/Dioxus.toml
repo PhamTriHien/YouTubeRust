@@ -1,0 +1,17 @@
+[application]
+name = "YouTubeRust"
+
+[bundle]
+identifier = "dev.youtuberust.app"
+publisher = "YouTubeRust"
+
+[bundle.android]
+package = "dev.youtuberust.app"
+permissions = [
+    "android.permission.INTERNET",
+    "android.permission.ACCESS_NETWORK_STATE",
+    "android.permission.WAKE_LOCK",
+    "android.permission.FOREGROUND_SERVICE",
+    "android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK",
+    "android.permission.POST_NOTIFICATIONS",
+]

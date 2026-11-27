@@ -1,0 +1,473 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v0.1.0)"
+        required: false
+        default: "v0.1.0"
+
+permissions:
+  contents: write
+  id-token: write
+  attestations: write
+
+jobs:
+  prepare:
+    name: Resolve Release Tag
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+    steps:
+      - id: meta
+        shell: bash
+        run: |
+          if [[ "${{ github.ref_type }}" == "tag" ]]; then
+            TAG="${{ github.ref_name }}"
+          else
+            TAG="${{ inputs.tag || 'v0.1.0' }}"
+          fi
+          VERSION="${TAG#v}"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+
+  build-windows:
+    name: Build Windows (x86_64)
+    needs: prepare
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build Windows Release Binary
+        run: cargo build --release --bin yt-app -p yt-app
+      - name: Stage & Optional Authenticode Sign
+        shell: pwsh
+        env:
+          PFX_B64: ${{ secrets.WINDOWS_CERT_PFX_BASE64 }}
+          PFX_PASS: ${{ secrets.WINDOWS_CERT_PASSWORD }}
+          RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force -Path dist, upload | Out-Null
+          Copy-Item target\release\yt-app.exe dist\YouTubeRust.exe
+          Copy-Item LICENSE dist\LICENSE.txt
+
+          if (-not [string]::IsNullOrWhiteSpace($env:PFX_B64) -and -not [string]::IsNullOrWhiteSpace($env:PFX_PASS)) {
+            $pfx = Join-Path $env:RUNNER_TEMP "cert.pfx"
+            [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:PFX_B64.Trim()))
+            $signtool = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\signtool.exe" |
+              Sort-Object FullName -Descending |
+              Select-Object -First 1 -ExpandProperty FullName
+            if (-not $signtool) {
+              throw "signtool.exe not found"
+            }
+            & $signtool sign /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 /f $pfx /p $env:PFX_PASS dist\YouTubeRust.exe
+            Remove-Item $pfx -Force -ErrorAction SilentlyContinue
+          }
+
+          $zipName = "YouTubeRust-$($env:RELEASE_TAG)-windows-x86_64.zip"
+          Compress-Archive -Path dist\* -DestinationPath (Join-Path upload $zipName) -Force
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-x86_64
+          path: upload/*
+          if-no-files-found: error
+
+  build-linux:
+    name: Build Linux (x86_64 tar.gz & deb)
+    needs: prepare
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            libgtk-3-dev \
+            libayatana-appindicator3-dev \
+            libxdo-dev \
+            libsoup-3.0-dev \
+            libjavascriptcoregtk-4.1-dev \
+            libssl-dev \
+            pkg-config
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build Linux Release Binary
+        run: cargo build --release --bin yt-app -p yt-app
+      - name: Package .tar.gz and .deb
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
+          PKG_VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+          mkdir -p staging upload
+
+          python3 - <<'PY'
+          import struct, zlib
+
+          def write_png(path, size):
+              rows = []
+              cx, cy = size * 0.5, size * 0.5
+              left, right = size * 0.0625, size * 0.9375
+              top, bottom = size * 0.1875, size * 0.8125
+              radius = size * 0.15625
+              inner_l, inner_r = left + radius, right - radius
+              inner_t, inner_b = top + radius, bottom - radius
+              tri_l, tri_r = cx - size * 0.10, cx + size * 0.16
+              for y in range(size):
+                  row = bytearray([0])
+                  fy = y + 0.5
+                  for x in range(size):
+                      fx = x + 0.5
+                      if fx < left or fx > right or fy < top or fy > bottom:
+                          row.extend((0, 0, 0, 0))
+                          continue
+                      dx = inner_l - fx if fx < inner_l else (fx - inner_r if fx > inner_r else 0.0)
+                      dy = inner_t - fy if fy < inner_t else (fy - inner_b if fy > inner_b else 0.0)
+                      if dx * dx + dy * dy > radius * radius:
+                          row.extend((0, 0, 0, 0))
+                          continue
+                      if tri_l <= fx <= tri_r and abs(fy - cy) <= (tri_r - fx) * 0.57:
+                          row.extend((255, 255, 255, 255))
+                      else:
+                          row.extend((230, 24, 35, 255))
+                  rows.append(bytes(row))
+              raw = b"".join(rows)
+              def chunk(tag, data):
+                  return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xffffffff)
+              ihdr = struct.pack(">IIBBBBB", size, size, 8, 6, 0, 0, 0)
+              with open(path, "wb") as f:
+                  f.write(b"\x89PNG\r\n\x1a\n")
+                  f.write(chunk(b"IHDR", ihdr))
+                  f.write(chunk(b"IDAT", zlib.compress(raw, 9)))
+                  f.write(chunk(b"IEND", b""))
+
+          write_png("staging/youtuberust.png", 256)
+          PY
+
+          cat > staging/youtuberust.desktop <<'EOF'
+          [Desktop Entry]
+          Type=Application
+          Name=YouTubeRust
+          Comment=Cross-platform YouTube client
+          Exec=youtuberust
+          Icon=youtuberust
+          Terminal=false
+          Categories=AudioVideo;Video;Network;
+          EOF
+
+          cp target/release/yt-app staging/youtuberust
+          chmod 0755 staging/youtuberust
+          cp LICENSE staging/LICENSE
+          tar -C staging -czf "upload/YouTubeRust-${RELEASE_TAG}-linux-x86_64.tar.gz" youtuberust youtuberust.desktop youtuberust.png LICENSE
+
+          DEB_ROOT="deb-pkg"
+          mkdir -p "${DEB_ROOT}/DEBIAN" \
+                   "${DEB_ROOT}/usr/bin" \
+                   "${DEB_ROOT}/usr/share/applications" \
+                   "${DEB_ROOT}/usr/share/icons/hicolor/256x256/apps"
+          install -m 0755 target/release/yt-app "${DEB_ROOT}/usr/bin/youtuberust"
+          install -m 0644 staging/youtuberust.desktop "${DEB_ROOT}/usr/share/applications/youtuberust.desktop"
+          install -m 0644 staging/youtuberust.png "${DEB_ROOT}/usr/share/icons/hicolor/256x256/apps/youtuberust.png"
+          INSTALLED_KB=$(du -sk "${DEB_ROOT}/usr" | cut -f1)
+          cat > "${DEB_ROOT}/DEBIAN/control" <<EOF
+          Package: youtuberust
+          Version: ${PKG_VERSION}
+          Section: video
+          Priority: optional
+          Architecture: amd64
+          Installed-Size: ${INSTALLED_KB}
+          Maintainer: PhamTriHien <phamtrihien01@gmail.com>
+          Depends: libwebkit2gtk-4.1-0, libgtk-3-0, libayatana-appindicator3-1
+          Homepage: https://github.com/PhamTriHien/YouTubeRust
+          Description: Cross-platform YouTube client written in Rust
+          EOF
+          chmod 0755 "${DEB_ROOT}/DEBIAN"
+          dpkg-deb --build "${DEB_ROOT}" "upload/YouTubeRust-${RELEASE_TAG}-linux-x86_64.deb"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-x86_64
+          path: upload/*
+          if-no-files-found: error
+
+  build-macos:
+    name: Build macOS (${{ matrix.arch }})
+    needs: prepare
+    runs-on: macos-14
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: arm64
+            target: aarch64-apple-darwin
+          - arch: x86_64
+            target: x86_64-apple-darwin
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+      - name: Build macOS Release Binary
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "11.0"
+        run: cargo build --release --bin yt-app -p yt-app --target ${{ matrix.target }}
+      - name: Bundle .app, Sign & Create .dmg
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
+          PKG_VERSION: ${{ needs.prepare.outputs.version }}
+          MACOS_ARCH: ${{ matrix.arch }}
+          RUST_TARGET: ${{ matrix.target }}
+          MACOS_CERT_P12_BASE64: ${{ secrets.MACOS_CERT_P12_BASE64 }}
+          MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+          MACOS_SIGN_IDENTITY: ${{ secrets.MACOS_SIGN_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          set -euo pipefail
+          APP="dmg-staging/YouTubeRust.app"
+          mkdir -p "${APP}/Contents/MacOS" "${APP}/Contents/Resources" AppIcon.iconset upload
+
+          cp "target/${RUST_TARGET}/release/yt-app" "${APP}/Contents/MacOS/YouTubeRust"
+          chmod 0755 "${APP}/Contents/MacOS/YouTubeRust"
+
+          python3 - <<'PY'
+          import struct, zlib
+
+          def write_png(path, size):
+              rows = []
+              cx, cy = size * 0.5, size * 0.5
+              left, right = size * 0.0625, size * 0.9375
+              top, bottom = size * 0.1875, size * 0.8125
+              radius = size * 0.15625
+              inner_l, inner_r = left + radius, right - radius
+              inner_t, inner_b = top + radius, bottom - radius
+              tri_l, tri_r = cx - size * 0.10, cx + size * 0.16
+              for y in range(size):
+                  row = bytearray([0])
+                  fy = y + 0.5
+                  for x in range(size):
+                      fx = x + 0.5
+                      if fx < left or fx > right or fy < top or fy > bottom:
+                          row.extend((0, 0, 0, 0))
+                          continue
+                      dx = inner_l - fx if fx < inner_l else (fx - inner_r if fx > inner_r else 0.0)
+                      dy = inner_t - fy if fy < inner_t else (fy - inner_b if fy > inner_b else 0.0)
+                      if dx * dx + dy * dy > radius * radius:
+                          row.extend((0, 0, 0, 0))
+                          continue
+                      if tri_l <= fx <= tri_r and abs(fy - cy) <= (tri_r - fx) * 0.57:
+                          row.extend((255, 255, 255, 255))
+                      else:
+                          row.extend((230, 24, 35, 255))
+                  rows.append(bytes(row))
+              raw = b"".join(rows)
+              def chunk(tag, data):
+                  return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xffffffff)
+              ihdr = struct.pack(">IIBBBBB", size, size, 8, 6, 0, 0, 0)
+              with open(path, "wb") as f:
+                  f.write(b"\x89PNG\r\n\x1a\n")
+                  f.write(chunk(b"IHDR", ihdr))
+                  f.write(chunk(b"IDAT", zlib.compress(raw, 9)))
+                  f.write(chunk(b"IEND", b""))
+
+          specs = [
+              ("icon_16x16.png", 16),
+              ("icon_16x16@2x.png", 32),
+              ("icon_32x32.png", 32),
+              ("icon_32x32@2x.png", 64),
+              ("icon_128x128.png", 128),
+              ("icon_128x128@2x.png", 256),
+              ("icon_256x256.png", 256),
+              ("icon_256x256@2x.png", 512),
+              ("icon_512x512.png", 512),
+          ]
+          for name, sz in specs:
+              write_png(f"AppIcon.iconset/{name}", sz)
+          PY
+
+          iconutil -c icns AppIcon.iconset -o "${APP}/Contents/Resources/AppIcon.icns"
+
+          cat > "${APP}/Contents/Info.plist" <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleDevelopmentRegion</key>
+            <string>en</string>
+            <key>CFBundleExecutable</key>
+            <string>YouTubeRust</string>
+            <key>CFBundleIconFile</key>
+            <string>AppIcon</string>
+            <key>CFBundleIdentifier</key>
+            <string>dev.youtuberust.app</string>
+            <key>CFBundleInfoDictionaryVersion</key>
+            <string>6.0</string>
+            <key>CFBundleName</key>
+            <string>YouTubeRust</string>
+            <key>CFBundlePackageType</key>
+            <string>APPL</string>
+            <key>CFBundleShortVersionString</key>
+            <string>${PKG_VERSION}</string>
+            <key>CFBundleVersion</key>
+            <string>${PKG_VERSION}</string>
+            <key>LSMinimumSystemVersion</key>
+            <string>11.0</string>
+            <key>NSHighResolutionCapable</key>
+            <true/>
+          </dict>
+          </plist>
+          EOF
+
+          if [ -n "${MACOS_CERT_P12_BASE64:-}" ] && [ -n "${MACOS_SIGN_IDENTITY:-}" ]; then
+            KEYCHAIN="${RUNNER_TEMP}/signing.keychain-db"
+            P12_FILE="${RUNNER_TEMP}/cert.p12"
+            printf '%s' "${MACOS_CERT_P12_BASE64}" | base64 --decode > "${P12_FILE}"
+            security create-keychain -p "temp-keychain-pass" "${KEYCHAIN}"
+            security set-keychain-settings -lut 21600 "${KEYCHAIN}"
+            security unlock-keychain -p "temp-keychain-pass" "${KEYCHAIN}"
+            security import "${P12_FILE}" -k "${KEYCHAIN}" -P "${MACOS_CERT_PASSWORD:-}" -T /usr/bin/codesign
+            security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "temp-keychain-pass" "${KEYCHAIN}"
+            security list-keychains -d user -s "${KEYCHAIN}" login.keychain
+            codesign --force --deep --options runtime --timestamp --sign "${MACOS_SIGN_IDENTITY}" "${APP}"
+            rm -f "${P12_FILE}"
+          else
+            codesign --force --deep --sign - "${APP}"
+          fi
+
+          ln -s /Applications dmg-staging/Applications
+          DMG_PATH="upload/YouTubeRust-${RELEASE_TAG}-macos-${MACOS_ARCH}.dmg"
+          hdiutil create -volname "YouTubeRust" -srcfolder dmg-staging -ov -format UDZO "${DMG_PATH}"
+
+          if [ -n "${MACOS_CERT_P12_BASE64:-}" ] && [ -n "${APPLE_ID:-}" ] && [ -n "${APPLE_APP_PASSWORD:-}" ] && [ -n "${APPLE_TEAM_ID:-}" ]; then
+            xcrun notarytool submit "${DMG_PATH}" --apple-id "${APPLE_ID}" --password "${APPLE_APP_PASSWORD}" --team-id "${APPLE_TEAM_ID}" --wait
+            xcrun stapler staple "${DMG_PATH}"
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-${{ matrix.arch }}
+          path: upload/*
+          if-no-files-found: error
+
+  build-android:
+    name: Build Android (ARM64 APK)
+    needs: prepare
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.12.1"
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: aarch64-linux-android
+      - name: Build Android ARM64 Native Library
+        shell: bash
+        run: |
+          set -euo pipefail
+          NDK_HOME="${ANDROID_NDK_LATEST_HOME:-}"
+          if [ -z "$NDK_HOME" ] || [ ! -d "$NDK_HOME" ]; then
+            NDK_HOME="$(ls -d "${ANDROID_HOME}"/ndk/* | sort -V | tail -n1)"
+          fi
+          TOOLCHAIN="$NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          export CC_aarch64_linux_android="$TOOLCHAIN/aarch64-linux-android26-clang"
+          export CXX_aarch64_linux_android="$TOOLCHAIN/aarch64-linux-android26-clang++"
+          export AR_aarch64_linux_android="$TOOLCHAIN/llvm-ar"
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$TOOLCHAIN/aarch64-linux-android26-clang"
+
+          cargo build --release --lib --target aarch64-linux-android --no-default-features --features mobile -p yt-app
+          mkdir -p android/app/src/main/jniLibs/arm64-v8a
+          cp target/aarch64-linux-android/release/libyt_app.so android/app/src/main/jniLibs/arm64-v8a/libyt_app.so
+      - name: Build & Verify Signed Release APK
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [ -z "${ANDROID_KEYSTORE_BASE64:-}" ]; then
+            echo "ANDROID_KEYSTORE_BASE64 secret is required for release APK signing" >&2
+            exit 1
+          fi
+          KS_FILE="${RUNNER_TEMP}/release.jks"
+          printf '%s' "${ANDROID_KEYSTORE_BASE64}" | base64 --decode > "${KS_FILE}"
+          export ANDROID_KEYSTORE_PATH="${KS_FILE}"
+
+          gradle -p android assembleRelease --no-daemon
+
+          APK_IN="android/app/build/outputs/apk/release/app-release.apk"
+          BUILD_TOOLS="$(ls -d "${ANDROID_HOME}"/build-tools/* | sort -V | tail -n1)"
+          "${BUILD_TOOLS}/apksigner" verify --verbose "${APK_IN}"
+
+          mkdir -p upload
+          cp "${APK_IN}" "upload/YouTubeRust-${RELEASE_TAG}-android-arm64.apk"
+          rm -f "${KS_FILE}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: android-arm64
+          path: upload/*
+          if-no-files-found: error
+
+  publish-release:
+    name: Publish GitHub Release & Attestations
+    needs: [prepare, build-windows, build-linux, build-macos, build-android]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+      - name: Generate SHA-256 Checksums
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd release-assets
+          rm -f SHA256SUMS.txt
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+      - name: Attest Build Provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: "release-assets/*"
+      - name: Publish Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.prepare.outputs.tag }}
+          name: YouTubeRust ${{ needs.prepare.outputs.tag }}
+          generate_release_notes: true
+          files: release-assets/*
+          body: |
+            ## Downloads & Verification
+
+            - **Windows (`x86_64`)**: `YouTubeRust-${{ needs.prepare.outputs.tag }}-windows-x86_64.zip`
+            - **Linux (`x86_64`)**: `YouTubeRust-${{ needs.prepare.outputs.tag }}-linux-x86_64.deb` / `.tar.gz`
+            - **macOS (`arm64` / `x86_64`)**: `YouTubeRust-${{ needs.prepare.outputs.tag }}-macos-arm64.dmg` / `x86_64.dmg`
+            - **Android (`arm64-v8a`)**: `YouTubeRust-${{ needs.prepare.outputs.tag }}-android-arm64.apk` (signed with release keystore, v2/v3 APK Signature Scheme)
+
+            Verify file integrity using `SHA256SUMS.txt` or GitHub SLSA Build Provenance attestations:
+
+            ```bash
+            gh attestation verify <downloaded-file> -R PhamTriHien/YouTubeRust
+            ```

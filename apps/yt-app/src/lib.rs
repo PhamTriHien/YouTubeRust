@@ -1,0 +1,570 @@
+#[cfg(target_os = "android")]
+pub mod android;
+pub mod i18n;
+pub mod state;
+pub mod ui;
+
+use dioxus::prelude::*;
+use state::{ActiveMedia, AppContext, AuthState, NavState, PlayerState, Route};
+use std::path::PathBuf;
+use std::sync::Arc;
+use tracing_subscriber::EnvFilter;
+use yt_core::YtClient;
+use yt_proxy::StreamProxy;
+use yt_services::ServicesClient;
+use yt_store::downloads::DownloadManager;
+use yt_store::{Store, settings_to_client_config};
+
+static HLS_MIN_JS: &[u8] = include_bytes!("../assets/hls.min.js");
+static STYLE_CSS: &str = include_str!("../assets/style.css");
+
+#[cfg(feature = "desktop")]
+const DESKTOP_FAVICON_HEAD: &str = r#"<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect x='2' y='6' width='28' height='20' rx='5' fill='%23e61823'/%3E%3Cpath d='M13 11l9 5-9 5z' fill='%23fff'/%3E%3C/svg%3E">"#;
+
+#[cfg(all(feature = "desktop", target_os = "windows"))]
+mod win_glass {
+    use std::ffi::c_void;
+
+    const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
+    const DWMWA_SYSTEMBACKDROP_TYPE: u32 = 38;
+    const DWMSBT_TRANSIENTWINDOW: i32 = 3;
+
+    #[repr(C)]
+    struct Margins {
+        cx_left_width: i32,
+        cx_right_width: i32,
+        cy_top_height: i32,
+        cy_bottom_height: i32,
+    }
+
+    #[link(name = "dwmapi")]
+    unsafe extern "system" {
+        fn DwmExtendFrameIntoClientArea(hwnd: isize, p_mar_inset: *const Margins) -> i32;
+        fn DwmSetWindowAttribute(
+            hwnd: isize,
+            dw_attribute: u32,
+            pv_attribute: *const c_void,
+            cb_attribute: u32,
+        ) -> i32;
+    }
+
+    pub fn apply_acrylic(hwnd: isize, is_light: bool) -> bool {
+        if hwnd == 0 {
+            return false;
+        }
+        let margins = Margins {
+            cx_left_width: -1,
+            cx_right_width: -1,
+            cy_top_height: -1,
+            cy_bottom_height: -1,
+        };
+        let dark_val: i32 = i32::from(!is_light);
+        let backdrop: i32 = DWMSBT_TRANSIENTWINDOW;
+        unsafe {
+            let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_USE_IMMERSIVE_DARK_MODE,
+                (&raw const dark_val).cast::<c_void>(),
+                size_of::<i32>() as u32,
+            );
+            let hr = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_SYSTEMBACKDROP_TYPE,
+                (&raw const backdrop).cast::<c_void>(),
+                size_of::<i32>() as u32,
+            );
+            hr == 0
+        }
+    }
+}
+
+pub fn app_data_dir() -> PathBuf {
+    #[cfg(target_os = "android")]
+    {
+        if let Some(dir) = android::files_dir() {
+            return dir.join("YouTubeRust");
+        }
+        for key in ["ANDROID_APP_DATA_DIR", "FILESDIR", "HOME"] {
+            if let Some(val) = std::env::var_os(key).filter(|v| !v.is_empty()) {
+                let base = PathBuf::from(val);
+                if base.is_dir() {
+                    return base.join("YouTubeRust");
+                }
+            }
+        }
+        std::env::temp_dir().join("YouTubeRust")
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        Store::default_desktop_dir()
+    }
+}
+
+#[cfg(feature = "desktop")]
+fn build_app_icon_rgba() -> Vec<u8> {
+    let w = 32usize;
+    let h = 32usize;
+    let mut rgba = vec![0u8; w * h * 4];
+    for y in 0..h {
+        for x in 0..w {
+            let idx = (y * w + x) * 4;
+            let in_rect = (2..30).contains(&x) && (6..26).contains(&y);
+            if !in_rect {
+                continue;
+            }
+            let dx = if x < 7 { 7 - x } else { x.saturating_sub(24) };
+            let dy = if y < 11 { 11 - y } else { y.saturating_sub(20) };
+            if dx * dx + dy * dy > 25 {
+                continue;
+            }
+            let py = y as f32 - 16.0;
+            let px = x as f32;
+            let in_tri = (13.0..=21.0).contains(&px) && py.abs() <= (21.0 - px) * 0.56;
+            if in_tri {
+                rgba[idx] = 255;
+                rgba[idx + 1] = 255;
+                rgba[idx + 2] = 255;
+                rgba[idx + 3] = 255;
+            } else {
+                rgba[idx] = 230;
+                rgba[idx + 1] = 24;
+                rgba[idx + 2] = 35;
+                rgba[idx + 3] = 255;
+            }
+        }
+    }
+    rgba
+}
+
+#[cfg(feature = "desktop")]
+fn build_app_icon() -> Option<dioxus_desktop::tao::window::Icon> {
+    dioxus_desktop::tao::window::Icon::from_rgba(build_app_icon_rgba(), 32, 32).ok()
+}
+
+#[cfg(target_os = "android")]
+#[unsafe(no_mangle)]
+pub extern "C" fn main() {
+    run();
+}
+
+pub fn run() {
+    #[cfg(target_os = "android")]
+    android::install_panic_hook();
+
+    #[cfg(not(target_os = "android"))]
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        let _ = std::env::set_current_dir(dir);
+    }
+
+    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+    let _ = tracing_subscriber::fmt().with_env_filter(filter).try_init();
+
+    let rt = Arc::new(tokio::runtime::Runtime::new().expect("tokio runtime"));
+    let store = Store::open(app_data_dir()).expect("open application store");
+    let settings = store.settings_snapshot();
+    if settings.history_max_days > 0 {
+        let _ = store.prune_history_older_than(settings.history_max_days);
+    }
+    let cfg = settings_to_client_config(&settings);
+    let yt = YtClient::new(cfg).expect("initialize YouTube client");
+    if let Some(saved_auth) = store.auth_session_load() {
+        yt.load_auth_session(saved_auth);
+    }
+    let services = ServicesClient::new(yt.http_client());
+    let downloads = {
+        let _guard = rt.enter();
+        DownloadManager::new(Arc::clone(&store), yt.clone())
+    };
+    let proxy = rt
+        .block_on(StreamProxy::start(yt.http_client(), HLS_MIN_JS))
+        .expect("start local stream proxy");
+
+    let initial_theme = settings.theme.clone();
+    let init_w = settings.window_width.clamp(640, 7680) as f64;
+    let init_h = settings.window_height.clamp(480, 4320) as f64;
+    let init_x = settings.window_x;
+    let init_y = settings.window_y;
+    let init_max = settings.window_maximized;
+    let init_tray = settings.minimize_to_tray;
+    let app_ctx = AppContext {
+        store,
+        yt,
+        proxy,
+        services,
+        downloads,
+        rt,
+    };
+
+    #[cfg(feature = "desktop")]
+    {
+        let init_theme = if initial_theme == "light" {
+            Some(dioxus_desktop::tao::window::Theme::Light)
+        } else {
+            Some(dioxus_desktop::tao::window::Theme::Dark)
+        };
+        let mut wb = dioxus_desktop::WindowBuilder::new()
+            .with_title("YouTubeRust")
+            .with_inner_size(dioxus_desktop::tao::dpi::LogicalSize::new(init_w, init_h))
+            .with_min_inner_size(dioxus_desktop::tao::dpi::LogicalSize::new(640.0, 480.0))
+            .with_maximized(init_max)
+            .with_theme(init_theme)
+            .with_visible(true)
+            .with_focused(true);
+        if let (Some(x), Some(y)) = (init_x, init_y)
+            && (-2000..=10000).contains(&x)
+            && (-2000..=10000).contains(&y)
+        {
+            wb = wb.with_position(dioxus_desktop::tao::dpi::PhysicalPosition::new(x, y));
+        }
+        if let Some(icon) = build_app_icon() {
+            wb = wb.with_window_icon(Some(icon));
+        }
+        let close_behav = if init_tray {
+            dioxus_desktop::WindowCloseBehaviour::WindowHides
+        } else {
+            dioxus_desktop::WindowCloseBehaviour::WindowCloses
+        };
+        #[allow(unused_mut)]
+        let mut desktop_cfg = dioxus_desktop::Config::new()
+            .with_window(wb)
+            .with_close_behaviour(close_behav)
+            .with_menu(None)
+            .with_custom_head(DESKTOP_FAVICON_HEAD.to_string());
+        #[cfg(target_os = "windows")]
+        {
+            desktop_cfg = desktop_cfg.with_background_color((0, 0, 0, 0));
+        }
+        dioxus::LaunchBuilder::desktop()
+            .with_context(app_ctx)
+            .with_cfg(desktop_cfg)
+            .launch(App);
+    }
+
+    #[cfg(not(feature = "desktop"))]
+    {
+        let _ = (initial_theme, init_w, init_h, init_x, init_y, init_max, init_tray);
+        dioxus::LaunchBuilder::new()
+            .with_context(app_ctx)
+            .launch(App);
+    }
+}
+
+#[component]
+pub fn App() -> Element {
+    let ctx = use_context::<AppContext>();
+    let initial_settings = (*ctx.store.settings_snapshot()).clone();
+    let initial_theater = initial_settings.theater_mode;
+    let initial_vol = initial_settings.volume.clamp(0.0, 100.0) / 100.0;
+    let initial_speed = initial_settings.default_speed.clamp(0.25, 3.0);
+    #[cfg(all(feature = "desktop", target_os = "windows"))]
+    let initial_is_light = initial_settings.theme == "light";
+    let hls_js_url = ctx.proxy.hls_js_url();
+
+    let history = use_signal(|| vec![Route::Home]);
+    let index = use_signal(|| 0usize);
+    let settings = use_signal(|| initial_settings);
+    let sidebar_collapsed = use_signal(|| false);
+    let subs_ver = use_signal(|| 0u64);
+    let home_refresh_tick = use_signal(|| 0u64);
+    let escape_tick = use_signal(|| 0u64);
+    let nav = NavState {
+        history,
+        index,
+        settings,
+        sidebar_collapsed,
+        subs_ver,
+        home_refresh_tick,
+        escape_tick,
+    };
+    use_context_provider(|| nav);
+
+    let initial_sess = ctx.yt.auth_session();
+    let mut auth = AuthState {
+        signed_in: use_signal(|| ctx.yt.is_signed_in()),
+        has_web: use_signal(|| ctx.yt.has_web_auth()),
+        has_tv: use_signal(|| ctx.yt.has_tv_auth()),
+        account: use_signal(|| initial_sess.account.clone()),
+        channels: use_signal(|| initial_sess.channels.clone()),
+        unseen_notifs: use_signal(|| 0u64),
+        show_auth_modal: use_signal(|| false),
+        sync_status: use_signal(|| None::<String>),
+        version: use_signal(|| 0u64),
+    };
+    use_context_provider(|| auth);
+
+    let player = PlayerState {
+        active: use_signal(|| None::<ActiveMedia>),
+        theater: use_signal(|| initial_theater),
+        force_mini: use_signal(|| false),
+        loop_playback: use_signal(|| false),
+        muted: use_signal(|| false),
+        is_fullscreen: use_signal(|| false),
+        pip_window: use_signal(|| false),
+        audio_only: use_signal(|| false),
+        show_stats: use_signal(|| false),
+        show_shortcuts: use_signal(|| false),
+        sleep_timer_end: use_signal(|| None),
+        sleep_timer_end_of_video: use_signal(|| false),
+        queue: use_signal(Vec::new),
+        queue_index: use_signal(|| 0usize),
+        shuffle: use_signal(|| false),
+        repeat_mode: use_signal(|| 0u8),
+        show_queue: use_signal(|| false),
+        current_time: use_signal(|| 0.0_f64),
+        duration: use_signal(|| 0.0_f64),
+        playing: use_signal(|| false),
+        seek_request: use_signal(|| None::<(u64, f64)>),
+        seek_seq: use_signal(|| 0u64),
+        load_epoch: use_signal(|| 0u64),
+        reload_tick: use_signal(|| 0u64),
+        initial_seek: use_signal(|| None::<f64>),
+        shuffle_order: use_signal(Vec::new),
+        shuffle_pos: use_signal(|| 0usize),
+        offline_map: use_signal(std::collections::HashMap::new),
+        is_offline_session: use_signal(|| false),
+        local_playlist_context: use_signal(|| None),
+        shorts_nav_req: use_signal(|| (0u64, 0i32)),
+        volume: use_signal(|| initial_vol),
+        playback_rate: use_signal(|| initial_speed),
+        queue_detached: use_signal(|| false),
+    };
+    use_context_provider(|| player);
+
+    #[cfg(all(feature = "desktop", target_os = "windows"))]
+    let mut native_glass = use_signal(|| {
+        use dioxus_desktop::tao::platform::windows::WindowExtWindows;
+        let win = dioxus_desktop::window();
+        win_glass::apply_acrylic(win.window.hwnd(), initial_is_light)
+    });
+    #[cfg(not(all(feature = "desktop", target_os = "windows")))]
+    let native_glass = use_signal(|| false);
+
+    #[cfg(target_os = "android")]
+    {
+        use_effect(move || {
+            let show_modal = (auth.show_auth_modal)();
+            let queue_open = (player.show_queue)();
+            let is_fs = (player.is_fullscreen)();
+            let can_back = nav.can_back();
+            android::set_can_handle_back(show_modal || queue_open || is_fs || can_back);
+        });
+
+        use_hook(move || {
+            let mut rx = android::take_back_receiver();
+            let mut auth = auth;
+            let mut player = player;
+            let mut nav = nav;
+            spawn(async move {
+                while rx.recv().await.is_some() {
+                    if *auth.show_auth_modal.peek() {
+                        auth.show_auth_modal.set(false);
+                    } else if *player.show_queue.peek() {
+                        player.show_queue.set(false);
+                    } else if *player.is_fullscreen.peek() {
+                        player.is_fullscreen.set(false);
+                        state::set_native_fullscreen(false);
+                    } else if nav.can_back() {
+                        nav.back();
+                    }
+                }
+            });
+        });
+    }
+
+    let ctx_boot = ctx.clone();
+    use_hook(move || {
+        #[cfg(feature = "desktop")]
+        {
+            use dioxus_desktop::trayicon::{self, menu::{Menu, MenuItem}};
+            let tray_menu = Menu::new();
+            let item_show = MenuItem::with_id("show", "Show YouTubeRust", true, None);
+            let item_quit = MenuItem::with_id("quit", "Quit", true, None);
+            let _ = tray_menu.append_items(&[&item_show, &item_quit]);
+            let icon = trayicon::Icon::from_rgba(build_app_icon_rgba(), 32, 32).ok();
+            let _tray = trayicon::init_tray_icon(tray_menu, icon);
+        }
+        if ctx_boot.yt.has_web_auth() {
+            let yt = ctx_boot.yt.clone();
+            let store = ctx_boot.store.clone();
+            spawn(async move {
+                let _ = yt.verify_web_session().await;
+                if yt.take_auth_dirty() {
+                    auth.refresh_from_client(&yt, &store);
+                }
+                if yt.has_web_auth()
+                    && let Ok(count) = yt.unseen_notification_count().await
+                {
+                    auth.unseen_notifs.set(count);
+                }
+            });
+        }
+        let ctx_auth_sync = ctx_boot.clone();
+        spawn(async move {
+            let mut ticks = 0u32;
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+                ticks = ticks.wrapping_add(1);
+                if ctx_auth_sync.yt.take_auth_dirty() {
+                    auth.refresh_from_client(&ctx_auth_sync.yt, &ctx_auth_sync.store);
+                }
+                if ticks.is_multiple_of(18)
+                    && ctx_auth_sync.yt.has_web_auth()
+                    && let Ok(count) = ctx_auth_sync.yt.unseen_notification_count().await
+                {
+                    auth.unseen_notifs.set(count);
+                }
+            }
+        });
+    });
+
+    #[cfg(feature = "desktop")]
+    {
+        let store_tray = ctx.store.clone();
+        dioxus_desktop::use_tray_menu_event_handler(move |ev| {
+            let win = dioxus_desktop::window();
+            match ev.id.0.as_str() {
+                "show" => {
+                    win.set_visible(true);
+                    win.set_minimized(false);
+                    win.set_focus();
+                }
+                "quit" => {
+                    let maximized = win.is_maximized();
+                    let factor = win.scale_factor().max(1.0);
+                    let phys = win.inner_size();
+                    let log = phys.to_logical::<f64>(factor);
+                    let pos = win.outer_position().ok();
+                    let _ = store_tray.update_settings(|st| {
+                        st.window_maximized = maximized;
+                        if !maximized && log.width >= 640.0 && log.height >= 480.0 {
+                            st.window_width = log.width.round() as u32;
+                            st.window_height = log.height.round() as u32;
+                        }
+                        if let Some(p) = pos && !maximized {
+                            st.window_x = Some(p.x);
+                            st.window_y = Some(p.y);
+                        }
+                    });
+                    std::process::exit(0);
+                }
+                _ => {}
+            }
+        });
+
+        dioxus_desktop::use_tray_icon_event_handler(move |ev| {
+            if matches!(
+                ev,
+                dioxus_desktop::trayicon::TrayIconEvent::Click { .. }
+                    | dioxus_desktop::trayicon::TrayIconEvent::DoubleClick { .. }
+            ) {
+                let win = dioxus_desktop::window();
+                win.set_visible(true);
+                win.set_minimized(false);
+                win.set_focus();
+            }
+        });
+
+        let store_win = ctx.store.clone();
+        dioxus_desktop::use_wry_event_handler(move |ev, _| {
+            use dioxus_desktop::tao::event::{Event, WindowEvent};
+            if let Event::WindowEvent {
+                event:
+                    WindowEvent::Resized(_) | WindowEvent::Moved(_) | WindowEvent::CloseRequested,
+                ..
+            } = ev
+            {
+                if *player.is_fullscreen.peek() || *player.pip_window.peek() {
+                    return;
+                }
+                let win = dioxus_desktop::window();
+                let maximized = win.is_maximized();
+                let factor = win.scale_factor().max(1.0);
+                let log = win.inner_size().to_logical::<f64>(factor);
+                let pos = win.outer_position().ok();
+                let _ = store_win.update_settings(|st| {
+                    st.window_maximized = maximized;
+                    if !maximized && log.width >= 640.0 && log.height >= 480.0 {
+                        st.window_width = log.width.round() as u32;
+                        st.window_height = log.height.round() as u32;
+                    }
+                    if let Some(p) = pos && !maximized {
+                        st.window_x = Some(p.x);
+                        st.window_y = Some(p.y);
+                    }
+                });
+            }
+        });
+
+        let settings_snap = nav.settings.read().clone();
+        let is_light_eff = settings_snap.theme == "light";
+        let min_tray = settings_snap.minimize_to_tray;
+        use_effect(use_reactive((&is_light_eff, &min_tray), move |(light, tray)| {
+            let win = dioxus_desktop::window();
+            win.set_theme(Some(if light {
+                dioxus_desktop::tao::window::Theme::Light
+            } else {
+                dioxus_desktop::tao::window::Theme::Dark
+            }));
+            win.set_close_behavior(if tray {
+                dioxus_desktop::WindowCloseBehaviour::WindowHides
+            } else {
+                dioxus_desktop::WindowCloseBehaviour::WindowCloses
+            });
+            #[cfg(target_os = "windows")]
+            {
+                use dioxus_desktop::tao::platform::windows::WindowExtWindows;
+                let applied = win_glass::apply_acrylic(win.window.hwnd(), light);
+                if *native_glass.peek() != applied {
+                    native_glass.set(applied);
+                }
+            }
+        }));
+    }
+
+    let settings_render = nav.settings.read().clone();
+    let is_light = settings_render.theme == "light";
+    let is_fullscreen = *player.is_fullscreen.read();
+    let is_pip = *player.pip_window.read();
+    let mut shell_class = String::from("app-shell");
+    if is_light {
+        shell_class.push_str(" theme-light");
+    }
+    if is_fullscreen {
+        shell_class.push_str(" native-fullscreen");
+    }
+    if is_pip {
+        shell_class.push_str(" pip-window");
+    }
+    if *native_glass.read() {
+        shell_class.push_str(" native-glass");
+    }
+    let body_class = if *nav.sidebar_collapsed.read() {
+        "shell-body sidebar-is-collapsed"
+    } else {
+        "shell-body"
+    };
+    let cap_font = settings_render.caption_font_size;
+    let cap_op = (settings_render.caption_bg_opacity as f64) / 100.0;
+    let shell_style = format!("--cap-font-size: {cap_font}%; --cap-bg-opacity: {cap_op:.2};");
+
+    rsx! {
+        style { dangerous_inner_html: "{STYLE_CSS}" }
+        script { src: "{hls_js_url}" }
+        div { class: "{shell_class}", style: "{shell_style}",
+            ui::shell::TopBar {}
+            div { class: "{body_class}",
+                ui::shell::Sidebar {}
+                main { class: "main-scroll", id: "yt-main-scroll",
+                    ui::pages::RouteView {}
+                }
+            }
+            ui::shell::MobileNav {}
+            ui::player::PersistentPlayer {}
+            ui::queue::QueueDrawer {}
+            ui::auth_modal::AuthModal {}
+        }
+    }
+}

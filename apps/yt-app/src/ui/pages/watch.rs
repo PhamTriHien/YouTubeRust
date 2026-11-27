@@ -1,0 +1,2780 @@
+use crate::i18n::tr;
+use crate::state::{AppContext, AuthState, NavState, OfflineEntryMeta, PlayerState, Route};
+use crate::ui::icons::{
+    IconBell, IconBookmark, IconCheck, IconChevronDown, IconClock, IconClose, IconCopy,
+    IconDownload, IconExternalLink, IconPause, IconPlay, IconPlus, IconRepeat, IconRepeatOne,
+    IconShare, IconShuffle, IconThumbDown, IconThumbUp, IconVerified,
+};
+use dioxus::prelude::*;
+use std::collections::HashSet;
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+use yt_core::innertube::default_thumb;
+use yt_core::json::{compact_number, format_duration};
+use yt_core::{
+    CaptionTrack, ChannelNotificationPref, Chapter, ChatMessage, ChatRole, Item, PlaylistItem,
+    Transcript, VideoItem, fmt_class,
+};
+use yt_store::downloads::{DownloadJobSnapshot, DownloadRequest, DownloadStatus};
+use yt_store::is_filtered;
+
+fn related_dedup_key(it: &Item) -> Option<String> {
+    match it {
+        Item::Video(v) => Some(format!("v:{}", v.id)),
+        Item::Playlist(p) => Some(format!("p:{}", p.id)),
+        _ => None,
+    }
+}
+
+fn push_unique_related(dst: &mut Vec<Item>, incoming: impl IntoIterator<Item = Item>) {
+    let mut seen: HashSet<String> = dst.iter().filter_map(related_dedup_key).collect();
+    for it in incoming {
+        if let Some(k) = related_dedup_key(&it)
+            && seen.insert(k)
+        {
+            dst.push(it);
+        }
+    }
+}
+
+#[component]
+fn ActiveChaptersPanel(chapters: Vec<Chapter>) -> Element {
+    let nav = use_context::<NavState>();
+    let mut player = use_context::<PlayerState>();
+    let mut expanded = use_signal(|| false);
+    let ui_lang = nav.settings.read().ui_language.clone();
+
+    let now_secs = *player.current_time.read();
+    let active_idx = chapters
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| c.start <= now_secs + 0.5)
+        .max_by(|(_, a), (_, b)| a.start.total_cmp(&b.start))
+        .map(|(i, _)| i);
+
+    let total = chapters.len();
+    let show_all = expanded() || total <= 8;
+    let visible_end = if show_all { total } else { 8 };
+
+    rsx! {
+        div { class: "panel-card",
+            div { class: "row-gap", style: "justify-content: space-between; margin-bottom: 8px;",
+                div { style: "font-weight: 700;", {format!("{} ({total})", tr(&ui_lang, "Chapters"))} }
+                if total > 8 {
+                    button {
+                        class: "btn",
+                        style: "padding: 3px 10px; font-size: 12px;",
+                        r#type: "button",
+                        onclick: move |_| expanded.set(!expanded()),
+                        {if expanded() { tr(&ui_lang, "Show less") } else { tr(&ui_lang, "Show more") }}
+                    }
+                }
+            }
+            for (idx, ch) in chapters.iter().take(visible_end).enumerate() {
+                {
+                    let start = ch.start;
+                    let ctitle = ch.title.clone();
+                    let ts = format_duration(start as u64);
+                    let is_active = active_idx == Some(idx);
+                    rsx! {
+                        button {
+                            class: if is_active { "chapter-row active" } else { "chapter-row" },
+                            key: "ch-{idx}-{start}",
+                            r#type: "button",
+                            style: "align-items: center; gap: 10px;",
+                            onclick: move |_| player.request_seek(start),
+                            if let Some(thumb) = ch.thumbnail.as_deref().filter(|t| !t.trim().is_empty()) {
+                                img {
+                                    src: "{thumb}",
+                                    alt: "{ctitle}",
+                                    loading: "lazy",
+                                    style: "width: 64px; height: 36px; object-fit: cover; border-radius: 4px; flex-shrink: 0; background: var(--bg-card);",
+                                }
+                            }
+                            span { style: "flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;", "{ctitle}" }
+                            span { style: "color: var(--text-muted); flex-shrink: 0;", "{ts}" }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[component]
+fn TranscriptSidebarPanel(
+    video_id: String,
+    captions: Vec<CaptionTrack>,
+    mut action_status: Signal<Option<(bool, String)>>,
+) -> Element {
+    let ctx = use_context::<AppContext>();
+    let nav = use_context::<NavState>();
+    let mut player = use_context::<PlayerState>();
+
+    let mut prop_vid = use_signal(|| video_id.clone());
+    let mut prop_captions = use_signal(|| captions.clone());
+    if *prop_vid.peek() != video_id {
+        prop_vid.set(video_id.clone());
+    }
+    if *prop_captions.peek() != captions {
+        prop_captions.set(captions.clone());
+    }
+
+    let mut transcript_track_idx = use_signal(|| {
+        let want_lang = nav.settings.peek().captions_lang.clone();
+        captions
+            .iter()
+            .position(|c| c.lang.starts_with(&want_lang))
+            .unwrap_or(0)
+    });
+    let mut transcript_tlang = use_signal(String::new);
+    let mut transcript_filter = use_signal(String::new);
+    let mut transcript_data = use_signal(|| None::<Transcript>);
+    let mut transcript_loading = use_signal(|| false);
+    let mut transcript_error = use_signal(|| None::<String>);
+    let mut transcript_fetched_key = use_signal(|| None::<(String, usize, String, u64)>);
+    let mut transcript_retry_tick = use_signal(|| 0u64);
+    let mut auto_scroll = use_signal(|| true);
+    let mut last_scrolled_cue = use_signal(|| None::<usize>);
+
+    let ctx_tr = ctx.clone();
+    use_effect(move || {
+        let vid_tr = prop_vid();
+        let caps = prop_captions();
+        let retry_tick = transcript_retry_tick();
+        if caps.is_empty() {
+            return;
+        }
+        let idx = transcript_track_idx().min(caps.len() - 1);
+        let track = caps[idx].clone();
+        let mut tlang = transcript_tlang();
+        if !track.is_translatable && !tlang.is_empty() {
+            tlang.clear();
+            transcript_tlang.set(String::new());
+        }
+        let key = (vid_tr, idx, tlang.clone(), retry_tick);
+        if transcript_fetched_key.peek().as_ref() == Some(&key) {
+            return;
+        }
+        transcript_fetched_key.set(Some(key.clone()));
+        transcript_loading.set(true);
+        transcript_error.set(None);
+        transcript_data.set(None);
+
+        let yt = ctx_tr.yt.clone();
+        spawn(async move {
+            let tlang_opt = (!tlang.is_empty()).then_some(tlang.as_str());
+            match yt.fetch_transcript(&track, tlang_opt).await {
+                Ok(tr) => {
+                    if transcript_fetched_key.peek().as_ref() == Some(&key) {
+                        transcript_data.set(Some(tr));
+                        transcript_loading.set(false);
+                    }
+                }
+                Err(e) => {
+                    if transcript_fetched_key.peek().as_ref() == Some(&key) {
+                        transcript_error.set(Some(e.to_string()));
+                        transcript_loading.set(false);
+                    }
+                }
+            }
+        });
+    });
+
+    let now_ms = (*player.current_time.read() * 1000.0).max(0.0) as u64;
+    let tr_opt = transcript_data.read().clone();
+    let q = transcript_filter().trim().to_lowercase();
+
+    let (total_cues, filtered, active_cue_idx) = if let Some(tr) = &tr_opt {
+        let mut active_idx = None;
+        let mut items = Vec::new();
+        for (i, c) in tr.cues.iter().enumerate() {
+            let next_start = tr.cues.get(i + 1).map(|nx| nx.start_ms);
+            let is_active = now_ms >= c.start_ms
+                && if c.end_ms > c.start_ms {
+                    now_ms < c.end_ms
+                } else {
+                    next_start.is_none_or(|ns| now_ms < ns)
+                };
+            if is_active {
+                active_idx = Some(i);
+            }
+            if q.is_empty() || c.text.to_lowercase().contains(&q) {
+                items.push((i, c.start_ms, is_active, c.text.clone()));
+            }
+        }
+        (tr.cues.len(), items, active_idx)
+    } else {
+        (0, Vec::new(), None)
+    };
+
+    if auto_scroll() && active_cue_idx != *last_scrolled_cue.peek() {
+        last_scrolled_cue.set(active_cue_idx);
+        if active_cue_idx.is_some() {
+            let _ = document::eval(
+                "requestAnimationFrame(() => { const box = document.querySelector('.transcript-cues'); const el = box && box.querySelector('.transcript-cue.active'); if (box && el) { const br = box.getBoundingClientRect(); const er = el.getBoundingClientRect(); const top = box.scrollTop + (er.top - br.top) - (box.clientHeight - el.offsetHeight) / 2; box.scrollTo({ top: Math.max(0, top), behavior: 'smooth' }); } });",
+            );
+        }
+    }
+
+    let match_count = filtered.len();
+    let ui_lang = nav.settings.read().ui_language.clone();
+    let cur_idx = transcript_track_idx().min(captions.len().saturating_sub(1));
+    let cur_translatable = captions.get(cur_idx).is_some_and(|c| c.is_translatable);
+    let pref_lang = nav.settings.read().language.clone();
+    let mut tlang_choices: Vec<(String, String)> = vec![
+        ("".into(), "Original".into()),
+        ("en".into(), "English".into()),
+        ("vi".into(), "Tiếng Việt".into()),
+        ("ja".into(), "日本語".into()),
+        ("ko".into(), "한국어".into()),
+        ("zh-Hans".into(), "中文 (简体)".into()),
+        ("zh-Hant".into(), "中文 (繁體)".into()),
+        ("es".into(), "Español".into()),
+        ("fr".into(), "Français".into()),
+        ("de".into(), "Deutsch".into()),
+        ("pt".into(), "Português".into()),
+        ("ru".into(), "Русский".into()),
+        ("th".into(), "ไทย".into()),
+        ("id".into(), "Indonesia".into()),
+    ];
+    if !pref_lang.is_empty() && !tlang_choices.iter().any(|(c, _)| c == &pref_lang) {
+        tlang_choices.push((pref_lang.clone(), pref_lang));
+    }
+
+    rsx! {
+        div { class: "transcript-panel",
+            div { class: "transcript-header", style: "flex-wrap: wrap;",
+                select {
+                    class: "select-ctrl",
+                    style: "flex: 1; min-width: 110px;",
+                    value: "{transcript_track_idx()}",
+                    onchange: move |e| {
+                        if let Ok(idx) = e.value().parse::<usize>() {
+                            transcript_track_idx.set(idx);
+                        }
+                    },
+                    for (i, tr) in captions.iter().enumerate() {
+                        option {
+                            value: "{i}",
+                            selected: i == transcript_track_idx(),
+                            "{tr.name}"
+                        }
+                    }
+                }
+                if cur_translatable {
+                    select {
+                        class: "select-ctrl",
+                        style: "min-width: 115px;",
+                        title: tr(&ui_lang, "Translate"),
+                        value: "{transcript_tlang()}",
+                        onchange: move |e| transcript_tlang.set(e.value()),
+                        for (code, label) in tlang_choices.into_iter() {
+                            option {
+                                value: "{code}",
+                                selected: code == transcript_tlang(),
+                                if code.is_empty() {
+                                    {tr(&ui_lang, "Original")}
+                                } else {
+                                    "{label}"
+                                }
+                            }
+                        }
+                    }
+                }
+                label {
+                    class: "card-sub",
+                    style: "display: inline-flex; align-items: center; gap: 4px; cursor: pointer; font-size: 12px;",
+                    input {
+                        r#type: "checkbox",
+                        checked: auto_scroll(),
+                        onchange: move |e| auto_scroll.set(e.checked()),
+                    }
+                    {tr(&ui_lang, "Auto-scroll")}
+                }
+                if let Some(tr_data) = &tr_opt {
+                    div { class: "row-gap", style: "gap: 4px;",
+                        button {
+                            class: "btn",
+                            style: "padding: 4px 8px; font-size: 12px;",
+                            r#type: "button",
+                            onclick: {
+                                let plain = tr_data.to_plain_text();
+                                let lang = ui_lang.clone();
+                                move |_| {
+                                    super::copy_to_clipboard(&plain);
+                                    action_status.set(Some((false, tr(&lang, "Copied transcript").into())));
+                                }
+                            },
+                            {tr(&ui_lang, "Copy All")}
+                        }
+                        button {
+                            class: "btn",
+                            style: "padding: 4px 8px; font-size: 12px;",
+                            r#type: "button",
+                            onclick: {
+                                let store = ctx.store.clone();
+                                let vtt = tr_data.to_vtt();
+                                let lang = if tr_data.lang.is_empty() { "sub".to_string() } else { tr_data.lang.clone() };
+                                let vid = video_id.clone();
+                                let u_lang = ui_lang.clone();
+                                move |_| {
+                                    let fname = format!("{vid}_{lang}.vtt");
+                                    match store.export_to_file(&fname, vtt.as_bytes()) {
+                                        Ok(path) => action_status.set(Some((false, format!("{} {}", tr(&u_lang, "Saved to"), path.display())))),
+                                        Err(e) => action_status.set(Some((true, e))),
+                                    }
+                                }
+                            },
+                            {tr(&ui_lang, "Export VTT")}
+                        }
+                        button {
+                            class: "btn",
+                            style: "padding: 4px 8px; font-size: 12px;",
+                            r#type: "button",
+                            onclick: {
+                                let store = ctx.store.clone();
+                                let srt = tr_data.to_srt();
+                                let lang = if tr_data.lang.is_empty() { "sub".to_string() } else { tr_data.lang.clone() };
+                                let vid = video_id.clone();
+                                let u_lang = ui_lang.clone();
+                                move |_| {
+                                    let fname = format!("{vid}_{lang}.srt");
+                                    match store.export_to_file(&fname, srt.as_bytes()) {
+                                        Ok(path) => action_status.set(Some((false, format!("{} {}", tr(&u_lang, "Saved to"), path.display())))),
+                                        Err(e) => action_status.set(Some((true, e))),
+                                    }
+                                }
+                            },
+                            {tr(&ui_lang, "Export SRT")}
+                        }
+                    }
+                }
+            }
+            div { style: "padding: 8px 10px; border-bottom: 1px solid var(--border); display: flex; align-items: center; gap: 6px;",
+                input {
+                    class: "text-input",
+                    style: "flex: 1; min-width: 0;",
+                    placeholder: tr(&ui_lang, "Filter transcript..."),
+                    value: "{transcript_filter()}",
+                    oninput: move |e| transcript_filter.set(e.value()),
+                }
+                if !q.is_empty() {
+                    span { class: "card-sub", style: "font-size: 12px; white-space: nowrap;",
+                        if match_count == 1 {
+                            {format!("1 {}", tr(&ui_lang, "match"))}
+                        } else {
+                            {format!("{match_count} {}", tr(&ui_lang, "matches"))}
+                        }
+                    }
+                    button {
+                        class: "btn",
+                        style: "padding: 4px 8px; font-size: 12px;",
+                        r#type: "button",
+                        onclick: move |_| transcript_filter.set(String::new()),
+                        {tr(&ui_lang, "Clear search")}
+                    }
+                }
+            }
+            div { class: "transcript-cues",
+                if transcript_loading() {
+                    div { class: "card-sub", {tr(&ui_lang, "Loading...")} }
+                } else if let Some(err) = transcript_error() {
+                    div { class: "card-sub", style: "color: var(--err-text);", "{err}" }
+                    button {
+                        class: "btn",
+                        style: "margin-top: 8px; align-self: flex-start;",
+                        r#type: "button",
+                        onclick: move |_| {
+                            transcript_error.set(None);
+                            let next = *transcript_retry_tick.peek() + 1;
+                            transcript_retry_tick.set(next);
+                        },
+                        {tr(&ui_lang, "Retry")}
+                    }
+                } else if tr_opt.is_some() {
+                    if total_cues == 0 {
+                        div { class: "card-sub", {tr(&ui_lang, "No transcript cues available.")} }
+                    } else if filtered.is_empty() {
+                        div { class: "card-sub", {tr(&ui_lang, "No matching cues.")} }
+                    } else {
+                        for (i, start_ms, active, cue_text) in filtered {
+                            {
+                                let ts = format_duration(start_ms / 1000);
+                                let seek_secs = start_ms as f64 / 1000.0;
+                                rsx! {
+                                    button {
+                                        class: if active { "transcript-cue active" } else { "transcript-cue" },
+                                        key: "cue-{i}-{start_ms}",
+                                        r#type: "button",
+                                        onclick: move |_| player.request_seek(seek_secs),
+                                        span { class: "transcript-ts", "{ts}" }
+                                        span { "{cue_text}" }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[component]
+pub fn WatchPage(
+    video_id: String,
+    playlist_id: Option<String>,
+    start_secs: Option<f64>,
+) -> Element {
+    let ctx = use_context::<AppContext>();
+    let mut auth = use_context::<AuthState>();
+    let mut nav = use_context::<NavState>();
+    let mut player = use_context::<PlayerState>();
+
+    let mut show_desc = use_signal(|| false);
+    let mut show_playlist_menu = use_signal(|| false);
+    let mut show_download_menu = use_signal(|| false);
+    let mut show_share_menu = use_signal(|| false);
+    let mut show_dl_formats = use_signal(|| false);
+    let mut subscribed = use_signal(|| false);
+    let mut notif_pref = use_signal(|| None::<ChannelNotificationPref>);
+    let mut show_notif_menu = use_signal(|| false);
+    let mut notif_busy = use_signal(|| false);
+    let mut base_rating = use_signal(|| 0i8);
+    let mut rating = use_signal(|| ctx.store.rating(&video_id));
+    let mut action_status = use_signal(|| None::<(bool, String)>);
+    let mut wl_remote_saved = use_signal(|| None::<bool>);
+
+    let mut local_pl_ver = use_signal(|| 0u64);
+    let mut new_pl_name = use_signal(String::new);
+    let mut remote_playlists = use_signal(|| None::<Result<Vec<PlaylistItem>, String>>);
+    let mut remote_pl_loading = use_signal(|| false);
+    let mut remote_pl_auth_ver = use_signal(|| 0u64);
+    let mut remote_added_ids = use_signal(HashSet::<String>::new);
+
+    let mut side_tab = use_signal(|| "related");
+    let mut related_items = use_signal(Vec::<Item>::new);
+    let mut related_cont = use_signal(|| None::<String>);
+    let mut related_loading_more = use_signal(|| false);
+    let mut related_error = use_signal(|| None::<String>);
+    let mut inf_epoch = use_signal(|| 0u64);
+    let mut inf_triggered = use_signal(|| None::<String>);
+
+    let mut chat_mode_all = use_signal(|| false);
+    let mut chat_messages = use_signal(Vec::<ChatMessage>::new);
+    let mut chat_seen_ids = use_signal(HashSet::<String>::new);
+    let mut chat_error = use_signal(|| None::<String>);
+    let mut chat_epoch = use_signal(|| 0u64);
+    let mut chat_retry_tick = use_signal(|| 0u64);
+    let mut chat_at_bottom = use_signal(|| true);
+    let mut active_chat_key = use_signal(|| None::<(String, bool, bool, u64)>);
+    let mut chat_draft = use_signal(String::new);
+    let mut chat_sending = use_signal(|| false);
+    let mut chat_send_params = use_signal(|| None::<String>);
+
+    let mut membership_loaded_for = use_signal(|| None::<(String, u64)>);
+    let mut synced_watch_for = use_signal(|| None::<String>);
+    let mut last_escape_tick = use_signal(|| *nav.escape_tick.peek());
+
+    let mut dl_snapshot = use_signal(|| ctx.downloads.snapshot());
+    let mut dl_poll_seq = use_signal(|| 0u64);
+    let mut dl_poll_tick = use_signal(|| 0u64);
+
+    let mut prop_start = use_signal(|| start_secs);
+    if *prop_start.peek() != start_secs {
+        prop_start.set(start_secs);
+    }
+    let mut last_applied_start = use_signal(|| None::<f64>);
+
+    let alive = use_hook(|| Arc::new(AtomicBool::new(true)));
+    {
+        let alive_drop = Arc::clone(&alive);
+        use_drop(move || {
+            alive_drop.store(false, Ordering::SeqCst);
+            crate::ui::shell::stop_infinite_observer("yt-inf-watch-related");
+        });
+    }
+
+    use_effect(move || {
+        let tick = *nav.escape_tick.read();
+        if tick != *last_escape_tick.peek() {
+            last_escape_tick.set(tick);
+            show_download_menu.set(false);
+            show_playlist_menu.set(false);
+            show_share_menu.set(false);
+            show_notif_menu.set(false);
+        }
+    });
+
+    // Lightweight periodic download status polling when Download popover is open or a job for this video is active.
+    let vid_dl = video_id.clone();
+    let mgr_dl = Arc::clone(&ctx.downloads);
+    let alive_dl = Arc::clone(&alive);
+    use_effect(move || {
+        let menu_open = show_download_menu();
+        let _tick = dl_poll_tick();
+        let snap = mgr_dl.snapshot();
+        let has_active_for_vid = snap.iter().any(|j| {
+            j.video.id == vid_dl
+                && matches!(
+                    j.status,
+                    DownloadStatus::Queued
+                        | DownloadStatus::Downloading
+                        | DownloadStatus::Finalizing
+                )
+        });
+        dl_snapshot.set(snap);
+
+        let next_seq = *dl_poll_seq.peek() + 1;
+        dl_poll_seq.set(next_seq);
+        if !menu_open && !has_active_for_vid {
+            return;
+        }
+        let mgr_bg = Arc::clone(&mgr_dl);
+        let vid_bg = vid_dl.clone();
+        let alive_bg = Arc::clone(&alive_dl);
+        spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_millis(800)).await;
+                if !alive_bg.load(Ordering::SeqCst) || *dl_poll_seq.peek() != next_seq {
+                    break;
+                }
+                let next_snap = mgr_bg.snapshot();
+                let still_active = next_snap.iter().any(|j| {
+                    j.video.id == vid_bg
+                        && matches!(
+                            j.status,
+                            DownloadStatus::Queued
+                                | DownloadStatus::Downloading
+                                | DownloadStatus::Finalizing
+                        )
+                });
+                dl_snapshot.set(next_snap);
+                if !*show_download_menu.peek() && !still_active {
+                    break;
+                }
+            }
+        });
+    });
+
+    // Fetch YouTube playlist memberships for the current video on mount / auth change.
+    let vid_mem = video_id.clone();
+    let ctx_mem = ctx.clone();
+    let alive_mem = Arc::clone(&alive);
+    use_effect(move || {
+        let has_web_now = *auth.has_web.read();
+        let auth_ver = *auth.version.read();
+        if *remote_pl_auth_ver.peek() != auth_ver {
+            remote_pl_auth_ver.set(auth_ver);
+            remote_playlists.set(None);
+        }
+        if !has_web_now {
+            membership_loaded_for.set(None);
+            wl_remote_saved.set(None);
+            remote_added_ids.write().clear();
+            return;
+        }
+        let key = (vid_mem.clone(), auth_ver);
+        if membership_loaded_for.peek().as_ref() == Some(&key) {
+            return;
+        }
+        membership_loaded_for.set(Some(key.clone()));
+        let yt = ctx_mem.yt.clone();
+        let vid = vid_mem.clone();
+        let alive_flag = Arc::clone(&alive_mem);
+        spawn(async move {
+            if let Ok(memberships) = yt.video_playlist_memberships(&vid).await {
+                if !alive_flag.load(Ordering::SeqCst)
+                    || membership_loaded_for.peek().as_ref() != Some(&key)
+                {
+                    return;
+                }
+                let mut wl_saved = false;
+                let mut added = HashSet::new();
+                for (pid, _title, selected) in memberships {
+                    if selected {
+                        if pid == "WL" {
+                            wl_saved = true;
+                        }
+                        added.insert(pid);
+                    }
+                }
+                wl_remote_saved.set(Some(wl_saved));
+                remote_added_ids.set(added);
+            }
+        });
+    });
+
+    // Sync route (video_id, playlist_id, start_secs) with persistent player state.
+    let vid_sync = video_id.clone();
+    let pl_sync = playlist_id.clone();
+    use_effect(move || {
+        let req_start = prop_start();
+        player.loop_playback.set(false);
+        let active_id = player.active.peek().as_ref().map(|a| a.video.id.clone());
+        if active_id.as_deref() != Some(vid_sync.as_str()) {
+            last_applied_start.set(req_start);
+            let offline_hit = if *player.is_offline_session.peek() {
+                player
+                    .offline_map
+                    .peek()
+                    .get(&vid_sync)
+                    .filter(|(p, _, _)| Path::new(p).exists())
+                    .cloned()
+            } else {
+                None
+            };
+            if let Some((path, is_hls_bundle, sub)) = offline_hit {
+                player.open_offline(
+                    VideoItem {
+                        id: vid_sync.clone(),
+                        thumbnail: default_thumb(&vid_sync),
+                        ..Default::default()
+                    },
+                    path,
+                    is_hls_bundle,
+                    sub,
+                );
+            } else {
+                player.open_video_at(
+                    VideoItem {
+                        id: vid_sync.clone(),
+                        thumbnail: default_thumb(&vid_sync),
+                        ..Default::default()
+                    },
+                    pl_sync.clone(),
+                    req_start,
+                );
+            }
+        } else if req_start != *last_applied_start.peek() {
+            last_applied_start.set(req_start);
+            if let Some(secs) = req_start.filter(|s| *s > 0.5) {
+                player.request_seek(secs);
+            }
+        }
+    });
+
+    // Sync watch metadata, initial subscription/like states, related list, and transcript track.
+    let vid_meta = video_id.clone();
+    let pl_meta = playlist_id.clone();
+    let ctx_meta = ctx.clone();
+    use_effect(move || {
+        let active_snap = player
+            .active
+            .read()
+            .as_ref()
+            .filter(|a| a.video.id == vid_meta)
+            .cloned();
+        let Some(active) = active_snap else {
+            return;
+        };
+
+        if let Some(stream) = &active.stream
+            && active.watch.is_none()
+            && !stream.channel_id.is_empty()
+        {
+            subscribed.set(ctx_meta.store.is_subscribed(&stream.channel_id));
+        }
+
+        if let Some(w) = &active.watch
+            && synced_watch_for.peek().as_deref() != Some(vid_meta.as_str())
+        {
+            synced_watch_for.set(Some(vid_meta.clone()));
+            let is_signed = *auth.signed_in.peek();
+            if !w.channel.id.is_empty() {
+                let is_sub = if is_signed {
+                    if w.is_subscribed && !ctx_meta.store.is_subscribed(&w.channel.id) {
+                        ctx_meta.store.subscribe(
+                            &w.channel.id,
+                            &w.channel.name,
+                            w.channel.avatar.as_deref(),
+                        );
+                    } else if !w.is_subscribed && ctx_meta.store.is_subscribed(&w.channel.id) {
+                        ctx_meta.store.unsubscribe(&w.channel.id);
+                    }
+                    w.is_subscribed
+                } else {
+                    ctx_meta.store.is_subscribed(&w.channel.id)
+                };
+                subscribed.set(is_sub);
+            }
+            notif_pref.set(w.notification_pref);
+            let init_rating = if is_signed {
+                ctx_meta.store.set_rating(&vid_meta, w.like_status);
+                base_rating.set(w.like_status);
+                w.like_status
+            } else {
+                base_rating.set(0);
+                ctx_meta.store.rating(&vid_meta)
+            };
+            rating.set(init_rating);
+            show_dl_formats.set(false);
+            inf_triggered.set(None);
+            let mut deduped = Vec::new();
+            push_unique_related(&mut deduped, w.related.iter().cloned());
+            related_items.set(deduped);
+            related_cont.set(w.related_continuation.clone());
+            related_error.set(None);
+            if let Some(pl) = &w.playlist
+                && !pl.items.is_empty()
+            {
+                let q = player.queue.peek();
+                let same_source = !q.is_empty()
+                    && q.iter().all(|qv| pl.items.iter().any(|pv| pv.id == qv.id));
+                let has_custom_queue = pl_meta.is_none() && q.len() > 1 && !same_source;
+                drop(q);
+                if !has_custom_queue {
+                    player.sync_playlist_queue(pl.items.clone(), &vid_meta);
+                }
+            }
+        }
+    });
+
+    let run_related_load_more = {
+        let yt = ctx.yt.clone();
+        let alive_flag = Arc::clone(&alive);
+        move |tok: String| {
+            if *related_loading_more.peek() {
+                return;
+            }
+            related_loading_more.set(true);
+            related_error.set(None);
+            let yt = yt.clone();
+            let alive_flag = Arc::clone(&alive_flag);
+            spawn(async move {
+                match yt.related_continue(&tok).await {
+                    Ok(page) => {
+                        if !alive_flag.load(Ordering::SeqCst) {
+                            return;
+                        }
+                        push_unique_related(&mut related_items.write(), page.items);
+                        related_cont.set(page.continuation);
+                    }
+                    Err(e) => {
+                        if alive_flag.load(Ordering::SeqCst) {
+                            related_error.set(Some(e.to_string()));
+                        }
+                    }
+                }
+                if alive_flag.load(Ordering::SeqCst) {
+                    related_loading_more.set(false);
+                }
+            });
+        }
+    };
+
+    {
+        let inf_load_more = run_related_load_more.clone();
+        let vid_inf = video_id.clone();
+        use_effect(move || {
+            let enabled = nav.settings.read().infinite_scroll;
+            let cur_tab = side_tab();
+            let active_snap = player
+                .active
+                .read()
+                .as_ref()
+                .filter(|a| a.video.id == vid_inf)
+                .cloned();
+            let has_chat = active_snap
+                .as_ref()
+                .and_then(|a| a.watch.as_ref())
+                .is_some_and(|w| w.live_chat.is_some());
+            let has_tr = active_snap
+                .as_ref()
+                .and_then(|a| a.stream.as_ref())
+                .is_some_and(|s| !s.captions.is_empty());
+            let on_related = match cur_tab {
+                "chat" if has_chat => false,
+                "transcript" if has_tr => false,
+                _ => true,
+            };
+            let is_loading_more = related_loading_more();
+            let has_err = related_error().is_some();
+            let cont = related_cont();
+            let next_ep = *inf_epoch.peek() + 1;
+            inf_epoch.set(next_ep);
+
+            if !enabled || !on_related || is_loading_more || has_err {
+                crate::ui::shell::stop_infinite_observer("yt-inf-watch-related");
+                return;
+            }
+            let Some(token) = cont else {
+                crate::ui::shell::stop_infinite_observer("yt-inf-watch-related");
+                return;
+            };
+            if inf_triggered.peek().as_deref() == Some(token.as_str()) {
+                crate::ui::shell::stop_infinite_observer("yt-inf-watch-related");
+                return;
+            }
+            let mut eval = crate::ui::shell::observe_infinite_sentinel("yt-inf-watch-related");
+            let mut trigger_load = inf_load_more.clone();
+            spawn(async move {
+                if let Ok(true) = eval.recv::<bool>().await {
+                    if *inf_epoch.peek() != next_ep
+                        || *related_loading_more.peek()
+                        || related_error.peek().is_some()
+                        || related_cont.peek().as_deref() != Some(token.as_str())
+                        || inf_triggered.peek().as_deref() == Some(token.as_str())
+                    {
+                        return;
+                    }
+                    inf_triggered.set(Some(token.clone()));
+                    trigger_load(token);
+                }
+            });
+        });
+    }
+
+    // Live chat background polling loop (cancelled cleanly on video switch, tab switch, or unmount).
+    let vid_chat = video_id.clone();
+    let ctx_chat = ctx.clone();
+    let alive_chat = Arc::clone(&alive);
+    use_effect(move || {
+        let cur_tab = side_tab();
+        let all_mode = chat_mode_all();
+        let retry_tick = chat_retry_tick();
+        let (live_chat, is_replay) = player
+            .active
+            .read()
+            .as_ref()
+            .filter(|a| a.video.id == vid_chat)
+            .and_then(|a| a.watch.as_ref())
+            .map(|w| (w.live_chat.clone(), w.live_chat_is_replay))
+            .unwrap_or((None, false));
+
+        if cur_tab != "chat" {
+            if active_chat_key.peek().is_some() {
+                active_chat_key.set(None);
+                let next_ep = *chat_epoch.peek() + 1;
+                chat_epoch.set(next_ep);
+            }
+            return;
+        }
+
+        let Some((top_tok, all_tok)) = live_chat else {
+            return;
+        };
+
+        let key = (vid_chat.clone(), all_mode, is_replay, retry_tick);
+        if active_chat_key.peek().as_ref() == Some(&key) {
+            return;
+        }
+        active_chat_key.set(Some(key));
+        let epoch = *chat_epoch.peek() + 1;
+        chat_epoch.set(epoch);
+        chat_messages.set(Vec::new());
+        chat_seen_ids.set(HashSet::new());
+        chat_error.set(None);
+        chat_send_params.set(None);
+        chat_at_bottom.set(true);
+
+        let mut tok = if all_mode { all_tok } else { top_tok };
+        let yt = ctx_chat.yt.clone();
+        let alive_flag = Arc::clone(&alive_chat);
+        spawn(async move {
+            let mut err_retries = 0u32;
+            let mut first_poll = true;
+            loop {
+                if !alive_flag.load(Ordering::SeqCst) || *chat_epoch.peek() != epoch {
+                    break;
+                }
+                let offset_ms = if is_replay && first_poll {
+                    let secs = (*player.current_time.peek()).max(0.0);
+                    (secs > 0.5).then_some((secs * 1000.0) as u64)
+                } else {
+                    None
+                };
+                first_poll = false;
+                match yt.live_chat_at(&tok, is_replay, offset_ms).await {
+                    Ok(batch) => {
+                        if !alive_flag.load(Ordering::SeqCst) || *chat_epoch.peek() != epoch {
+                            break;
+                        }
+                        err_retries = 0;
+                        if chat_error.peek().is_some() {
+                            chat_error.set(None);
+                        }
+                        if batch.send_params.is_some() {
+                            chat_send_params.set(batch.send_params.clone());
+                        }
+                        let mut added = false;
+                        if !batch.messages.is_empty() {
+                            let mut seen = chat_seen_ids.write();
+                            let mut msgs = chat_messages.write();
+                            for m in batch.messages {
+                                if m.id.is_empty() || seen.insert(m.id.clone()) {
+                                    msgs.push(m);
+                                    added = true;
+                                }
+                            }
+                            if msgs.len() > 300 {
+                                let drop_n = msgs.len() - 300;
+                                msgs.drain(0..drop_n);
+                            }
+                            if seen.len() > 600 {
+                                *seen = msgs
+                                    .iter()
+                                    .filter(|m| !m.id.is_empty())
+                                    .map(|m| m.id.clone())
+                                    .collect();
+                            }
+                        }
+                        if added && *chat_at_bottom.peek() {
+                            let _ = document::eval(
+                                "requestAnimationFrame(() => { const el = document.querySelector('.chat-messages'); if (el) el.scrollTop = el.scrollHeight; });",
+                            );
+                        }
+                        let Some(next_tok) = batch.next else {
+                            break;
+                        };
+                        tok = next_tok;
+                        let wait_ms = batch.timeout_ms.max(1500);
+                        tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+                    }
+                    Err(e) => {
+                        if !alive_flag.load(Ordering::SeqCst) || *chat_epoch.peek() != epoch {
+                            break;
+                        }
+                        if err_retries < 2 {
+                            err_retries += 1;
+                            let delay_secs = 3u64 * (1 << (err_retries - 1));
+                            tokio::time::sleep(Duration::from_secs(delay_secs)).await;
+                            continue;
+                        }
+                        chat_error.set(Some(e.to_string()));
+                        break;
+                    }
+                }
+            }
+        });
+    });
+
+    let settings = nav.settings.read().clone();
+    let ui_lang = settings.ui_language.clone();
+    let active_media = player
+        .active
+        .read()
+        .as_ref()
+        .filter(|a| a.video.id == video_id)
+        .cloned();
+    let theater = *player.theater.read();
+    let force_mini = *player.force_mini.read();
+    let is_offline = active_media
+        .as_ref()
+        .is_some_and(|a| a.offline_playback.is_some());
+
+    let watch = active_media.as_ref().and_then(|a| a.watch.clone());
+    let stream = active_media.as_ref().and_then(|a| a.stream.clone());
+    let ryd = active_media.as_ref().and_then(|a| a.ryd.clone());
+    let active_loading = active_media.as_ref().is_some_and(|a| a.loading);
+    let active_error = active_media.as_ref().and_then(|a| a.error.clone());
+
+    let title = watch
+        .as_ref()
+        .map(|w| w.title.clone())
+        .filter(|t| !t.is_empty())
+        .or_else(|| stream.as_ref().map(|s| s.title.clone()).filter(|t| !t.is_empty()))
+        .or_else(|| {
+            active_media
+                .as_ref()
+                .map(|a| a.video.title.clone())
+                .filter(|t| !t.is_empty())
+        })
+        .unwrap_or_else(|| video_id.clone());
+
+    let channel_id = watch
+        .as_ref()
+        .map(|w| w.channel.id.clone())
+        .filter(|id| !id.is_empty())
+        .or_else(|| stream.as_ref().map(|s| s.channel_id.clone()).filter(|id| !id.is_empty()))
+        .or_else(|| {
+            active_media
+                .as_ref()
+                .and_then(|a| a.video.channel_id.clone())
+        })
+        .unwrap_or_default();
+    let channel_name = watch
+        .as_ref()
+        .map(|w| w.channel.name.clone())
+        .filter(|n| !n.is_empty())
+        .or_else(|| stream.as_ref().map(|s| s.author.clone()).filter(|n| !n.is_empty()))
+        .or_else(|| {
+            active_media
+                .as_ref()
+                .map(|a| a.video.channel_name.clone())
+                .filter(|n| !n.is_empty())
+        })
+        .unwrap_or_default();
+    let channel_avatar = watch
+        .as_ref()
+        .and_then(|w| w.channel.avatar.clone())
+        .or_else(|| active_media.as_ref().and_then(|a| a.video.channel_avatar.clone()));
+    let channel_subs = watch.as_ref().and_then(|w| w.channel.subscribers_text.clone());
+
+    let likes_str = super::shorts::format_optimistic_likes(
+        watch.as_ref().and_then(|w| w.likes_text.as_deref()),
+        ryd.as_ref().map(|r| r.likes),
+        base_rating(),
+        rating(),
+        tr(&ui_lang, "Like"),
+    );
+    let dislikes_str = if settings.ryd {
+        ryd.as_ref().map(|r| compact_number(r.dislikes))
+    } else {
+        None
+    };
+
+    let current_video_item = VideoItem {
+        id: video_id.clone(),
+        title: title.clone(),
+        channel_name: channel_name.clone(),
+        channel_id: (!channel_id.is_empty()).then(|| channel_id.clone()),
+        channel_avatar: channel_avatar.clone(),
+        thumbnail: default_thumb(&video_id),
+        duration_secs: stream.as_ref().map(|s| s.length_secs),
+        duration_text: stream
+            .as_ref()
+            .filter(|s| s.length_secs > 0)
+            .map(|s| format_duration(s.length_secs)),
+        views_text: watch.as_ref().map(|w| w.views_text.clone()),
+        published_text: watch.as_ref().map(|w| w.date_text.clone()),
+        is_live: watch.as_ref().is_some_and(|w| w.is_live),
+        ..Default::default()
+    };
+
+    let _ = local_pl_ver();
+    let has_web = *auth.has_web.read();
+    let local_playlists = ctx.store.playlists();
+    let wl_local_id = local_playlists
+        .iter()
+        .find(|p| p.name.eq_ignore_ascii_case("Watch later"))
+        .map(|p| p.id);
+    let in_watch_later = if has_web {
+        wl_remote_saved() == Some(true)
+    } else {
+        wl_local_id.is_some_and(|id| ctx.store.playlist_contains(id, &video_id))
+    };
+
+    let avail_heights: HashSet<u32> = stream
+        .as_ref()
+        .map(|s| {
+            s.video
+                .iter()
+                .chain(s.muxed.iter())
+                .map(fmt_class)
+                .filter(|h| *h > 0)
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut dl_options: Vec<(String, bool, u32)> =
+        vec![(tr(&ui_lang, "Download Best").to_string(), false, 0)];
+    let std_heights = [4320u32, 2160, 1440, 1080, 720, 480, 360, 240, 144];
+    let mut added_heights = 0usize;
+    for h in std_heights {
+        if avail_heights.contains(&h) {
+            dl_options.push((format!("{h}p"), false, h));
+            added_heights += 1;
+        }
+    }
+    if added_heights == 0 {
+        for h in [1080u32, 720, 480, 360] {
+            dl_options.push((format!("{h}p"), false, h));
+        }
+    }
+    dl_options.push((tr(&ui_lang, "Audio Only").to_string(), true, 0));
+
+    let current_dl_snap = dl_snapshot.read().clone();
+    let video_dl_job: Option<DownloadJobSnapshot> = current_dl_snap
+        .iter()
+        .filter(|j| j.video.id == video_id)
+        .find(|j| {
+            matches!(
+                j.status,
+                DownloadStatus::Downloading | DownloadStatus::Finalizing | DownloadStatus::Queued
+            )
+        })
+        .or_else(|| {
+            current_dl_snap
+                .iter()
+                .filter(|j| j.video.id == video_id)
+                .find(|j| j.status == DownloadStatus::Paused)
+        })
+        .or_else(|| {
+            current_dl_snap
+                .iter()
+                .filter(|j| j.video.id == video_id)
+                .find(|j| j.status == DownloadStatus::Completed && j.path.as_ref().is_some_and(|p| !p.is_empty()))
+        })
+        .cloned();
+    let offline_entries: Vec<(VideoItem, OfflineEntryMeta)> = current_dl_snap
+        .iter()
+        .filter(|j| j.status == DownloadStatus::Completed)
+        .filter_map(|j| {
+            j.path.as_ref().filter(|p| !p.is_empty()).map(|p| {
+                let sub = j.subtitle_path.as_ref().filter(|sp| !sp.is_empty()).map(|sp| {
+                    (
+                        sp.clone(),
+                        j.subtitle_lang.clone().unwrap_or_else(|| "en".into()),
+                    )
+                });
+                (j.video.clone(), (p.clone(), j.is_hls_bundle, sub))
+            })
+        })
+        .collect();
+
+    let has_live_chat = watch.as_ref().is_some_and(|w| w.live_chat.is_some());
+    let captions = stream
+        .as_ref()
+        .map(|s| s.captions.clone())
+        .unwrap_or_default();
+    let has_transcript = !captions.is_empty();
+
+    let effective_side_tab = match side_tab() {
+        "chat" if has_live_chat => "chat",
+        "transcript" if has_transcript => "transcript",
+        _ => "related",
+    };
+
+    let any_popover = show_download_menu() || show_playlist_menu() || show_share_menu() || show_notif_menu();
+    let offline_fallback = current_dl_snap
+        .iter()
+        .find(|j| {
+            j.video.id == video_id
+                && j.status == DownloadStatus::Completed
+                && j.path.as_ref().is_some_and(|p| !p.is_empty() && Path::new(p).exists())
+        })
+        .and_then(|j| {
+            j.path.as_ref().map(|p| {
+                let sub = j.subtitle_path.as_ref().filter(|sp| !sp.is_empty()).map(|sp| {
+                    (
+                        sp.clone(),
+                        j.subtitle_lang.clone().unwrap_or_else(|| "en".into()),
+                    )
+                });
+                (j.video.clone(), p.clone(), j.is_hls_bundle, sub)
+            })
+        })
+        .or_else(|| {
+            player
+                .offline_map
+                .peek()
+                .get(&video_id)
+                .filter(|(p, _, _)| Path::new(p).exists())
+                .cloned()
+                .map(|(p, is_hls, sub)| (current_video_item.clone(), p, is_hls, sub))
+        });
+
+    let meta_panel = rsx! {
+        if let Some(err) = active_error.filter(|_| stream.is_none() && !is_offline) {
+            div { class: "status-box status-err",
+                p { "{err}" }
+                div { class: "row-gap", style: "margin-top: 10px;",
+                    button {
+                        class: "btn",
+                        r#type: "button",
+                        onclick: {
+                            let yt = ctx.yt.clone();
+                            let vid = video_id.clone();
+                            move |_| {
+                                yt.invalidate_stream(&vid);
+                                player.reload_current();
+                            }
+                        },
+                        {tr(&ui_lang, "Retry")}
+                    }
+                    if let Some((ov, opath, ohls, osub)) = offline_fallback.clone() {
+                        {
+                            let entries = offline_entries.clone();
+                            rsx! {
+                                button {
+                                    class: "btn btn-primary",
+                                    r#type: "button",
+                                    onclick: move |_| {
+                                        let idx = entries
+                                            .iter()
+                                            .position(|(v, _)| v.id == ov.id)
+                                            .unwrap_or(0);
+                                        player.set_offline_queue(entries.clone(), idx);
+                                        player.open_offline(ov.clone(), opath.clone(), ohls, osub.clone());
+                                    },
+                                    IconPlay { size: 15 }
+                                    span { {tr(&ui_lang, "Play Offline")} }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } else if active_loading && watch.is_none() && stream.is_none() && !is_offline {
+            div { class: "status-box", {tr(&ui_lang, "Loading...")} }
+        }
+
+        h1 { class: "watch-title", "{title}" }
+
+        div { class: "watch-actions-row",
+            div { class: "channel-chip",
+                if let Some(av) = &channel_avatar {
+                    img {
+                        class: "avatar-sm",
+                        src: "{av}",
+                        style: "width: 40px; height: 40px; cursor: pointer;",
+                        onclick: {
+                            let cid = channel_id.clone();
+                            move |_| {
+                                if !cid.is_empty() {
+                                    nav.navigate(Route::Channel { channel_id: cid.clone() });
+                                }
+                            }
+                        }
+                    }
+                }
+                div {
+                    div {
+                        style: "font-weight: 600; cursor: pointer;",
+                        onclick: {
+                            let cid = channel_id.clone();
+                            move |_| {
+                                if !cid.is_empty() {
+                                    nav.navigate(Route::Channel { channel_id: cid.clone() });
+                                }
+                            }
+                        },
+                        "{channel_name}"
+                    }
+                    if let Some(subs) = &channel_subs {
+                        div { class: "card-sub", "{subs}" }
+                    }
+                }
+                if !channel_id.is_empty() {
+                    button {
+                        class: if subscribed() { "btn" } else { "btn btn-primary" },
+                        onclick: {
+                            let store = ctx.store.clone();
+                            let yt = ctx.yt.clone();
+                            let cid = channel_id.clone();
+                            let cname = channel_name.clone();
+                            let cav = channel_avatar.clone();
+                            move |_| {
+                                let prev = *subscribed.peek();
+                                let next = !prev;
+                                subscribed.set(next);
+                                action_status.set(None);
+                                if next {
+                                    store.subscribe(&cid, &cname, cav.as_deref());
+                                } else {
+                                    store.unsubscribe(&cid);
+                                    show_notif_menu.set(false);
+                                }
+                                nav.bump_subs();
+                                if yt.is_signed_in() {
+                                    let yt = yt.clone();
+                                    let store = store.clone();
+                                    let cid = cid.clone();
+                                    let cname = cname.clone();
+                                    let cav = cav.clone();
+                                    spawn(async move {
+                                        if let Err(e) = yt.set_subscribed(&cid, next).await {
+                                            subscribed.set(prev);
+                                            if prev {
+                                                store.subscribe(&cid, &cname, cav.as_deref());
+                                            } else {
+                                                store.unsubscribe(&cid);
+                                            }
+                                            nav.bump_subs();
+                                            action_status.set(Some((true, e.to_string())));
+                                        }
+                                    });
+                                }
+                            }
+                        },
+                        {if subscribed() { tr(&ui_lang, "Subscribed") } else { tr(&ui_lang, "Subscribe") }}
+                    }
+                    if subscribed()
+                        && has_web
+                        && let Some(w) = watch.as_ref().filter(|w| {
+                            w.notification_pref_all_params.is_some()
+                                || w.notification_pref_personalized_params.is_some()
+                                || w.notification_pref_none_params.is_some()
+                        })
+                    {
+                        {
+                            let pref_label = match notif_pref() {
+                                Some(ChannelNotificationPref::All) => tr(&ui_lang, "All"),
+                                Some(ChannelNotificationPref::Personalized) => tr(&ui_lang, "Personalized"),
+                                Some(ChannelNotificationPref::None) => tr(&ui_lang, "None"),
+                                None => tr(&ui_lang, "Notifications"),
+                            };
+                            let all_p = w.notification_pref_all_params.clone();
+                            let pers_p = w.notification_pref_personalized_params.clone();
+                            let none_p = w.notification_pref_none_params.clone();
+                            rsx! {
+                                div { class: "popover-anchor",
+                                    button {
+                                        class: "btn",
+                                        r#type: "button",
+                                        disabled: notif_busy(),
+                                        title: tr(&ui_lang, "Notifications"),
+                                        onclick: move |_| {
+                                            let next = !*show_notif_menu.peek();
+                                            show_notif_menu.set(next);
+                                            if next {
+                                                show_download_menu.set(false);
+                                                show_playlist_menu.set(false);
+                                                show_share_menu.set(false);
+                                            }
+                                        },
+                                        IconBell { size: 15 }
+                                        span { "{pref_label}" }
+                                        IconChevronDown { size: 14 }
+                                    }
+                                    if show_notif_menu() {
+                                        div { class: "popover-menu", style: "z-index: 45; min-width: 185px;",
+                                            for (kind, label_key, params_opt) in [
+                                                (ChannelNotificationPref::All, "All", all_p),
+                                                (ChannelNotificationPref::Personalized, "Personalized", pers_p),
+                                                (ChannelNotificationPref::None, "None", none_p),
+                                            ] {
+                                                if let Some(params) = params_opt {
+                                                    {
+                                                        let yt = ctx.yt.clone();
+                                                        let is_cur = notif_pref() == Some(kind);
+                                                        rsx! {
+                                                            button {
+                                                                class: "popover-item",
+                                                                r#type: "button",
+                                                                disabled: notif_busy(),
+                                                                onclick: move |_| {
+                                                                    let prev = *notif_pref.peek();
+                                                                    notif_pref.set(Some(kind));
+                                                                    notif_busy.set(true);
+                                                                    show_notif_menu.set(false);
+                                                                    action_status.set(None);
+                                                                    let yt = yt.clone();
+                                                                    let params = params.clone();
+                                                                    spawn(async move {
+                                                                        if let Err(e) = yt.set_channel_notification_pref(&params).await {
+                                                                            notif_pref.set(prev);
+                                                                            action_status.set(Some((true, e.to_string())));
+                                                                        }
+                                                                        notif_busy.set(false);
+                                                                    });
+                                                                },
+                                                                span { {tr(&ui_lang, label_key)} }
+                                                                if is_cur {
+                                                                    IconCheck { size: 15 }
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            div { class: "action-pills",
+                if any_popover {
+                    div {
+                        style: "position: fixed; inset: 0; z-index: 44;",
+                        onclick: move |_| {
+                            show_download_menu.set(false);
+                            show_playlist_menu.set(false);
+                            show_share_menu.set(false);
+                            show_notif_menu.set(false);
+                        },
+                    }
+                }
+
+                button {
+                    class: if rating() == 1 { "btn btn-active" } else { "btn" },
+                    r#type: "button",
+                    onclick: {
+                        let store = ctx.store.clone();
+                        let yt = ctx.yt.clone();
+                        let vid = video_id.clone();
+                        move |_| {
+                            let prev = *rating.peek();
+                            let next = if prev == 1 { 0 } else { 1 };
+                            rating.set(next);
+                            store.set_rating(&vid, next);
+                            action_status.set(None);
+                            if yt.is_signed_in() {
+                                let yt = yt.clone();
+                                let store = store.clone();
+                                let vid = vid.clone();
+                                spawn(async move {
+                                    if let Err(e) = yt.rate_video(&vid, next).await {
+                                        rating.set(prev);
+                                        store.set_rating(&vid, prev);
+                                        action_status.set(Some((true, e.to_string())));
+                                    }
+                                });
+                            }
+                        }
+                    },
+                    IconThumbUp { size: 16 }
+                    span { "{likes_str}" }
+                }
+                button {
+                    class: if rating() == -1 { "btn btn-active" } else { "btn" },
+                    r#type: "button",
+                    onclick: {
+                        let store = ctx.store.clone();
+                        let yt = ctx.yt.clone();
+                        let vid = video_id.clone();
+                        move |_| {
+                            let prev = *rating.peek();
+                            let next = if prev == -1 { 0 } else { -1 };
+                            rating.set(next);
+                            store.set_rating(&vid, next);
+                            action_status.set(None);
+                            if yt.is_signed_in() {
+                                let yt = yt.clone();
+                                let store = store.clone();
+                                let vid = vid.clone();
+                                spawn(async move {
+                                    if let Err(e) = yt.rate_video(&vid, next).await {
+                                        rating.set(prev);
+                                        store.set_rating(&vid, prev);
+                                        action_status.set(Some((true, e.to_string())));
+                                    }
+                                });
+                            }
+                        }
+                    },
+                    IconThumbDown { size: 16 }
+                    if let Some(dis) = &dislikes_str {
+                        span { "{dis}" }
+                    }
+                }
+
+                button {
+                    class: if in_watch_later { "btn btn-active" } else { "btn" },
+                    r#type: "button",
+                    onclick: {
+                        let store = ctx.store.clone();
+                        let yt = ctx.yt.clone();
+                        let item = current_video_item.clone();
+                        let vid = video_id.clone();
+                        let lang = ui_lang.clone();
+                        move |_| {
+                            if *auth.has_web.peek() {
+                                let currently_in = *wl_remote_saved.peek() == Some(true);
+                                let yt = yt.clone();
+                                let vid = vid.clone();
+                                let lang = lang.clone();
+                                spawn(async move {
+                                    if currently_in {
+                                        match yt.playlist_find_set_video_id("WL", &vid).await {
+                                            Ok(Some(svid)) => {
+                                                match yt.playlist_remove_videos("WL", &[svid.as_str()]).await {
+                                                    Ok(()) => {
+                                                        wl_remote_saved.set(Some(false));
+                                                        remote_added_ids.write().remove("WL");
+                                                        action_status.set(Some((
+                                                            false,
+                                                            tr(&lang, "Remove from Watch Later").into(),
+                                                        )));
+                                                    }
+                                                    Err(e) => action_status.set(Some((true, e.to_string()))),
+                                                }
+                                            }
+                                            Ok(None) => {
+                                                wl_remote_saved.set(Some(false));
+                                                remote_added_ids.write().remove("WL");
+                                                action_status.set(Some((
+                                                    false,
+                                                    tr(&lang, "Remove from Watch Later").into(),
+                                                )));
+                                            }
+                                            Err(e) => action_status.set(Some((true, e.to_string()))),
+                                        }
+                                    } else {
+                                        match yt.playlist_add_videos("WL", &[vid.as_str()]).await {
+                                            Ok(()) => {
+                                                wl_remote_saved.set(Some(true));
+                                                remote_added_ids.write().insert("WL".into());
+                                                action_status.set(Some((
+                                                    false,
+                                                    tr(&lang, "Saved to Watch Later").into(),
+                                                )));
+                                            }
+                                            Err(e) => action_status.set(Some((true, e.to_string()))),
+                                        }
+                                    }
+                                });
+                            } else if let Some(id) = wl_local_id {
+                                let currently_in = store.playlist_contains(id, &vid);
+                                if currently_in {
+                                    store.playlist_remove(id, &vid);
+                                } else {
+                                    store.playlist_add(id, &item);
+                                }
+                                let n = *local_pl_ver.peek() + 1;
+                                local_pl_ver.set(n);
+                                action_status.set(Some((
+                                    false,
+                                    if currently_in {
+                                        tr(&lang, "Remove from Watch Later").into()
+                                    } else {
+                                        tr(&lang, "Saved to Watch Later").into()
+                                    },
+                                )));
+                            } else {
+                                action_status.set(Some((true, tr(&lang, "Watch Later playlist unavailable").into())));
+                            }
+                        }
+                    },
+                    if in_watch_later {
+                        IconCheck { size: 16 }
+                    } else {
+                        IconClock { size: 16 }
+                    }
+                    {tr(&ui_lang, "Watch Later")}
+                }
+
+                div { class: "popover-anchor",
+                    button {
+                        class: "btn",
+                        r#type: "button",
+                        onclick: move |_| {
+                            let next = !*show_share_menu.peek();
+                            show_share_menu.set(next);
+                            if next {
+                                show_download_menu.set(false);
+                                show_playlist_menu.set(false);
+                                show_notif_menu.set(false);
+                            }
+                        },
+                        IconShare { size: 16 }
+                        {tr(&ui_lang, "Share")}
+                    }
+
+                    if show_share_menu() {
+                        {
+                            let cur_secs = (*player.current_time.peek()).max(0.0) as u64;
+                            let cur_ts = format_duration(cur_secs);
+                            let vid_plain = video_id.clone();
+                            let vid_ts = video_id.clone();
+                            let vid_browser = video_id.clone();
+                            let vid_embed = video_id.clone();
+                            let lang_plain = ui_lang.clone();
+                            let lang_ts = ui_lang.clone();
+                            let lang_embed = ui_lang.clone();
+                            rsx! {
+                                div { class: "popover-menu", style: "z-index: 45;",
+                                    button {
+                                        class: "popover-item",
+                                        r#type: "button",
+                                        onclick: move |_| {
+                                            super::copy_to_clipboard(&format!("https://www.youtube.com/watch?v={vid_plain}"));
+                                            show_share_menu.set(false);
+                                            action_status.set(Some((false, tr(&lang_plain, "Link copied").into())));
+                                        },
+                                        span { {tr(&ui_lang, "Copy link")} }
+                                        IconCopy { size: 15 }
+                                    }
+                                    button {
+                                        class: "popover-item",
+                                        r#type: "button",
+                                        onclick: move |_| {
+                                            let secs = (*player.current_time.peek()).max(0.0) as u64;
+                                            super::copy_to_clipboard(&format!("https://www.youtube.com/watch?v={vid_ts}&t={secs}"));
+                                            show_share_menu.set(false);
+                                            action_status.set(Some((false, tr(&lang_ts, "Link copied").into())));
+                                        },
+                                        span { {format!("{} {cur_ts}", tr(&ui_lang, "Copy at"))} }
+                                        IconClock { size: 15 }
+                                    }
+                                    button {
+                                        class: "popover-item",
+                                        r#type: "button",
+                                        onclick: move |_| {
+                                            super::copy_to_clipboard(&format!(
+                                                r#"<iframe width="560" height="315" src="https://www.youtube.com/embed/{vid_embed}" frameborder="0" allowfullscreen></iframe>"#
+                                            ));
+                                            show_share_menu.set(false);
+                                            action_status.set(Some((false, tr(&lang_embed, "Embed copied").into())));
+                                        },
+                                        span { {tr(&ui_lang, "Copy embed")} }
+                                        IconCopy { size: 15 }
+                                    }
+                                    button {
+                                        class: "popover-item",
+                                        r#type: "button",
+                                        onclick: move |_| {
+                                            let share_url = format!("https://www.youtube.com/watch?v={vid_browser}");
+                                            crate::ui::shell::open_external_url(&share_url);
+                                            show_share_menu.set(false);
+                                        },
+                                        span { {tr(&ui_lang, "Open in browser")} }
+                                        IconExternalLink { size: 15 }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if !is_offline {
+                    {
+                        let (dl_btn_class, dl_btn_label, dl_is_done) = match &video_dl_job {
+                            Some(j) if j.status == DownloadStatus::Downloading => {
+                                let pct = (j.progress * 100.0).clamp(0.0, 100.0);
+                                ("btn btn-active", format!("{} {pct:.0}%", tr(&ui_lang, "Downloading")), false)
+                            }
+                            Some(j) if j.status == DownloadStatus::Queued => {
+                                ("btn btn-active", tr(&ui_lang, "Queued").to_string(), false)
+                            }
+                            Some(j) if j.status == DownloadStatus::Finalizing => {
+                                ("btn btn-active", tr(&ui_lang, "Finalizing").to_string(), false)
+                            }
+                            Some(j) if j.status == DownloadStatus::Paused => {
+                                ("btn", tr(&ui_lang, "Paused").to_string(), false)
+                            }
+                            Some(j) if j.status == DownloadStatus::Completed => {
+                                ("btn btn-active", tr(&ui_lang, "Completed").to_string(), true)
+                            }
+                            _ => ("btn", tr(&ui_lang, "Download").to_string(), false),
+                        };
+                        let job_is_active = video_dl_job.as_ref().is_some_and(|j| {
+                            matches!(
+                                j.status,
+                                DownloadStatus::Queued
+                                    | DownloadStatus::Downloading
+                                    | DownloadStatus::Paused
+                                    | DownloadStatus::Finalizing
+                            )
+                        });
+                        rsx! {
+                            div { class: "popover-anchor",
+                                button {
+                                    class: "{dl_btn_class}",
+                                    r#type: "button",
+                                    onclick: move |_| {
+                                        let next = !*show_download_menu.peek();
+                                        show_download_menu.set(next);
+                                        if next {
+                                            show_playlist_menu.set(false);
+                                            show_share_menu.set(false);
+                                            show_notif_menu.set(false);
+                                        }
+                                    },
+                                    if dl_is_done {
+                                        IconCheck { size: 16 }
+                                    } else {
+                                        IconDownload { size: 16 }
+                                    }
+                                    "{dl_btn_label}"
+                                }
+
+                                if show_download_menu() {
+                                    div { class: "popover-menu", style: "z-index: 45; min-width: 240px;",
+                                        if let Some(ref job) = video_dl_job {
+                                            if job.status == DownloadStatus::Completed {
+                                                {
+                                                    let path_opt = job.path.clone().filter(|p| !p.is_empty());
+                                                    let is_hls_bundle = job.is_hls_bundle;
+                                                    let sub = job
+                                                        .subtitle_path
+                                                        .as_ref()
+                                                        .filter(|sp| !sp.is_empty())
+                                                        .map(|sp| {
+                                                            (
+                                                                sp.clone(),
+                                                                job.subtitle_lang.clone().unwrap_or_else(|| "en".into()),
+                                                            )
+                                                        });
+                                                    let video = job.video.clone();
+                                                    let entries = offline_entries.clone();
+                                                    let u_lang = ui_lang.clone();
+                                                    rsx! {
+                                                        div {
+                                                            style: "padding: 6px 10px; font-size: 12px; color: var(--text-muted); border-bottom: 1px solid var(--border); margin-bottom: 4px; display: flex; justify-content: space-between; align-items: center;",
+                                                            span { {tr(&ui_lang, "Completed")} }
+                                                            span { "{job.quality_label}" }
+                                                        }
+                                                        if let Some(path) = path_opt {
+                                                            button {
+                                                                class: "popover-item",
+                                                                r#type: "button",
+                                                                onclick: move |_| {
+                                                                    if !Path::new(&path).exists() {
+                                                                        action_status.set(Some((
+                                                                            true,
+                                                                            format!("{}: {path}", tr(&u_lang, "Downloaded file is missing on disk")),
+                                                                        )));
+                                                                        show_download_menu.set(false);
+                                                                        return;
+                                                                    }
+                                                                    let vid = video.id.clone();
+                                                                    let idx = entries
+                                                                        .iter()
+                                                                        .position(|(v, _)| v.id == vid)
+                                                                        .unwrap_or(0);
+                                                                    player.set_offline_queue(entries.clone(), idx);
+                                                                    player.open_offline(
+                                                                        video.clone(),
+                                                                        path.clone(),
+                                                                        is_hls_bundle,
+                                                                        sub.clone(),
+                                                                    );
+                                                                    show_download_menu.set(false);
+                                                                },
+                                                                span { {tr(&ui_lang, "Play Offline")} }
+                                                                IconPlay { size: 15 }
+                                                            }
+                                                        }
+                                                        button {
+                                                            class: "popover-item",
+                                                            r#type: "button",
+                                                            onclick: move |_| {
+                                                                let next = !*show_dl_formats.peek();
+                                                                show_dl_formats.set(next);
+                                                            },
+                                                            span { {tr(&ui_lang, "Download another quality / audio")} }
+                                                            IconDownload { size: 15 }
+                                                        }
+                                                        button {
+                                                            class: "popover-item",
+                                                            r#type: "button",
+                                                            onclick: move |_| {
+                                                                show_download_menu.set(false);
+                                                                nav.navigate(Route::Downloads);
+                                                            },
+                                                            span { {tr(&ui_lang, "Open Downloads")} }
+                                                            IconExternalLink { size: 15 }
+                                                        }
+                                                    }
+                                                }
+                                            } else if job_is_active {
+                                                {
+                                                    let pct = (job.progress * 100.0).clamp(0.0, 100.0);
+                                                    let jid = job.id.clone();
+                                                    let is_paused = job.status == DownloadStatus::Paused;
+                                                    let can_pause_resume = matches!(
+                                                        job.status,
+                                                        DownloadStatus::Queued
+                                                            | DownloadStatus::Downloading
+                                                            | DownloadStatus::Paused
+                                                    );
+                                                    let status_txt = match job.status {
+                                                        DownloadStatus::Queued => tr(&ui_lang, "Queued"),
+                                                        DownloadStatus::Downloading => tr(&ui_lang, "Downloading"),
+                                                        DownloadStatus::Paused => tr(&ui_lang, "Paused"),
+                                                        DownloadStatus::Finalizing => tr(&ui_lang, "Finalizing"),
+                                                        _ => tr(&ui_lang, "Download"),
+                                                    };
+                                                    rsx! {
+                                                        div { style: "padding: 6px 10px;",
+                                                            div {
+                                                                class: "card-sub",
+                                                                style: "justify-content: space-between; margin-bottom: 4px;",
+                                                                span { "{status_txt} · {job.quality_label}" }
+                                                                span { "{pct:.0}%" }
+                                                            }
+                                                            div { class: "progress-bar-outer",
+                                                                div {
+                                                                    class: "progress-bar-inner",
+                                                                    style: "width: {pct:.1}%;",
+                                                                }
+                                                            }
+                                                        }
+                                                        if can_pause_resume {
+                                                            button {
+                                                                class: "popover-item",
+                                                                r#type: "button",
+                                                                onclick: {
+                                                                    let downloads = Arc::clone(&ctx.downloads);
+                                                                    let jid = jid.clone();
+                                                                    move |_| {
+                                                                        if is_paused {
+                                                                            downloads.resume(&jid);
+                                                                        } else {
+                                                                            downloads.pause(&jid);
+                                                                        }
+                                                                        dl_snapshot.set(downloads.snapshot());
+                                                                        let next_t = *dl_poll_tick.peek() + 1;
+                                                                        dl_poll_tick.set(next_t);
+                                                                    }
+                                                                },
+                                                                if is_paused {
+                                                                    span { {tr(&ui_lang, "Resume")} }
+                                                                    IconPlay { size: 15 }
+                                                                } else {
+                                                                    span { {tr(&ui_lang, "Pause")} }
+                                                                    IconPause { size: 15 }
+                                                                }
+                                                            }
+                                                        }
+                                                        button {
+                                                            class: "popover-item",
+                                                            r#type: "button",
+                                                            onclick: {
+                                                                let downloads = Arc::clone(&ctx.downloads);
+                                                                let jid = jid.clone();
+                                                                move |_| {
+                                                                    downloads.cancel(&jid);
+                                                                    dl_snapshot.set(downloads.snapshot());
+                                                                    show_download_menu.set(false);
+                                                                }
+                                                            },
+                                                            span { {tr(&ui_lang, "Cancel")} }
+                                                            IconClose { size: 15 }
+                                                        }
+                                                        button {
+                                                            class: "popover-item",
+                                                            r#type: "button",
+                                                            onclick: move |_| {
+                                                                show_download_menu.set(false);
+                                                                nav.navigate(Route::Downloads);
+                                                            },
+                                                            span { {tr(&ui_lang, "Open Downloads")} }
+                                                            IconDownload { size: 15 }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        if !job_is_active && (!dl_is_done || show_dl_formats()) {
+                                            for (label, audio_only, max_height) in dl_options {
+                                                button {
+                                                    class: "popover-item",
+                                                    key: "dl-{label}",
+                                                    r#type: "button",
+                                                    onclick: {
+                                                        let downloads = Arc::clone(&ctx.downloads);
+                                                        let video = current_video_item.clone();
+                                                        let st = settings.clone();
+                                                        let lang = ui_lang.clone();
+                                                        move |_| {
+                                                            let audio_lang = (!st.original_audio && !st.language.is_empty())
+                                                                .then(|| st.language.clone());
+                                                            let queued = downloads.enqueue(DownloadRequest {
+                                                                video: video.clone(),
+                                                                audio_only,
+                                                                max_height,
+                                                                audio_lang,
+                                                                codec_pref: st.codec_pref.clone(),
+                                                            });
+                                                            dl_snapshot.set(downloads.snapshot());
+                                                            let next_t = *dl_poll_tick.peek() + 1;
+                                                            dl_poll_tick.set(next_t);
+                                                            show_dl_formats.set(false);
+                                                            show_download_menu.set(false);
+                                                            action_status.set(Some((
+                                                                false,
+                                                                if queued {
+                                                                    tr(&lang, "Queued download").into()
+                                                                } else {
+                                                                    tr(&lang, "Already downloaded or queued").into()
+                                                                },
+                                                            )));
+                                                        }
+                                                    },
+                                                    span { "{label}" }
+                                                    IconDownload { size: 15 }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                div { class: "popover-anchor",
+                    button {
+                        class: "btn",
+                        r#type: "button",
+                        onclick: {
+                            let yt = ctx.yt.clone();
+                            move |_| {
+                                let next = !*show_playlist_menu.peek();
+                                show_playlist_menu.set(next);
+                                if next {
+                                    show_download_menu.set(false);
+                                    show_share_menu.set(false);
+                                    show_notif_menu.set(false);
+                                    let cur_auth_ver = *auth.version.peek();
+                                    if *auth.has_web.peek()
+                                        && (remote_playlists.peek().is_none()
+                                            || *remote_pl_auth_ver.peek() != cur_auth_ver)
+                                        && !*remote_pl_loading.peek()
+                                    {
+                                        remote_pl_auth_ver.set(cur_auth_ver);
+                                        remote_pl_loading.set(true);
+                                        let yt = yt.clone();
+                                        spawn(async move {
+                                            let res = yt.remote_playlists().await.map_err(|e| e.to_string());
+                                            remote_playlists.set(Some(res));
+                                            remote_pl_loading.set(false);
+                                        });
+                                    }
+                                }
+                            }
+                        },
+                        IconBookmark { size: 16 }
+                        {tr(&ui_lang, "Save")}
+                    }
+
+                    if show_playlist_menu() {
+                        div {
+                            class: "popover-menu",
+                            style: "min-width: 270px; max-height: 360px; overflow-y: auto; padding: 10px; z-index: 45;",
+                            div { class: "card-sub", style: "margin-bottom: 6px; font-weight: 600;", {tr(&ui_lang, "Local Playlists")} }
+                            for pl in local_playlists.iter() {
+                                {
+                                    let pl_id = pl.id;
+                                    let pl_name = pl.name.clone();
+                                    let yt_pl_id = pl.yt_id.clone();
+                                    let in_pl = ctx.store.playlist_contains(pl_id, &video_id);
+                                    let store = ctx.store.clone();
+                                    let yt = ctx.yt.clone();
+                                    let item_clone = current_video_item.clone();
+                                    let vid_rm = video_id.clone();
+                                    let u_lang = ui_lang.clone();
+                                    rsx! {
+                                        button {
+                                            class: "popover-item",
+                                            key: "lpl-{pl_id}",
+                                            onclick: move |_| {
+                                                if in_pl {
+                                                    store.playlist_remove(pl_id, &vid_rm);
+                                                } else {
+                                                    store.playlist_add(pl_id, &item_clone);
+                                                }
+                                                let n = *local_pl_ver.peek() + 1;
+                                                local_pl_ver.set(n);
+                                                if let Some(ref rid) = yt_pl_id
+                                                    && *auth.has_web.peek()
+                                                {
+                                                    let rid = rid.clone();
+                                                    let vid = vid_rm.clone();
+                                                    let yt = yt.clone();
+                                                    let lang = u_lang.clone();
+                                                    spawn(async move {
+                                                        if in_pl {
+                                                            match yt.playlist_find_set_video_id(&rid, &vid).await {
+                                                                Ok(Some(svid)) => {
+                                                                    if let Err(e) = yt.playlist_remove_videos(&rid, &[svid.as_str()]).await {
+                                                                        action_status.set(Some((true, e.to_string())));
+                                                                    } else {
+                                                                        remote_added_ids.write().remove(&rid);
+                                                                        if rid == "WL" {
+                                                                            wl_remote_saved.set(Some(false));
+                                                                        }
+                                                                    }
+                                                                }
+                                                                Ok(None) => {
+                                                                    remote_added_ids.write().remove(&rid);
+                                                                }
+                                                                Err(e) => action_status.set(Some((true, e.to_string()))),
+                                                            }
+                                                        } else if let Err(e) = yt.playlist_add_videos(&rid, &[vid.as_str()]).await {
+                                                            action_status.set(Some((true, e.to_string())));
+                                                        } else {
+                                                            remote_added_ids.write().insert(rid.clone());
+                                                            if rid == "WL" {
+                                                                wl_remote_saved.set(Some(true));
+                                                            }
+                                                            action_status.set(Some((false, tr(&lang, "Saved to YouTube playlist").into())));
+                                                        }
+                                                    });
+                                                }
+                                            },
+                                            span { "{pl_name}" }
+                                            if in_pl {
+                                                IconCheck { size: 15 }
+                                            } else {
+                                                IconPlus { size: 15 }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            form {
+                                class: "row-gap",
+                                style: "margin-top: 8px; flex-wrap: nowrap;",
+                                onsubmit: {
+                                    let store = ctx.store.clone();
+                                    let item_clone = current_video_item.clone();
+                                    move |e| {
+                                        e.prevent_default();
+                                        let name = new_pl_name.peek().trim().to_string();
+                                        if !name.is_empty() {
+                                            let pid = store.playlist_create(&name);
+                                            if pid > 0 {
+                                                store.playlist_add(pid, &item_clone);
+                                            }
+                                            new_pl_name.set(String::new());
+                                            let n = *local_pl_ver.peek() + 1;
+                                            local_pl_ver.set(n);
+                                        }
+                                    }
+                                },
+                                input {
+                                    class: "text-input",
+                                    style: "min-width: 0; flex: 1; padding: 5px 8px;",
+                                    placeholder: tr(&ui_lang, "New playlist name"),
+                                    value: "{new_pl_name()}",
+                                    oninput: move |e| new_pl_name.set(e.value()),
+                                }
+                                button {
+                                    class: "btn",
+                                    r#type: "submit",
+                                    style: "padding: 5px 10px;",
+                                    {tr(&ui_lang, "Create")}
+                                }
+                            }
+
+                            if has_web {
+                                div { class: "sidebar-divider", style: "margin: 8px 0;" }
+                                div { class: "card-sub", style: "margin-bottom: 6px; font-weight: 600;", {tr(&ui_lang, "YouTube Playlists")} }
+                                if remote_pl_loading() {
+                                    div { class: "card-sub", {tr(&ui_lang, "Loading...")} }
+                                } else {
+                                    match remote_playlists.read().clone() {
+                                        Some(Ok(rpls)) if rpls.is_empty() => rsx! {
+                                            div { class: "card-sub", {tr(&ui_lang, "No YouTube playlists found.")} }
+                                        },
+                                        Some(Ok(rpls)) => rsx! {
+                                            for rpl in rpls.into_iter() {
+                                                {
+                                                    let rid = rpl.id.clone();
+                                                    let rtitle = rpl.title.clone();
+                                                    let added = remote_added_ids.read().contains(&rid);
+                                                    let yt = ctx.yt.clone();
+                                                    let vid = video_id.clone();
+                                                    let u_lang = ui_lang.clone();
+                                                    rsx! {
+                                                        button {
+                                                            class: "popover-item",
+                                                            key: "rpl-{rid}",
+                                                            onclick: move |_| {
+                                                                let rid = rid.clone();
+                                                                let vid = vid.clone();
+                                                                let yt = yt.clone();
+                                                                let lang = u_lang.clone();
+                                                                let was_added = remote_added_ids.peek().contains(&rid);
+                                                                spawn(async move {
+                                                                    if was_added {
+                                                                        match yt.playlist_find_set_video_id(&rid, &vid).await {
+                                                                            Ok(Some(svid)) => {
+                                                                                match yt.playlist_remove_videos(&rid, &[svid.as_str()]).await {
+                                                                                    Ok(()) => {
+                                                                                        remote_added_ids.write().remove(&rid);
+                                                                                        if rid == "WL" {
+                                                                                            wl_remote_saved.set(Some(false));
+                                                                                        }
+                                                                                        action_status.set(Some((false, tr(&lang, "Removed from playlist").into())));
+                                                                                    }
+                                                                                    Err(e) => action_status.set(Some((true, e.to_string()))),
+                                                                                }
+                                                                            }
+                                                                            Ok(None) => {
+                                                                                remote_added_ids.write().remove(&rid);
+                                                                                if rid == "WL" {
+                                                                                    wl_remote_saved.set(Some(false));
+                                                                                }
+                                                                            }
+                                                                            Err(e) => action_status.set(Some((true, e.to_string()))),
+                                                                        }
+                                                                    } else {
+                                                                        match yt.playlist_add_videos(&rid, &[vid.as_str()]).await {
+                                                                            Ok(()) => {
+                                                                                remote_added_ids.write().insert(rid.clone());
+                                                                                if rid == "WL" {
+                                                                                    wl_remote_saved.set(Some(true));
+                                                                                }
+                                                                                action_status.set(Some((false, tr(&lang, "Saved to YouTube playlist").into())));
+                                                                            }
+                                                                            Err(e) => action_status.set(Some((true, e.to_string()))),
+                                                                        }
+                                                                    }
+                                                                });
+                                                            },
+                                                            span { "{rtitle}" }
+                                                            if added {
+                                                                IconCheck { size: 15 }
+                                                            } else {
+                                                                IconPlus { size: 15 }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        },
+                                        Some(Err(e)) => rsx! {
+                                            div { class: "card-sub", style: "color: var(--err-text); margin-bottom: 6px;", "{e}" }
+                                            button {
+                                                class: "btn",
+                                                r#type: "button",
+                                                style: "padding: 4px 10px; font-size: 12px;",
+                                                onclick: {
+                                                    let yt = ctx.yt.clone();
+                                                    move |_| {
+                                                        if !*remote_pl_loading.peek() {
+                                                            remote_pl_loading.set(true);
+                                                            let yt = yt.clone();
+                                                            spawn(async move {
+                                                                let res = yt.remote_playlists().await.map_err(|e| e.to_string());
+                                                                remote_playlists.set(Some(res));
+                                                                remote_pl_loading.set(false);
+                                                            });
+                                                        }
+                                                    }
+                                                },
+                                                {tr(&ui_lang, "Retry")}
+                                            }
+                                        },
+                                        None => rsx! {},
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some((is_err, msg)) = action_status() {
+            div {
+                class: if is_err { "status-box status-err" } else { "status-box" },
+                style: "padding: 8px 12px; margin: 8px 0;",
+                "{msg}"
+            }
+        }
+
+        if let Some(w) = &watch {
+            div { class: "desc-box",
+                div { class: "row-gap", style: "justify-content: space-between;",
+                    div { style: "font-weight: 600;",
+                        "{w.views_text}"
+                        if !w.views_text.is_empty() && !w.date_text.is_empty() { " · " }
+                        "{w.date_text}"
+                    }
+                    if w.description.chars().count() > 180 || w.description.lines().count() > 3 {
+                        button {
+                            class: "btn",
+                            style: "padding: 3px 10px; font-size: 12px;",
+                            r#type: "button",
+                            onclick: move |_| {
+                                let next = !*show_desc.peek();
+                                show_desc.set(next);
+                            },
+                            {if show_desc() { tr(&ui_lang, "Show less") } else { tr(&ui_lang, "Show more") }}
+                        }
+                    }
+                }
+                if !w.description.is_empty() {
+                    div {
+                        class: if show_desc() { "desc-text" } else { "desc-text desc-clamped" },
+                        {super::render_rich_text(&w.description, player, nav, ctx.yt.clone())}
+                    }
+                }
+            }
+
+            if !w.chapters.is_empty() {
+                ActiveChaptersPanel { chapters: w.chapters.clone() }
+            }
+
+            div { class: "panel-card",
+                super::CommentsSection {
+                    key: "cmts-{video_id}",
+                    video_id: video_id.clone(),
+                    comments_token: w.comments_token.clone(),
+                    sort_tokens: w.comments_sort.clone(),
+                    comment_count_text: w.comment_count_text.clone(),
+                    create_comment_params: w.create_comment_params.clone(),
+                }
+            }
+        }
+    };
+
+    let sidebar_panel = rsx! {
+        aside { class: "related-list",
+            if has_live_chat || has_transcript {
+                div { class: "side-tabs",
+                    button {
+                        class: if effective_side_tab == "related" { "chip active" } else { "chip" },
+                        onclick: move |_| side_tab.set("related"),
+                        {tr(&ui_lang, "Related")}
+                    }
+                    if has_live_chat {
+                        button {
+                            class: if effective_side_tab == "chat" { "chip active" } else { "chip" },
+                            onclick: move |_| side_tab.set("chat"),
+                            {tr(&ui_lang, "Live Chat")}
+                        }
+                    }
+                    if has_transcript {
+                        button {
+                            class: if effective_side_tab == "transcript" { "chip active" } else { "chip" },
+                            onclick: move |_| side_tab.set("transcript"),
+                            {tr(&ui_lang, "Transcript")}
+                        }
+                    }
+                }
+            }
+
+            if effective_side_tab == "chat" && has_live_chat {
+                div { class: "chat-panel",
+                    div { class: "chat-header",
+                        span { style: "font-weight: 700;", {tr(&ui_lang, "Live Chat")} }
+                        div { class: "row-gap",
+                            button {
+                                class: if !chat_mode_all() { "chip active" } else { "chip" },
+                                style: "padding: 4px 10px; font-size: 12px;",
+                                onclick: move |_| chat_mode_all.set(false),
+                                {tr(&ui_lang, "Top Chat")}
+                            }
+                            button {
+                                class: if chat_mode_all() { "chip active" } else { "chip" },
+                                style: "padding: 4px 10px; font-size: 12px;",
+                                onclick: move |_| chat_mode_all.set(true),
+                                {tr(&ui_lang, "Live Chat")}
+                            }
+                        }
+                    }
+                    div {
+                        class: "chat-messages",
+                        onscroll: move |_| {
+                            spawn(async move {
+                                let mut eval = document::eval(
+                                    "const el = document.querySelector('.chat-messages'); dioxus.send(el ? (el.scrollHeight - el.scrollTop - el.clientHeight <= 60) : true);",
+                                );
+                                if let Ok(at_bottom) = eval.recv::<bool>().await {
+                                    chat_at_bottom.set(at_bottom);
+                                }
+                            });
+                        },
+                        if let Some(err) = chat_error() {
+                            div { class: "status-box status-err", style: "padding: 8px 10px; margin: 0;",
+                                div { "{err}" }
+                                button {
+                                    class: "btn",
+                                    style: "margin-top: 6px; padding: 3px 10px; font-size: 12px;",
+                                    r#type: "button",
+                                    onclick: move |_| {
+                                        chat_error.set(None);
+                                        active_chat_key.set(None);
+                                        let next_tick = *chat_retry_tick.peek() + 1;
+                                        chat_retry_tick.set(next_tick);
+                                    },
+                                    {tr(&ui_lang, "Retry")}
+                                }
+                            }
+                        }
+                        if chat_messages.read().is_empty() && chat_error().is_none() {
+                            div { class: "card-sub", {tr(&ui_lang, "Waiting for chat messages...")} }
+                        }
+                        for (midx, m) in chat_messages.read().iter().enumerate() {
+                            {
+                                let role_class = match m.role {
+                                    ChatRole::Owner => "chat-author chat-owner",
+                                    ChatRole::Moderator => "chat-author chat-mod",
+                                    ChatRole::Member => "chat-author chat-member",
+                                    ChatRole::Viewer => "chat-author",
+                                };
+                                let msg_class = if m.paid.is_some() {
+                                    "chat-msg chat-paid"
+                                } else {
+                                    "chat-msg"
+                                };
+                                let key_id = if m.id.is_empty() {
+                                    format!("cm-{midx}")
+                                } else {
+                                    m.id.clone()
+                                };
+                                rsx! {
+                                    div { class: "{msg_class}", key: "{key_id}",
+                                        if let Some(paid) = &m.paid {
+                                            div { style: "font-weight: 700; font-size: 12px; margin-bottom: 2px;", "{paid}" }
+                                        }
+                                        if let Some(photo) = &m.author_photo {
+                                            img {
+                                                class: "avatar-xs",
+                                                src: "{photo}",
+                                                loading: "lazy",
+                                                style: "vertical-align: middle; margin-right: 6px;",
+                                            }
+                                        }
+                                        span { class: "{role_class}", "{m.author}" }
+                                        if m.verified {
+                                            span {
+                                                style: "display: inline-flex; align-items: center; margin-right: 4px; color: var(--text-muted);",
+                                                IconVerified { size: 12 }
+                                            }
+                                        }
+                                        if m.runs.is_empty() {
+                                            span { "{m.text}" }
+                                        } else {
+                                            for (ridx, run) in m.runs.iter().enumerate() {
+                                                if let Some(url) = &run.emoji_url {
+                                                    {
+                                                        let alt_txt = run.emoji_alt.as_deref().unwrap_or("");
+                                                        rsx! {
+                                                            img {
+                                                                key: "cr-{ridx}",
+                                                                class: "chat-custom-emoji",
+                                                                src: "{url}",
+                                                                alt: "{alt_txt}",
+                                                                title: "{alt_txt}",
+                                                            }
+                                                        }
+                                                    }
+                                                } else if let Some(txt) = &run.text {
+                                                    span { key: "cr-{ridx}", "{txt}" }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if !chat_at_bottom() {
+                        div { style: "display: flex; justify-content: center; padding: 4px; border-top: 1px solid var(--border);",
+                            button {
+                                class: "btn",
+                                style: "padding: 3px 12px; font-size: 12px;",
+                                r#type: "button",
+                                onclick: move |_| {
+                                    chat_at_bottom.set(true);
+                                    let _ = document::eval(
+                                        "const el = document.querySelector('.chat-messages'); if (el) el.scrollTop = el.scrollHeight;",
+                                    );
+                                },
+                                {tr(&ui_lang, "Jump to latest")}
+                            }
+                        }
+                    }
+                    if !watch.as_ref().is_some_and(|w| w.live_chat_is_replay) {
+                        if *auth.signed_in.read() {
+                            form {
+                                class: "chat-form",
+                                onsubmit: {
+                                    let yt = ctx.yt.clone();
+                                    let cid = channel_id.clone();
+                                    let vid = video_id.clone();
+                                    move |e| {
+                                        e.prevent_default();
+                                        let msg = chat_draft.peek().trim().to_string();
+                                        if msg.is_empty() || *chat_sending.peek() {
+                                            return;
+                                        }
+                                        chat_sending.set(true);
+                                        chat_error.set(None);
+                                        let yt = yt.clone();
+                                        let cid = cid.clone();
+                                        let vid = vid.clone();
+                                        let srv_params = chat_send_params.peek().clone();
+                                        spawn(async move {
+                                            let ch_opt = (!cid.is_empty()).then_some(cid.as_str());
+                                            match yt.send_live_chat(&vid, ch_opt, &msg, srv_params.as_deref()).await {
+                                                Ok(()) => {
+                                                    chat_draft.set(String::new());
+                                                }
+                                                Err(e) => {
+                                                    chat_error.set(Some(e.to_string()));
+                                                }
+                                            }
+                                            chat_sending.set(false);
+                                        });
+                                    }
+                                },
+                                input {
+                                    class: "text-input",
+                                    style: "min-width: 0; flex: 1;",
+                                    placeholder: tr(&ui_lang, "Say something..."),
+                                    value: "{chat_draft()}",
+                                    oninput: move |e| chat_draft.set(e.value()),
+                                }
+                                button {
+                                    class: "btn btn-primary",
+                                    r#type: "submit",
+                                    disabled: chat_sending() || chat_draft().trim().is_empty(),
+                                    {tr(&ui_lang, "Submit")}
+                                }
+                            }
+                        } else {
+                            div { class: "chat-form",
+                                button {
+                                    class: "btn",
+                                    style: "width: 100%; justify-content: center;",
+                                    onclick: move |_| auth.show_auth_modal.set(true),
+                                    {tr(&ui_lang, "Sign in")}
+                                }
+                            }
+                        }
+                    }
+                }
+            } else if effective_side_tab == "transcript" && has_transcript {
+                TranscriptSidebarPanel {
+                    video_id: video_id.clone(),
+                    captions,
+                    action_status,
+                }
+            } else {
+                div { class: "row-gap", style: "justify-content: space-between; margin-bottom: 4px;",
+                    span { class: "card-sub", style: "font-weight: 600;", {tr(&ui_lang, "Up Next")} }
+                    label {
+                        class: "card-sub",
+                        style: "display: inline-flex; align-items: center; gap: 6px; cursor: pointer;",
+                        input {
+                            r#type: "checkbox",
+                            checked: settings.autoplay_next,
+                            onchange: {
+                                let ctx = ctx.clone();
+                                move |e| {
+                                    let checked = e.checked();
+                                    let next = ctx.apply_settings(|st| st.autoplay_next = checked);
+                                    nav.settings.set(next);
+                                }
+                            },
+                        }
+                        {tr(&ui_lang, "Autoplay next")}
+                    }
+                }
+
+                {
+                    let resolved_pl: Option<(String, Option<String>, Vec<VideoItem>)> = watch
+                        .as_ref()
+                        .and_then(|w| w.playlist.as_ref())
+                        .filter(|pl| !pl.items.is_empty())
+                        .map(|pl| (pl.title.clone(), Some(pl.id.clone()), pl.items.clone()))
+                        .or_else(|| {
+                            player
+                                .local_playlist_context
+                                .read()
+                                .clone()
+                                .filter(|(_, items)| items.iter().any(|v| v.id == video_id))
+                                .map(|(title, items)| (title, None, items))
+                        });
+                    let shuffle_on = (player.shuffle)();
+                    let repeat_mode = (player.repeat_mode)();
+                    if let Some((pl_title, pl_id_opt, pl_items)) = resolved_pl {
+                        let cur_pos = pl_items
+                            .iter()
+                            .position(|v| v.id == video_id)
+                            .map(|i| i + 1)
+                            .unwrap_or(0);
+                        let total_pl = pl_items.len();
+                        let pl_items_all = pl_items.clone();
+                        rsx! {
+                            div { class: "panel-card",
+                                div { class: "row-gap", style: "justify-content: space-between; margin-bottom: 8px;",
+                                    div { style: "min-width: 0; flex: 1;",
+                                        div { style: "font-weight: 700; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;", "{pl_title}" }
+                                        div { class: "card-sub", "{cur_pos} / {total_pl}" }
+                                    }
+                                    div { class: "row-gap", style: "gap: 4px;",
+                                        button {
+                                            class: if shuffle_on { "icon-btn btn-active" } else { "icon-btn" },
+                                            style: "width: 28px; height: 28px;",
+                                            r#type: "button",
+                                            title: tr(&ui_lang, "Shuffle"),
+                                            onclick: move |_| player.toggle_shuffle(),
+                                            IconShuffle { size: 15 }
+                                        }
+                                        button {
+                                            class: if repeat_mode != 0 { "icon-btn btn-active" } else { "icon-btn" },
+                                            style: "width: 28px; height: 28px;",
+                                            r#type: "button",
+                                            title: match repeat_mode {
+                                                1 => tr(&ui_lang, "Repeat All"),
+                                                2 => tr(&ui_lang, "Repeat One"),
+                                                _ => tr(&ui_lang, "Repeat"),
+                                            },
+                                            onclick: move |_| {
+                                                let next = (*player.repeat_mode.peek() + 1) % 3;
+                                                player.repeat_mode.set(next);
+                                            },
+                                            if repeat_mode == 2 {
+                                                IconRepeatOne { size: 15 }
+                                            } else {
+                                                IconRepeat { size: 15 }
+                                            }
+                                        }
+                                        button {
+                                            class: "btn",
+                                            style: "padding: 4px 10px; font-size: 12px;",
+                                            r#type: "button",
+                                            onclick: {
+                                                let lang = ui_lang.clone();
+                                                move |_| {
+                                                    for v in &pl_items_all {
+                                                        player.enqueue_end(v.clone());
+                                                    }
+                                                    action_status.set(Some((false, format!("{} {}", pl_items_all.len(), tr(&lang, "videos added to queue")))));
+                                                }
+                                            },
+                                            {tr(&ui_lang, "Add all")}
+                                        }
+                                    }
+                                }
+                                div { class: "watch-playlist-scroll",
+                                    for (pidx, pv) in pl_items.iter().enumerate() {
+                                        {
+                                            let pid_nav = pl_id_opt.clone();
+                                            let vid_id = pv.id.clone();
+                                            let is_cur = pv.id == video_id;
+                                            let pl_items_click = pl_items.clone();
+                                            rsx! {
+                                                div {
+                                                    class: "related-item",
+                                                    style: if is_cur {
+                                                        "margin-bottom: 8px; background: rgba(62, 166, 255, 0.14); border-radius: 8px; padding: 4px;"
+                                                    } else {
+                                                        "margin-bottom: 8px;"
+                                                    },
+                                                    key: "pl-{pv.id}-{pidx}",
+                                                    onclick: move |_| {
+                                                        player.set_queue_and_play(pl_items_click.clone(), pidx, pid_nav.clone());
+                                                        nav.navigate(Route::watch(vid_id.clone(), pid_nav.clone()));
+                                                    },
+                                                    div { class: "thumb-wrap",
+                                                        img { class: "thumb-img", src: "{pv.thumbnail}", loading: "lazy" }
+                                                        if let Some(dur) = &pv.duration_text {
+                                                            span { class: "badge-duration", "{dur}" }
+                                                        }
+                                                    }
+                                                    div {
+                                                        div { class: "card-title", "{pv.title}" }
+                                                        div { class: "card-sub", "{pv.channel_name}" }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        rsx! {}
+                    }
+                }
+
+                for item in related_items.read().iter().cloned() {
+                    match item {
+                        Item::Video(rv) if !is_filtered(&rv, &settings) => {
+                            let vid_id = rv.id.clone();
+                            let rv_click = rv.clone();
+                            let ch_id = rv.channel_id.clone();
+                            rsx! {
+                                div {
+                                    class: "related-item",
+                                    key: "rel-{rv.id}",
+                                    onclick: move |_| {
+                                        player.open_video(rv_click.clone(), None);
+                                        nav.navigate(Route::watch(vid_id.clone(), None));
+                                    },
+                                    div { class: "thumb-wrap",
+                                        img { class: "thumb-img", src: "{rv.thumbnail}", loading: "lazy" }
+                                        if rv.is_live {
+                                            span { class: "badge-duration badge-live", {tr(&ui_lang, "LIVE")} }
+                                        } else if let Some(dur) = &rv.duration_text {
+                                            span { class: "badge-duration", "{dur}" }
+                                        }
+                                    }
+                                    div {
+                                        div { class: "card-title", "{rv.title}" }
+                                        if !rv.channel_name.is_empty() {
+                                            div {
+                                                class: if ch_id.is_some() { "card-sub link-muted" } else { "card-sub" },
+                                                style: if ch_id.is_some() { "cursor: pointer;" } else { "" },
+                                                onclick: move |e: MouseEvent| {
+                                                    if let Some(cid) = &ch_id {
+                                                        e.stop_propagation();
+                                                        nav.navigate(Route::Channel { channel_id: cid.clone() });
+                                                    }
+                                                },
+                                                "{rv.channel_name}"
+                                            }
+                                        }
+                                        if let Some(views) = &rv.views_text {
+                                            div { class: "card-sub", "{views}" }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        Item::Playlist(rp) => {
+                            let pid = rp.id.clone();
+                            let first_vid = rp.first_video_id.clone();
+                            let thumb_opt = rp.thumbnail.clone().filter(|t| !t.trim().is_empty());
+                            let ch_opt = rp.channel_name.clone().filter(|s| !s.trim().is_empty());
+                            rsx! {
+                                div {
+                                    class: "related-item",
+                                    key: "rel-pl-{rp.id}",
+                                    onclick: move |_| {
+                                        if pid.starts_with("RD")
+                                            && let Some(vid) = &first_vid
+                                        {
+                                            nav.navigate(Route::watch(vid.clone(), Some(pid.clone())));
+                                        } else {
+                                            nav.navigate(Route::Playlist {
+                                                playlist_id: pid.clone(),
+                                                is_local: false,
+                                            });
+                                        }
+                                    },
+                                    div { class: "thumb-wrap",
+                                        if let Some(thumb) = thumb_opt {
+                                            img { class: "thumb-img", src: "{thumb}", loading: "lazy" }
+                                        } else {
+                                            div {
+                                                class: "thumb-img",
+                                                style: "display: flex; align-items: center; justify-content: center; color: var(--text-muted); font-size: 12px;",
+                                                {tr(&ui_lang, "Playlist")}
+                                            }
+                                        }
+                                        if let Some(cnt) = &rp.video_count_text {
+                                            span { class: "badge-duration", "{cnt}" }
+                                        }
+                                    }
+                                    div {
+                                        div { class: "card-title", "{rp.title}" }
+                                        div { class: "card-sub",
+                                            if let Some(ch) = ch_opt {
+                                                {format!("{ch} · {}", tr(&ui_lang, "Playlist"))}
+                                            } else {
+                                                {tr(&ui_lang, "Playlist")}
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        _ => rsx! {},
+                    }
+                }
+
+                if let Some(err) = related_error() {
+                    div { class: "status-box status-err", style: "padding: 8px 12px;", "{err}" }
+                }
+
+                if let Some(rtok) = related_cont() {
+                    div { class: "center-actions",
+                        button {
+                            class: "btn",
+                            disabled: related_loading_more(),
+                            onclick: {
+                                let mut trigger_more = run_related_load_more.clone();
+                                move |_| {
+                                    trigger_more(rtok.clone());
+                                }
+                            },
+                            {if related_loading_more() { tr(&ui_lang, "Loading...") } else { tr(&ui_lang, "Load more") }}
+                        }
+                    }
+                    if settings.infinite_scroll {
+                        div { id: "yt-inf-watch-related", class: "infinite-sentinel" }
+                    }
+                }
+            }
+        }
+    };
+
+    let mini_banner = rsx! {
+        if force_mini {
+            div {
+                class: "status-box row-gap",
+                style: "justify-content: space-between; margin: 0; width: 100%; height: 100%; align-items: center; padding: 20px;",
+                span { style: "font-weight: 600;", {tr(&ui_lang, "Playing in Mini-player")} }
+                button {
+                    class: "btn btn-primary",
+                    r#type: "button",
+                    onclick: move |_| player.force_mini.set(false),
+                    {tr(&ui_lang, "Restore")}
+                }
+            }
+        }
+    };
+
+    let poster_url = active_media
+        .as_ref()
+        .map(|a| a.video.thumbnail.clone())
+        .filter(|t| !t.is_empty())
+        .unwrap_or_else(|| default_thumb(&video_id));
+    let show_ambient = settings.ambient_mode
+        && !poster_url.is_empty()
+        && !poster_url.contains('\'')
+        && !poster_url.contains('"');
+
+    if theater {
+        rsx! {
+            div {
+                class: "watch-layout theater-mode",
+                tabindex: "-1",
+                onkeydown: move |e: KeyboardEvent| {
+                    if e.key() == Key::Escape {
+                        show_download_menu.set(false);
+                        show_playlist_menu.set(false);
+                        show_share_menu.set(false);
+                        show_notif_menu.set(false);
+                    }
+                },
+                div { class: "watch-theater-slot",
+                    div { class: "watch-player-wrap",
+                        if show_ambient {
+                            div {
+                                class: "ambient-glow",
+                                style: "background-image: url('{poster_url}');",
+                            }
+                        }
+                        div { id: "yt-watch-player-slot", class: "player-slot slot-theater",
+                            {mini_banner}
+                        }
+                    }
+                }
+                div { class: "watch-main-grid",
+                    div { {meta_panel} }
+                    {sidebar_panel}
+                }
+            }
+        }
+    } else {
+        rsx! {
+            div {
+                class: "watch-layout",
+                tabindex: "-1",
+                onkeydown: move |e: KeyboardEvent| {
+                    if e.key() == Key::Escape {
+                        show_download_menu.set(false);
+                        show_playlist_menu.set(false);
+                        show_share_menu.set(false);
+                        show_notif_menu.set(false);
+                    }
+                },
+                div {
+                    div { class: "watch-player-wrap",
+                        if show_ambient {
+                            div {
+                                class: "ambient-glow",
+                                style: "background-image: url('{poster_url}');",
+                            }
+                        }
+                        div { id: "yt-watch-player-slot", class: "player-slot",
+                            {mini_banner}
+                        }
+                    }
+                    {meta_panel}
+                }
+                {sidebar_panel}
+            }
+        }
+    }
+}

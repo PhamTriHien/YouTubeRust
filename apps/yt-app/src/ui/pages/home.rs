@@ -1,0 +1,509 @@
+use crate::state::{AppContext, AuthState, NavState, Route};
+use crate::ui::cards::{PlaylistCard, ShortCard, VideoCard};
+use crate::ui::icons::*;
+use dioxus::prelude::*;
+use std::collections::HashSet;
+use yt_core::{HomeChip, Item, VideoItem, explore_categories};
+use yt_store::{is_filtered, recommend};
+
+const TAB_YT_HOME: &str = "__yt_home__";
+const TAB_FOR_YOU: &str = "__for_you__";
+
+fn item_dedup_key(it: &Item) -> String {
+    match it {
+        Item::Video(v) => format!("v:{}", v.id),
+        Item::Playlist(p) => format!("p:{}", p.id),
+        Item::Channel(c) => format!("c:{}", c.id),
+        Item::Post(post) => format!("post:{}", post.id),
+    }
+}
+
+#[component]
+pub fn HomePage() -> Element {
+    let ctx = use_context::<AppContext>();
+    let auth = use_context::<AuthState>();
+    let mut nav = use_context::<NavState>();
+
+    let has_for_you = recommend::available(&ctx.store);
+    let categories = explore_categories();
+    let initial_signed = *auth.signed_in.peek();
+    let initial_ver = *auth.version.peek();
+
+    let mut selected_tab = use_signal(|| TAB_YT_HOME.to_string());
+    let mut selected_chip = use_signal(|| None::<(Option<String>, Option<String>)>);
+    let mut active_chip_title = use_signal(|| None::<String>);
+    let mut home_chips = use_signal(Vec::<HomeChip>::new);
+    let mut items = use_signal(Vec::<Item>::new);
+    let mut continuation = use_signal(|| None::<String>);
+    let mut loading = use_signal(|| false);
+    let mut loading_more = use_signal(|| false);
+    let mut error = use_signal(|| None::<String>);
+    let mut load_more_error = use_signal(|| None::<String>);
+    let mut reload_tick = use_signal(|| 0u64);
+    let mut anon_home_fallback = use_signal(|| false);
+
+    let mut prev_signed = use_signal(|| initial_signed);
+    let mut prev_auth_ver = use_signal(|| initial_ver);
+    let mut load_seq = use_signal(|| 0u64);
+    let mut inf_epoch = use_signal(|| 0u64);
+    let mut inf_triggered = use_signal(|| None::<String>);
+    let mut last_fetch =
+        use_signal(|| None::<(String, Option<(Option<String>, Option<String>)>, bool, u64, u64, u64)>);
+
+    use_drop(|| {
+        crate::ui::shell::stop_infinite_observer("yt-inf-home");
+    });
+
+    let ctx_load = ctx.clone();
+    use_effect(move || {
+        let signed = *auth.signed_in.read();
+        let auth_ver = *auth.version.read();
+        let tick = *reload_tick.read();
+        let home_tick = *nav.home_refresh_tick.read();
+        let was_signed = *prev_signed.peek();
+        let prev_ver = *prev_auth_ver.peek();
+
+        let mut tab = selected_tab.cloned();
+        let mut chip = selected_chip.cloned();
+
+        if signed != was_signed || auth_ver != prev_ver {
+            prev_signed.set(signed);
+            prev_auth_ver.set(auth_ver);
+            anon_home_fallback.set(false);
+            tab = TAB_YT_HOME.to_string();
+            chip = None;
+            if *selected_tab.peek() != TAB_YT_HOME {
+                selected_tab.set(TAB_YT_HOME.to_string());
+            }
+            if selected_chip.peek().is_some() {
+                selected_chip.set(None);
+            }
+            if active_chip_title.peek().is_some() {
+                active_chip_title.set(None);
+            }
+            home_chips.set(Vec::new());
+        } else if tab == TAB_FOR_YOU && !recommend::available(&ctx_load.store) {
+            tab = explore_categories()[0].1.to_string();
+            chip = None;
+            selected_tab.set(tab.clone());
+            if selected_chip.peek().is_some() {
+                selected_chip.set(None);
+            }
+            if active_chip_title.peek().is_some() {
+                active_chip_title.set(None);
+            }
+        }
+
+        let key = (tab.clone(), chip.clone(), signed, auth_ver, tick, home_tick);
+        if last_fetch.peek().as_ref() == Some(&key) {
+            return;
+        }
+        last_fetch.set(Some(key));
+
+        let seq = *load_seq.peek() + 1;
+        load_seq.set(seq);
+        loading.set(true);
+        loading_more.set(false);
+        error.set(None);
+        load_more_error.set(None);
+        items.set(Vec::new());
+        continuation.set(None);
+        inf_triggered.set(None);
+        if tab != TAB_YT_HOME {
+            home_chips.set(Vec::new());
+        }
+
+        let yt = ctx_load.yt.clone();
+        let store = ctx_load.store.clone();
+        spawn(async move {
+            if tab == TAB_YT_HOME {
+                let (c_params, c_cont) = match &chip {
+                    Some((p, c)) => (p.as_deref(), c.as_deref()),
+                    None => (None, None),
+                };
+                match yt.home_feed(c_params, c_cont).await {
+                    Ok(feed) => {
+                        if *load_seq.peek() == seq {
+                            if !signed
+                                && chip.is_none()
+                                && feed.page.items.is_empty()
+                                && feed.chips.is_empty()
+                            {
+                                let fallback = if recommend::available(&store) {
+                                    TAB_FOR_YOU.to_string()
+                                } else {
+                                    explore_categories()[0].1.to_string()
+                                };
+                                anon_home_fallback.set(true);
+                                selected_tab.set(fallback);
+                                return;
+                            }
+                            if !feed.chips.is_empty() {
+                                if active_chip_title.peek().is_none()
+                                    && let Some(sel) = feed.chips.iter().find(|c| c.selected)
+                                {
+                                    active_chip_title.set(Some(sel.title.clone()));
+                                }
+                                home_chips.set(feed.chips);
+                            }
+                            items.set(feed.page.items);
+                            continuation.set(feed.page.continuation);
+                            loading.set(false);
+                        }
+                    }
+                    Err(e) => {
+                        if *load_seq.peek() == seq {
+                            if !signed && chip.is_none() {
+                                let fallback = if recommend::available(&store) {
+                                    TAB_FOR_YOU.to_string()
+                                } else {
+                                    explore_categories()[0].1.to_string()
+                                };
+                                anon_home_fallback.set(true);
+                                selected_tab.set(fallback);
+                                return;
+                            }
+                            error.set(Some(e.to_string()));
+                            loading.set(false);
+                        }
+                    }
+                }
+            } else if tab == TAB_FOR_YOU {
+                let res = recommend::for_you(&store, &yt).await;
+                if *load_seq.peek() == seq {
+                    items.set(res);
+                    loading.set(false);
+                }
+            } else {
+                match yt.explore(&tab).await {
+                    Ok(page) => {
+                        if *load_seq.peek() == seq {
+                            items.set(page.items);
+                            continuation.set(page.continuation);
+                            loading.set(false);
+                        }
+                    }
+                    Err(e) => {
+                        if *load_seq.peek() == seq {
+                            error.set(Some(e.to_string()));
+                            loading.set(false);
+                        }
+                    }
+                }
+            }
+        });
+    });
+
+    let run_load_more = {
+        let yt = ctx.yt.clone();
+        move |token: String, is_yt_home: bool| {
+            if *loading_more.peek() {
+                return;
+            }
+            let seq = *load_seq.peek();
+            loading_more.set(true);
+            load_more_error.set(None);
+            let yt = yt.clone();
+            spawn(async move {
+                let res = if is_yt_home && *auth.signed_in.peek() {
+                    yt.authed_browse_continue(&token).await
+                } else {
+                    yt.browse_continue(&token).await
+                };
+                if *load_seq.peek() == seq {
+                    match res {
+                        Ok(page) => {
+                            let mut existing = items.write();
+                            let mut seen: HashSet<String> =
+                                existing.iter().map(item_dedup_key).collect();
+                            for it in page.items {
+                                if seen.insert(item_dedup_key(&it)) {
+                                    existing.push(it);
+                                }
+                            }
+                            continuation.set(page.continuation);
+                        }
+                        Err(e) => load_more_error.set(Some(e.to_string())),
+                    }
+                    loading_more.set(false);
+                }
+            });
+        }
+    };
+
+    let inf_load_more = run_load_more.clone();
+    use_effect(move || {
+        let enabled = nav.settings.read().infinite_scroll;
+        let is_loading = loading();
+        let is_loading_more = loading_more();
+        let has_err = load_more_error().is_some();
+        let cont = continuation();
+        let is_yt_home = selected_tab() == TAB_YT_HOME;
+        let next_ep = *inf_epoch.peek() + 1;
+        inf_epoch.set(next_ep);
+
+        if !enabled || is_loading || is_loading_more || has_err {
+            crate::ui::shell::stop_infinite_observer("yt-inf-home");
+            return;
+        }
+        let Some(token) = cont else {
+            crate::ui::shell::stop_infinite_observer("yt-inf-home");
+            return;
+        };
+        if inf_triggered.peek().as_deref() == Some(token.as_str()) {
+            crate::ui::shell::stop_infinite_observer("yt-inf-home");
+            return;
+        }
+        let mut eval = crate::ui::shell::observe_infinite_sentinel("yt-inf-home");
+        let mut trigger_load = inf_load_more.clone();
+        spawn(async move {
+            if let Ok(true) = eval.recv::<bool>().await {
+                if *inf_epoch.peek() != next_ep
+                    || *loading.peek()
+                    || *loading_more.peek()
+                    || load_more_error.peek().is_some()
+                    || continuation.peek().as_deref() != Some(token.as_str())
+                    || inf_triggered.peek().as_deref() == Some(token.as_str())
+                {
+                    return;
+                }
+                inf_triggered.set(Some(token.clone()));
+                trigger_load(token, is_yt_home);
+            }
+        });
+    });
+
+    let signed_in = *auth.signed_in.read();
+    let cur_tab = selected_tab();
+    let cur_chip_title = active_chip_title();
+    let chips_snapshot = home_chips.read().clone();
+    let progress_map = ctx.store.progress_map();
+    let settings = nav.settings.read().clone();
+    let ui_lang = settings.ui_language.clone();
+    let total_loaded = items.read().len();
+    let filtered_items: Vec<Item> = items
+        .read()
+        .iter()
+        .filter(|it| match it {
+            Item::Video(v) => !is_filtered(v, &settings),
+            Item::Playlist(_) => true,
+            _ => false,
+        })
+        .cloned()
+        .collect();
+
+    let mut main_items = Vec::new();
+    let mut shorts_items: Vec<VideoItem> = Vec::new();
+    for it in filtered_items {
+        match it {
+            Item::Video(v) if v.is_short => shorts_items.push(v),
+            other => main_items.push(other),
+        }
+    }
+
+    rsx! {
+        div { class: "row-gap", style: "justify-content: space-between; align-items: flex-start; margin-bottom: 12px;",
+            div { class: "chips-row", style: "margin-bottom: 0; flex: 1;",
+                if signed_in || !anon_home_fallback() {
+                    button {
+                        class: if cur_tab == TAB_YT_HOME { "chip active" } else { "chip" },
+                        onclick: move |_| {
+                            selected_tab.set(TAB_YT_HOME.into());
+                            selected_chip.set(None);
+                            active_chip_title.set(None);
+                        },
+                        {crate::i18n::tr(&ui_lang, "Home")}
+                    }
+                }
+                if has_for_you {
+                    button {
+                        class: if cur_tab == TAB_FOR_YOU { "chip active" } else { "chip" },
+                        onclick: move |_| {
+                            selected_tab.set(TAB_FOR_YOU.into());
+                            selected_chip.set(None);
+                            active_chip_title.set(None);
+                        },
+                        {crate::i18n::tr(&ui_lang, "For You")}
+                    }
+                }
+                for (name, id) in categories.iter() {
+                    button {
+                        class: if cur_tab == *id { "chip active" } else { "chip" },
+                        onclick: {
+                            let cid = (*id).to_string();
+                            move |_| {
+                                selected_tab.set(cid.clone());
+                                selected_chip.set(None);
+                                active_chip_title.set(None);
+                            }
+                        },
+                        {crate::i18n::tr(&ui_lang, name)}
+                    }
+                }
+            }
+            if cur_tab == TAB_FOR_YOU {
+                button {
+                    class: "btn",
+                    disabled: loading(),
+                    onclick: {
+                        let store = ctx.store.clone();
+                        move |_| {
+                            store.clear_caches();
+                            let n = *reload_tick.peek() + 1;
+                            reload_tick.set(n);
+                        }
+                    },
+                    IconRefresh { size: 15 }
+                    span { {if loading() { crate::i18n::tr(&ui_lang, "Refreshing...") } else { crate::i18n::tr(&ui_lang, "Refresh") }} }
+                }
+            }
+        }
+
+        if cur_tab == TAB_YT_HOME && !chips_snapshot.is_empty() {
+            div { class: "chips-row",
+                for (cidx, chip) in chips_snapshot.into_iter().enumerate() {
+                    {
+                        let chip_title = chip.title.clone();
+                        let chip_params = chip.params.clone();
+                        let chip_cont = chip.continuation.clone();
+                        let active = match &cur_chip_title {
+                            Some(sel_t) => sel_t == &chip_title,
+                            None => chip.selected,
+                        };
+                        rsx! {
+                            button {
+                                class: if active { "chip active" } else { "chip" },
+                                key: "hc-{cidx}-{chip.title}",
+                                onclick: move |_| {
+                                    active_chip_title.set(Some(chip_title.clone()));
+                                    selected_chip.set(Some((chip_params.clone(), chip_cont.clone())));
+                                },
+                                "{chip.title}"
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some(err) = error() {
+            div { class: "status-box status-err",
+                p { "{err}" }
+                button {
+                    class: "btn",
+                    style: "margin-top: 10px;",
+                    onclick: move |_| {
+                        let n = *reload_tick.peek() + 1;
+                        reload_tick.set(n);
+                    },
+                    {crate::i18n::tr(&ui_lang, "Retry")}
+                }
+            }
+        } else if loading() {
+            div { class: "video-grid",
+                for i in 0..12 {
+                    div { class: "skel-card", key: "skel-{i}" }
+                }
+            }
+        } else {
+            if main_items.is_empty() && shorts_items.is_empty() {
+                if total_loaded > 0 && settings.hide_shorts {
+                    div { class: "status-box",
+                        {crate::i18n::tr(&ui_lang, "All loaded videos are Shorts (hidden by your Hide Shorts setting).")}
+                    }
+                } else {
+                    div { class: "status-box", {crate::i18n::tr(&ui_lang, "No videos available.")} }
+                }
+            } else {
+                if !main_items.is_empty() {
+                    div { class: "video-grid",
+                        for item in main_items.into_iter() {
+                            match item {
+                                Item::Video(v) => {
+                                    let prog = progress_map.get(&v.id).copied();
+                                    rsx! {
+                                        VideoCard {
+                                            key: "v-{v.id}",
+                                            video: v,
+                                            progress: prog,
+                                            on_open: move |vid: VideoItem| {
+                                                if vid.is_short {
+                                                    nav.navigate(Route::Shorts { video_id: Some(vid.id) });
+                                                } else {
+                                                    nav.navigate(Route::watch(vid.id, None));
+                                                }
+                                            },
+                                            on_channel: move |cid: String| nav.navigate(Route::Channel { channel_id: cid }),
+                                        }
+                                    }
+                                }
+                                Item::Playlist(p) => rsx! {
+                                    PlaylistCard {
+                                        key: "p-{p.id}",
+                                        playlist: p,
+                                        on_open: move |pid: String| nav.navigate(Route::Playlist {
+                                            playlist_id: pid,
+                                            is_local: false,
+                                        }),
+                                    }
+                                },
+                                _ => rsx! {},
+                            }
+                        }
+                    }
+                }
+
+                if !shorts_items.is_empty() {
+                    div { class: "row-gap", style: "margin: 20px 0 12px; gap: 8px;",
+                        span { style: "color: var(--accent); display: inline-flex; align-items: center;",
+                            IconShorts { size: 20 }
+                        }
+                        h2 { style: "font-size: 16px; font-weight: 700;", {crate::i18n::tr(&ui_lang, "Shorts")} }
+                    }
+                    div { class: "shorts-grid",
+                        for sv in shorts_items.into_iter() {
+                            ShortCard {
+                                key: "sh-{sv.id}",
+                                video: sv,
+                                on_open: move |vid: VideoItem| nav.navigate(Route::Shorts {
+                                    video_id: Some(vid.id),
+                                }),
+                            }
+                        }
+                    }
+                }
+            }
+
+            if let Some(err) = load_more_error() {
+                div { class: "status-box status-err", "{err}" }
+            }
+
+            if let Some(tok) = continuation() {
+                if settings.infinite_scroll && !loading() && !loading_more() && load_more_error().is_none() {
+                    div { id: "yt-inf-home", class: "infinite-sentinel" }
+                }
+                div { class: "center-actions",
+                    button {
+                        class: "btn",
+                        disabled: loading_more(),
+                        onclick: {
+                            let mut btn_load = run_load_more.clone();
+                            let is_yt_home = cur_tab == TAB_YT_HOME;
+                            move |_| {
+                                inf_triggered.set(Some(tok.clone()));
+                                btn_load(tok.clone(), is_yt_home);
+                            }
+                        },
+                        if loading_more() {
+                            {crate::i18n::tr(&ui_lang, "Loading...")}
+                        } else if load_more_error().is_some() {
+                            {crate::i18n::tr(&ui_lang, "Retry")}
+                        } else {
+                            {crate::i18n::tr(&ui_lang, "Load more")}
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
