@@ -3282,7 +3282,7 @@ mod cdp {
     use std::io::{Read, Write};
     use std::net::{TcpListener, TcpStream};
     use std::path::PathBuf;
-    #[cfg(any(windows, test))]
+    #[cfg(windows)]
     use std::path::Path;
     use std::process::Command;
     use std::sync::Arc;
@@ -3293,7 +3293,7 @@ mod cdp {
 
     const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 
-    #[cfg(any(windows, test))]
+    #[cfg(windows)]
     pub(super) fn parse_command_exe_path(cmd: &str) -> Option<PathBuf> {
         let trimmed = cmd.trim();
         if trimmed.is_empty() {
@@ -3317,7 +3317,7 @@ mod cdp {
         (!exe.is_empty()).then(|| PathBuf::from(exe))
     }
 
-    #[cfg(any(windows, test))]
+    #[cfg(windows)]
     pub(super) fn identify_chromium_browser(path: &Path) -> Option<&'static str> {
         let fname = path.file_name()?.to_str()?.to_ascii_lowercase();
         let full = path.to_string_lossy().to_ascii_lowercase();
@@ -4949,7 +4949,7 @@ youtube.com\tFALSE\t/\tTRUE\t1800000000\tSID\tsid_val
         assert_eq!(s2.account.as_ref(), Some(&web_acc));
     }
 
-    #[cfg(feature = "browser-login")]
+    #[cfg(all(windows, feature = "browser-login"))]
     #[test]
     fn parse_command_exe_path_handles_quoted_and_unquoted_commands() {
         assert_eq!(
@@ -4971,7 +4971,7 @@ youtube.com\tFALSE\t/\tTRUE\t1800000000\tSID\tsid_val
         assert_eq!(cdp::parse_command_exe_path("   "), None);
     }
 
-    #[cfg(feature = "browser-login")]
+    #[cfg(all(windows, feature = "browser-login"))]
     #[test]
     fn identify_chromium_browser_recognizes_coccoc_and_skips_firefox() {
         use std::path::Path;
