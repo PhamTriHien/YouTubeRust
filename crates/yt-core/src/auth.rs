@@ -3281,7 +3281,9 @@ mod cdp {
     use std::collections::{BTreeMap, HashSet};
     use std::io::{Read, Write};
     use std::net::{TcpListener, TcpStream};
-    use std::path::{Path, PathBuf};
+    use std::path::PathBuf;
+    #[cfg(any(windows, test))]
+    use std::path::Path;
     use std::process::Command;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -3291,6 +3293,7 @@ mod cdp {
 
     const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 
+    #[cfg(any(windows, test))]
     pub(super) fn parse_command_exe_path(cmd: &str) -> Option<PathBuf> {
         let trimmed = cmd.trim();
         if trimmed.is_empty() {
@@ -3314,6 +3317,7 @@ mod cdp {
         (!exe.is_empty()).then(|| PathBuf::from(exe))
     }
 
+    #[cfg(any(windows, test))]
     pub(super) fn identify_chromium_browser(path: &Path) -> Option<&'static str> {
         let fname = path.file_name()?.to_str()?.to_ascii_lowercase();
         let full = path.to_string_lossy().to_ascii_lowercase();

@@ -201,7 +201,7 @@ jobs:
   build-macos:
     name: Build macOS (${{ matrix.arch }})
     needs: prepare
-    runs-on: macos-14
+    runs-on: macos-15
     strategy:
       fail-fast: false
       matrix:
@@ -334,7 +334,7 @@ jobs:
           if [ -n "${MACOS_CERT_P12_BASE64:-}" ] && [ -n "${MACOS_SIGN_IDENTITY:-}" ]; then
             KEYCHAIN="${RUNNER_TEMP}/signing.keychain-db"
             P12_FILE="${RUNNER_TEMP}/cert.p12"
-            printf '%s' "${MACOS_CERT_P12_BASE64}" | base64 --decode > "${P12_FILE}"
+            P12_FILE="${P12_FILE}" python3 -c 'import base64, os; open(os.environ["P12_FILE"], "wb").write(base64.b64decode(os.environ["MACOS_CERT_P12_BASE64"].strip()))'
             security create-keychain -p "temp-keychain-pass" "${KEYCHAIN}"
             security set-keychain-settings -lut 21600 "${KEYCHAIN}"
             security unlock-keychain -p "temp-keychain-pass" "${KEYCHAIN}"
@@ -412,7 +412,7 @@ jobs:
             exit 1
           fi
           KS_FILE="${RUNNER_TEMP}/release.jks"
-          printf '%s' "${ANDROID_KEYSTORE_BASE64}" | base64 --decode > "${KS_FILE}"
+          KS_FILE="${KS_FILE}" python3 -c 'import base64, os; open(os.environ["KS_FILE"], "wb").write(base64.b64decode(os.environ["ANDROID_KEYSTORE_BASE64"].strip()))'
           export ANDROID_KEYSTORE_PATH="${KS_FILE}"
 
           gradle -p android assembleRelease --no-daemon
