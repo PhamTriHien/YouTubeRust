@@ -290,7 +290,19 @@ pub fn set_pip_window(enabled: bool, restore_size: Option<(u32, u32)>) {
             crate::android::enter_pip();
         }
     }
-    #[cfg(not(any(feature = "desktop", target_os = "android")))]
+    #[cfg(target_os = "ios")]
+    {
+        let _ = restore_size;
+        let mode = if enabled {
+            "picture-in-picture"
+        } else {
+            "inline"
+        };
+        let _ = dioxus::prelude::document::eval(&format!(
+            "(() => {{ const v = document.querySelector('video'); if (v && typeof v.webkitSetPresentationMode === 'function') {{ try {{ v.webkitSetPresentationMode('{mode}'); }} catch (_) {{}} }} }})();"
+        ));
+    }
+    #[cfg(not(any(feature = "desktop", target_os = "android", target_os = "ios")))]
     {
         let _ = (enabled, restore_size);
     }

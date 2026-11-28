@@ -71,3 +71,28 @@ jobs:
           echo "CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=$TOOLCHAIN/aarch64-linux-android26-clang" >> "$GITHUB_ENV"
       - name: Clippy (Android ARM64)
         run: cargo clippy --lib --target aarch64-linux-android --no-default-features --features mobile -p yt-app -- -D warnings
+
+  check-ios:
+    name: iOS ARM64 Clippy
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+          targets: aarch64-apple-ios
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: aarch64-apple-ios
+      - name: Configure iPhoneOS SDK toolchain
+        shell: bash
+        run: |
+          SDKROOT="$(xcrun --sdk iphoneos --show-sdk-path)"
+          echo "SDKROOT=${SDKROOT}" >> "$GITHUB_ENV"
+          echo "IPHONEOS_DEPLOYMENT_TARGET=15.0" >> "$GITHUB_ENV"
+          echo "CC_aarch64_apple_ios=$(xcrun --sdk iphoneos --find clang)" >> "$GITHUB_ENV"
+          echo "CXX_aarch64_apple_ios=$(xcrun --sdk iphoneos --find clang++)" >> "$GITHUB_ENV"
+          echo "AR_aarch64_apple_ios=$(xcrun --sdk iphoneos --find ar)" >> "$GITHUB_ENV"
+          echo "CFLAGS_aarch64_apple_ios=-isysroot ${SDKROOT} -miphoneos-version-min=15.0 -arch arm64" >> "$GITHUB_ENV"
+      - name: Clippy (iOS ARM64)
+        run: cargo clippy --bin yt-app --target aarch64-apple-ios --no-default-features --features mobile -p yt-app -- -D warnings

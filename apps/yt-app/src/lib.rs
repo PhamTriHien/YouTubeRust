@@ -152,7 +152,7 @@ pub fn run() {
     #[cfg(target_os = "android")]
     android::install_panic_hook();
 
-    #[cfg(not(target_os = "android"))]
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
     if let Ok(exe) = std::env::current_exe()
         && let Some(dir) = exe.parent()
     {
@@ -246,9 +246,17 @@ pub fn run() {
     #[cfg(not(feature = "desktop"))]
     {
         let _ = (initial_theme, init_w, init_h, init_x, init_y, init_max, init_tray);
-        dioxus::LaunchBuilder::new()
-            .with_context(app_ctx)
-            .launch(App);
+        #[allow(unused_mut)]
+        let mut builder = dioxus::LaunchBuilder::new().with_context(app_ctx);
+        #[cfg(all(feature = "mobile", target_os = "ios"))]
+        {
+            let ios_cfg = dioxus::mobile::Config::new().with_custom_head(
+                r#"<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">"#
+                    .to_string(),
+            );
+            builder = builder.with_cfg(ios_cfg);
+        }
+        builder.launch(App);
     }
 }
 

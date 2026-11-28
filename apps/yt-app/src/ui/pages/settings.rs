@@ -71,11 +71,11 @@ fn open_folder(dir: &Path) {
     {
         let _ = std::process::Command::new("open").arg(dir).spawn();
     }
-    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "android")))]
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "android"), not(target_os = "ios")))]
     {
         let _ = std::process::Command::new("xdg-open").arg(dir).spawn();
     }
-    #[cfg(target_os = "android")]
+    #[cfg(any(target_os = "android", target_os = "ios"))]
     {
         let _ = dir;
     }
@@ -1339,7 +1339,7 @@ pub fn SettingsPage() -> Element {
                         IconDownload { size: 15 }
                         span { {crate::i18n::tr(&ui_lang, "NewPipe JSON")} }
                     }
-                    if !cfg!(target_os = "android") {
+                    if !cfg!(any(target_os = "android", target_os = "ios")) {
                         button {
                             class: "btn",
                             onclick: {

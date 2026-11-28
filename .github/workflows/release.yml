@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v0.1.0)"
+        description: "Release tag (e.g. v0.1.1)"
         required: false
-        default: "v0.1.0"
+        default: "v0.1.1"
 
 permissions:
   contents: write
@@ -30,7 +30,7 @@ jobs:
           if [[ "${{ github.ref_type }}" == "tag" ]]; then
             TAG="${{ github.ref_name }}"
           else
-            TAG="${{ inputs.tag || 'v0.1.0' }}"
+            TAG="${{ inputs.tag || 'v0.1.1' }}"
           fi
           VERSION="${TAG#v}"
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
@@ -430,9 +430,234 @@ jobs:
           path: upload/*
           if-no-files-found: error
 
+  build-ios:
+    name: Build iOS (ARM64 IPA)
+    needs: prepare
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: aarch64-apple-ios
+      - name: Build iOS ARM64 Release Binary
+        shell: bash
+        run: |
+          set -euo pipefail
+          SDKROOT="$(xcrun --sdk iphoneos --show-sdk-path)"
+          export SDKROOT
+          export IPHONEOS_DEPLOYMENT_TARGET="15.0"
+          export CC_aarch64_apple_ios="$(xcrun --sdk iphoneos --find clang)"
+          export CXX_aarch64_apple_ios="$(xcrun --sdk iphoneos --find clang++)"
+          export AR_aarch64_apple_ios="$(xcrun --sdk iphoneos --find ar)"
+          export CFLAGS_aarch64_apple_ios="-isysroot ${SDKROOT} -miphoneos-version-min=15.0 -arch arm64"
+
+          cargo build --release --bin yt-app --target aarch64-apple-ios --no-default-features --features mobile -p yt-app
+          file target/aarch64-apple-ios/release/yt-app
+      - name: Assemble .app, Sign & Package .ipa
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
+          PKG_VERSION: ${{ needs.prepare.outputs.version }}
+          IOS_CERT_P12_BASE64: ${{ secrets.IOS_CERT_P12_BASE64 }}
+          IOS_CERT_PASSWORD: ${{ secrets.IOS_CERT_PASSWORD }}
+          IOS_SIGN_IDENTITY: ${{ secrets.IOS_SIGN_IDENTITY }}
+          IOS_PROVISIONING_PROFILE_BASE64: ${{ secrets.IOS_PROVISIONING_PROFILE_BASE64 }}
+        run: |
+          set -euo pipefail
+          PKG_DIR="ios-pkg"
+          APP_DIR="${PKG_DIR}/Payload/YouTubeRust.app"
+          mkdir -p "${APP_DIR}" upload
+
+          cp target/aarch64-apple-ios/release/yt-app "${APP_DIR}/YouTubeRust"
+          chmod 0755 "${APP_DIR}/YouTubeRust"
+
+          python3 - "${APP_DIR}" <<'PY'
+          import os, struct, sys, zlib
+
+          out_dir = sys.argv[1]
+
+          def write_rgb_png(path, size):
+              rows = []
+              cx, cy = size * 0.5, size * 0.5
+              left, right = size * 0.08, size * 0.92
+              top, bottom = size * 0.20, size * 0.80
+              radius = size * 0.14
+              inner_l, inner_r = left + radius, right - radius
+              inner_t, inner_b = top + radius, bottom - radius
+              tri_l, tri_r = cx - size * 0.10, cx + size * 0.16
+              bg = (18, 18, 22)
+              red = (230, 24, 35)
+              white = (255, 255, 255)
+              for y in range(size):
+                  row = bytearray([0])
+                  fy = y + 0.5
+                  for x in range(size):
+                      fx = x + 0.5
+                      inside = (left <= fx <= right) and (top <= fy <= bottom)
+                      if inside:
+                          dx = inner_l - fx if fx < inner_l else (fx - inner_r if fx > inner_r else 0.0)
+                          dy = inner_t - fy if fy < inner_t else (fy - inner_b if fy > inner_b else 0.0)
+                          if dx * dx + dy * dy > radius * radius:
+                              inside = False
+                      if not inside:
+                          row.extend(bg)
+                      elif tri_l <= fx <= tri_r and abs(fy - cy) <= (tri_r - fx) * 0.57:
+                          row.extend(white)
+                      else:
+                          row.extend(red)
+                  rows.append(bytes(row))
+              raw = b"".join(rows)
+              def chunk(tag, data):
+                  return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xffffffff)
+              ihdr = struct.pack(">IIBBBBB", size, size, 8, 2, 0, 0, 0)
+              with open(path, "wb") as f:
+                  f.write(b"\x89PNG\r\n\x1a\n")
+                  f.write(chunk(b"IHDR", ihdr))
+                  f.write(chunk(b"IDAT", zlib.compress(raw, 9)))
+                  f.write(chunk(b"IEND", b""))
+
+          icons = [
+              ("AppIcon60x60@2x.png", 120),
+              ("AppIcon60x60@3x.png", 180),
+              ("AppIcon76x76@2x~ipad.png", 152),
+              ("AppIcon83.5x83.5@2x~ipad.png", 167),
+              ("AppIcon1024x1024.png", 1024),
+          ]
+          for fname, sz in icons:
+              write_rgb_png(os.path.join(out_dir, fname), sz)
+          PY
+
+          cat > "${APP_DIR}/Info.plist" <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleDevelopmentRegion</key>
+            <string>en</string>
+            <key>CFBundleDisplayName</key>
+            <string>YouTubeRust</string>
+            <key>CFBundleExecutable</key>
+            <string>YouTubeRust</string>
+            <key>CFBundleIdentifier</key>
+            <string>dev.youtuberust.app</string>
+            <key>CFBundleInfoDictionaryVersion</key>
+            <string>6.0</string>
+            <key>CFBundleName</key>
+            <string>YouTubeRust</string>
+            <key>CFBundlePackageType</key>
+            <string>APPL</string>
+            <key>CFBundleShortVersionString</key>
+            <string>${PKG_VERSION}</string>
+            <key>CFBundleVersion</key>
+            <string>${PKG_VERSION}</string>
+            <key>LSRequiresIPhoneOS</key>
+            <true/>
+            <key>MinimumOSVersion</key>
+            <string>15.0</string>
+            <key>UIDeviceFamily</key>
+            <array>
+              <integer>1</integer>
+              <integer>2</integer>
+            </array>
+            <key>UIRequiredDeviceCapabilities</key>
+            <array>
+              <string>arm64</string>
+            </array>
+            <key>UILaunchScreen</key>
+            <dict/>
+            <key>UIStatusBarStyle</key>
+            <string>UIStatusBarStyleLightContent</string>
+            <key>UISupportedInterfaceOrientations</key>
+            <array>
+              <string>UIInterfaceOrientationPortrait</string>
+              <string>UIInterfaceOrientationLandscapeLeft</string>
+              <string>UIInterfaceOrientationLandscapeRight</string>
+            </array>
+            <key>UISupportedInterfaceOrientations~ipad</key>
+            <array>
+              <string>UIInterfaceOrientationPortrait</string>
+              <string>UIInterfaceOrientationPortraitUpsideDown</string>
+              <string>UIInterfaceOrientationLandscapeLeft</string>
+              <string>UIInterfaceOrientationLandscapeRight</string>
+            </array>
+            <key>UIBackgroundModes</key>
+            <array>
+              <string>audio</string>
+            </array>
+            <key>NSAppTransportSecurity</key>
+            <dict>
+              <key>NSAllowsLocalNetworking</key>
+              <true/>
+            </dict>
+            <key>NSLocalNetworkUsageDescription</key>
+            <string>Used for LAN device synchronization and local stream playback proxy.</string>
+            <key>CFBundleIcons</key>
+            <dict>
+              <key>CFBundlePrimaryIcon</key>
+              <dict>
+                <key>CFBundleIconFiles</key>
+                <array>
+                  <string>AppIcon60x60</string>
+                </array>
+                <key>UIPrerenderedIcon</key>
+                <true/>
+              </dict>
+            </dict>
+            <key>CFBundleIcons~ipad</key>
+            <dict>
+              <key>CFBundlePrimaryIcon</key>
+              <dict>
+                <key>CFBundleIconFiles</key>
+                <array>
+                  <string>AppIcon60x60</string>
+                  <string>AppIcon76x76</string>
+                  <string>AppIcon83.5x83.5</string>
+                </array>
+                <key>UIPrerenderedIcon</key>
+                <true/>
+              </dict>
+            </dict>
+          </dict>
+          </plist>
+          EOF
+          plutil -lint "${APP_DIR}/Info.plist"
+
+          if [ -n "${IOS_CERT_P12_BASE64:-}" ] && [ -n "${IOS_SIGN_IDENTITY:-}" ] && [ -n "${IOS_PROVISIONING_PROFILE_BASE64:-}" ]; then
+            KEYCHAIN="${RUNNER_TEMP}/ios-signing.keychain-db"
+            P12_FILE="${RUNNER_TEMP}/ios-cert.p12"
+            PROF_FILE="${APP_DIR}/embedded.mobileprovision"
+            ENT_FILE="${RUNNER_TEMP}/ios-entitlements.plist"
+            P12_FILE="${P12_FILE}" python3 -c 'import base64, os; open(os.environ["P12_FILE"], "wb").write(base64.b64decode(os.environ["IOS_CERT_P12_BASE64"].strip()))'
+            PROF_FILE="${PROF_FILE}" python3 -c 'import base64, os; open(os.environ["PROF_FILE"], "wb").write(base64.b64decode(os.environ["IOS_PROVISIONING_PROFILE_BASE64"].strip()))'
+            security create-keychain -p "temp-keychain-pass" "${KEYCHAIN}"
+            security set-keychain-settings -lut 21600 "${KEYCHAIN}"
+            security unlock-keychain -p "temp-keychain-pass" "${KEYCHAIN}"
+            security import "${P12_FILE}" -k "${KEYCHAIN}" -P "${IOS_CERT_PASSWORD:-}" -T /usr/bin/codesign
+            security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "temp-keychain-pass" "${KEYCHAIN}"
+            security list-keychains -d user -s "${KEYCHAIN}" login.keychain
+            security cms -D -i "${PROF_FILE}" > "${RUNNER_TEMP}/profile.plist"
+            /usr/libexec/PlistBuddy -x -c 'Print :Entitlements' "${RUNNER_TEMP}/profile.plist" > "${ENT_FILE}"
+            codesign --force --sign "${IOS_SIGN_IDENTITY}" --entitlements "${ENT_FILE}" "${APP_DIR}"
+            rm -f "${P12_FILE}" "${RUNNER_TEMP}/profile.plist" "${ENT_FILE}"
+          else
+            codesign --force --sign - "${APP_DIR}"
+          fi
+
+          IPA_OUT="$(pwd)/upload/YouTubeRust-${RELEASE_TAG}-ios-arm64.ipa"
+          (cd "${PKG_DIR}" && zip -qry "${IPA_OUT}" Payload)
+          unzip -t "${IPA_OUT}" >/dev/null
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ios-arm64
+          path: upload/*
+          if-no-files-found: error
+
   publish-release:
     name: Publish GitHub Release & Attestations
-    needs: [prepare, build-windows, build-linux, build-macos, build-android]
+    needs: [prepare, build-windows, build-linux, build-macos, build-android, build-ios]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
@@ -465,6 +690,7 @@ jobs:
             - **Linux (`x86_64`)**: `YouTubeRust-${{ needs.prepare.outputs.tag }}-linux-x86_64.deb` / `.tar.gz`
             - **macOS (`arm64` / `x86_64`)**: `YouTubeRust-${{ needs.prepare.outputs.tag }}-macos-arm64.dmg` / `x86_64.dmg`
             - **Android (`arm64-v8a`)**: `YouTubeRust-${{ needs.prepare.outputs.tag }}-android-arm64.apk` (signed with release keystore, v2/v3 APK Signature Scheme)
+            - **iOS (`arm64`)**: `YouTubeRust-${{ needs.prepare.outputs.tag }}-ios-arm64.ipa` (install via AltStore / SideStore / Sideloadly / TrollStore or Apple Developer signing)
 
             Verify file integrity using `SHA256SUMS.txt` or GitHub SLSA Build Provenance attestations:
 

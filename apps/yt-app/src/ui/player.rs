@@ -4821,7 +4821,7 @@ pub fn PersistentPlayer() -> Element {
                                 IconSettings { size: 18 }
                             }
 
-                            if cfg!(any(feature = "desktop", target_os = "android")) {
+                            if cfg!(any(feature = "desktop", target_os = "android", target_os = "ios")) {
                                 button {
                                     class: if is_pip { "ctrl-btn active" } else { "ctrl-btn" },
                                     r#type: "button",

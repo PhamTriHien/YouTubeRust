@@ -797,7 +797,7 @@ pub(super) fn CommentsSection(
     let mut comments_loading = use_signal(|| false);
     let mut load_seq = use_signal(|| 0u64);
     let mut loaded_key = use_signal(|| None::<(String, u64)>);
-    let mut comments_expanded = use_signal(|| !cfg!(target_os = "android") || is_post);
+    let mut comments_expanded = use_signal(|| !cfg!(any(target_os = "android", target_os = "ios")) || is_post);
     let mut checked_viewport = use_signal(|| false);
     let mut expanded_comment_ids = use_signal(HashSet::<String>::new);
 
@@ -839,7 +839,7 @@ pub(super) fn CommentsSection(
     }
 
     use_effect(move || {
-        if !is_post && !cfg!(target_os = "android") && !*checked_viewport.peek() {
+        if !is_post && !cfg!(any(target_os = "android", target_os = "ios")) && !*checked_viewport.peek() {
             checked_viewport.set(true);
             spawn(async move {
                 let mut eval = document::eval("dioxus.send(window.innerWidth <= 767);");
