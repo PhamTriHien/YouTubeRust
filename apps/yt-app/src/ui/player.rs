@@ -1764,7 +1764,7 @@ pub fn PersistentPlayer() -> Element {
     let mut sleep_ui_tick = use_signal(|| 0u64);
     let mut upnext_countdown = use_signal(|| None::<(u64, VideoItem, u8)>);
     let mut upnext_seq = use_signal(|| 0u64);
-    let mut touch_start_y = use_signal(|| None::<f64>);
+    let mut touch_start_pos = use_signal(|| None::<(f64, f64)>);
     let mut touch_swiped = use_signal(|| false);
     let mut playback_error = use_signal(|| None::<String>);
     let mut playback_stats = use_signal(|| None::<(String, String, String)>);
@@ -1928,17 +1928,18 @@ pub fn PersistentPlayer() -> Element {
                     }, 2500);
                 }
             };
-            window.__ytHideControlsNow = () => {
+            window.__ytHideControlsNow = (force) => {
                 if (window.__ytScrubbing) return;
                 const v = document.getElementById('yt-video');
                 if (!v || v.paused || v.ended) return;
                 const appShell = document.querySelector('.app-shell');
-                if (appShell && appShell.classList.contains('native-fullscreen')) return;
+                const isFs = !!(appShell && appShell.classList.contains('native-fullscreen'));
+                if (!force && isFs) return;
                 if (window.__ytIdleTimer) {
                     clearTimeout(window.__ytIdleTimer);
                     window.__ytIdleTimer = 0;
                 }
-                setCtrlVis(false, false);
+                setCtrlVis(false, isFs);
             };
 
             window.__ytScrubbing = false;
@@ -1996,10 +1997,17 @@ pub fn PersistentPlayer() -> Element {
             window.addEventListener('pointerup', onScrubUp);
             window.addEventListener('pointercancel', onScrubUp);
 
+            window.__ytLastTouchAt = window.__ytLastTouchAt || 0;
+            window.__ytStageSwipeActive = false;
+            window.__ytSuppressClickUntil = 0;
+
             const onShellPointerDown = (e) => {
                 const shell = document.getElementById('yt-player-shell');
                 if (shell && shell.contains(e.target)) {
                     window.__ytLastPointerType = e.pointerType || 'mouse';
+                    if (e.pointerType === 'touch') {
+                        window.__ytLastTouchAt = Date.now();
+                    }
                 }
             };
             if (window.__ytShellPtrDownListener) document.removeEventListener('pointerdown', window.__ytShellPtrDownListener, true);
@@ -2007,14 +2015,140 @@ pub fn PersistentPlayer() -> Element {
             document.addEventListener('pointerdown', onShellPointerDown, { capture: true, passive: true });
 
             const onShellMouseMove = (e) => {
+                if (Date.now() - (window.__ytLastTouchAt || 0) < 1000) return;
                 const shell = document.getElementById('yt-player-shell');
                 if (shell && shell.contains(e.target)) {
+                    window.__ytLastPointerType = 'mouse';
                     window.__ytTouchControls();
                 }
             };
             if (window.__ytShellMoveListener) document.removeEventListener('mousemove', window.__ytShellMoveListener);
             window.__ytShellMoveListener = onShellMouseMove;
             document.addEventListener('mousemove', onShellMouseMove, { passive: true });
+
+            const fmtSwipeTime = (sec) => {
+                const total = Math.max(0, Math.floor(sec || 0));
+                const h = Math.floor(total / 3600);
+                const m = Math.floor((total % 3600) / 60);
+                const s = total % 60;
+                if (h > 0) return `${h}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+                return `${m}:${String(s).padStart(2, '0')}`;
+            };
+            const updateSwipeHud = (active, target, dur, delta) => {
+                const hud = document.getElementById('yt-swipe-hud');
+                if (!hud) return;
+                hud.classList.toggle('active', !!active);
+                if (!active) return;
+                const deltaEl = document.getElementById('yt-swipe-delta');
+                const timeEl = document.getElementById('yt-swipe-time');
+                const fillEl = document.getElementById('yt-swipe-fill');
+                if (deltaEl) {
+                    const rounded = Math.round(delta);
+                    const sign = rounded >= 0 ? '+' : '-';
+                    deltaEl.textContent = `${sign}${fmtSwipeTime(Math.abs(rounded))}`;
+                }
+                if (timeEl) timeEl.textContent = `${fmtSwipeTime(target)} / ${fmtSwipeTime(dur)}`;
+                if (fillEl && dur > 0) {
+                    const pct = Math.max(0, Math.min(100, (target / dur) * 100));
+                    fillEl.style.width = `${pct.toFixed(2)}%`;
+                }
+            };
+
+            let swipeState = { mode: 'idle', startX: 0, startY: 0, shellWidth: 320, startTime: 0, duration: 0, targetTime: 0, lastSeekAt: 0, lastUiAt: 0 };
+            const onSwipeStart = (e) => {
+                const shell = document.getElementById('yt-player-shell');
+                if (!shell || !(e.target instanceof Element) || !shell.contains(e.target)) return;
+                window.__ytLastTouchAt = Date.now();
+                window.__ytLastPointerType = 'touch';
+                if (e.touches.length !== 1) {
+                    swipeState.mode = 'idle';
+                    return;
+                }
+                const host = document.getElementById('yt-player-host');
+                if (host && host.classList.contains('mode-mini')) return;
+                if (e.target.closest('.player-overlay-controls, .player-settings-pop, .player-status-overlay, .upnext-overlay, .shorts-progress-bar, .sb-manual-skip, button, input, select, a')) return;
+                const v = document.getElementById('yt-video');
+                if (!v || !isFinite(v.duration) || v.duration <= 0) return;
+                const t = e.touches[0];
+                const rect = shell.getBoundingClientRect();
+                const cur = isFinite(v.currentTime) ? v.currentTime : 0;
+                swipeState = {
+                    mode: 'pending',
+                    startX: t.clientX,
+                    startY: t.clientY,
+                    shellWidth: Math.max(rect.width, 200),
+                    startTime: cur,
+                    duration: v.duration,
+                    targetTime: cur,
+                    lastSeekAt: 0,
+                    lastUiAt: 0,
+                };
+            };
+            const onSwipeMove = (e) => {
+                if (swipeState.mode === 'idle' || swipeState.mode === 'vertical') return;
+                if (!e.touches || e.touches.length === 0) return;
+                const t = e.touches[0];
+                const dx = t.clientX - swipeState.startX;
+                const dy = t.clientY - swipeState.startY;
+                if (swipeState.mode === 'pending') {
+                    if (Math.hypot(dx, dy) < 10) return;
+                    if (Math.abs(dy) > Math.abs(dx) * 1.15) {
+                        swipeState.mode = 'vertical';
+                        return;
+                    }
+                    swipeState.mode = 'seeking';
+                    window.__ytStageSwipeActive = true;
+                    window.__ytScrubbing = true;
+                    window.__ytTouchControls();
+                }
+                if (swipeState.mode === 'seeking') {
+                    if (e.cancelable) e.preventDefault();
+                    const dur = swipeState.duration;
+                    const spanSec = Math.min(dur, Math.min(Math.max(dur * 0.25, 30), 180));
+                    const nextTime = Math.max(0, Math.min(dur, swipeState.startTime + (dx / swipeState.shellWidth) * spanSec));
+                    swipeState.targetTime = nextTime;
+                    updateSwipeHud(true, nextTime, dur, nextTime - swipeState.startTime);
+                    const now = Date.now();
+                    if (now - swipeState.lastSeekAt >= 75) {
+                        swipeState.lastSeekAt = now;
+                        window.__ytSeek(nextTime);
+                    }
+                    if (now - swipeState.lastUiAt >= 50) {
+                        swipeState.lastUiAt = now;
+                        window.__ytTouchControls();
+                        dioxus.send({ action: 'scrub_move', frac: nextTime / dur });
+                    }
+                }
+            };
+            const onSwipeEnd = (e) => {
+                window.__ytLastTouchAt = Date.now();
+                if (swipeState.mode === 'seeking') {
+                    window.__ytStageSwipeActive = false;
+                    window.__ytScrubbing = false;
+                    window.__ytSuppressClickUntil = Date.now() + 420;
+                    updateSwipeHud(false, 0, 0, 0);
+                    const dur = swipeState.duration;
+                    const commitTime = e.type === 'touchcancel' ? swipeState.startTime : swipeState.targetTime;
+                    if (dur > 0) {
+                        window.__ytSeek(commitTime);
+                        dioxus.send({ action: 'scrub_end', frac: commitTime / dur });
+                    }
+                    window.__ytTouchControls();
+                }
+                swipeState.mode = 'idle';
+            };
+            if (window.__ytSwipeStartListener) document.removeEventListener('touchstart', window.__ytSwipeStartListener, true);
+            if (window.__ytSwipeMoveListener) document.removeEventListener('touchmove', window.__ytSwipeMoveListener);
+            if (window.__ytSwipeEndListener) document.removeEventListener('touchend', window.__ytSwipeEndListener);
+            if (window.__ytSwipeCancelListener) document.removeEventListener('touchcancel', window.__ytSwipeCancelListener);
+            window.__ytSwipeStartListener = onSwipeStart;
+            window.__ytSwipeMoveListener = onSwipeMove;
+            window.__ytSwipeEndListener = onSwipeEnd;
+            window.__ytSwipeCancelListener = onSwipeEnd;
+            document.addEventListener('touchstart', onSwipeStart, { capture: true, passive: true });
+            document.addEventListener('touchmove', onSwipeMove, { passive: false });
+            document.addEventListener('touchend', onSwipeEnd, { passive: true });
+            document.addEventListener('touchcancel', onSwipeEnd, { passive: true });
 
             let lastWheelAt = 0;
             const onHostWheel = (e) => {
@@ -3585,7 +3719,7 @@ pub fn PersistentPlayer() -> Element {
             tokio::time::sleep(Duration::from_millis(220)).await;
             if *click_seq.peek() == seq {
                 let _ = document::eval(
-                    "(function(){ const shell = document.getElementById('yt-player-shell'); const hasOverlay = !!(shell && shell.querySelector('.player-overlay-controls')); const ctrlVis = !!(shell && shell.classList.contains('controls-visible')); if (window.__ytLastPointerType === 'touch' && hasOverlay && !ctrlVis) { window.__ytTouchControls && window.__ytTouchControls(); } else { window.__ytPlayPause && window.__ytPlayPause(); } })();",
+                    "(function(){ if (window.__ytStageSwipeActive || (window.__ytSuppressClickUntil && Date.now() < window.__ytSuppressClickUntil)) return; const shell = document.getElementById('yt-player-shell'); const hasOverlay = !!(shell && shell.querySelector('.player-overlay-controls')); const isTouch = window.__ytLastPointerType === 'touch' || (window.__ytLastTouchAt && (Date.now() - window.__ytLastTouchAt) < 1200); if (isTouch && hasOverlay) { if (window.__ytCtrlVisible) { window.__ytHideControlsNow && window.__ytHideControlsNow(true); } else { window.__ytTouchControls && window.__ytTouchControls(); } } else { window.__ytPlayPause && window.__ytPlayPause(); } })();",
                 );
             }
         });
@@ -3747,7 +3881,11 @@ pub fn PersistentPlayer() -> Element {
                     });
                 },
                 onpointerdown: move |e: PointerEvent| {
-                    last_pointer_is_touch.set(e.pointer_type() == "touch");
+                    let is_touch = e.pointer_type() == "touch";
+                    last_pointer_is_touch.set(is_touch);
+                    if !is_touch {
+                        touch_swiped.set(false);
+                    }
                 },
                 onmouseleave: move |_| {
                     if !*show_player_settings.peek() {
@@ -3757,22 +3895,29 @@ pub fn PersistentPlayer() -> Element {
                     }
                 },
                 ontouchstart: move |e: TouchEvent| {
-                    if is_shorts && let Some(t) = e.touches().first() {
-                        touch_start_y.set(Some(t.client_coordinates().y));
+                    if let Some(t) = e.touches().first() {
+                        let c = t.client_coordinates();
+                        touch_start_pos.set(Some((c.x, c.y)));
                         touch_swiped.set(false);
                     }
                 },
                 ontouchend: move |e: TouchEvent| {
-                    if is_shorts
-                        && let Some(start_y) = touch_start_y.take()
+                    if let Some((start_x, start_y)) = touch_start_pos.take()
                         && let Some(t) = e.touches_changed().first()
                     {
-                        let dy = t.client_coordinates().y - start_y;
-                        if dy.abs() >= 48.0 {
+                        let c = t.client_coordinates();
+                        let dx = c.x - start_x;
+                        let dy = c.y - start_y;
+                        let is_horiz = dx.abs() >= 12.0 && dx.abs() > dy.abs();
+                        let is_shorts_vert = is_shorts && dy.abs() >= 48.0 && dy.abs() > dx.abs() * 1.25;
+                        if is_horiz || is_shorts_vert {
                             touch_swiped.set(true);
+                            last_stage_tap.set(None);
                             let next = *click_seq.peek() + 1;
                             click_seq.set(next);
-                            player.request_shorts_step(if dy < 0.0 { 1 } else { -1 });
+                            if is_shorts_vert {
+                                player.request_shorts_step(if dy < 0.0 { 1 } else { -1 });
+                            }
                         }
                     }
                 },
@@ -3918,6 +4063,18 @@ pub fn PersistentPlayer() -> Element {
 
                 if let Some((_, ref msg)) = osd_text() {
                     div { class: "player-osd", "{msg}" }
+                }
+
+                div {
+                    id: "yt-swipe-hud",
+                    class: "player-swipe-hud",
+                    div { class: "player-swipe-hud-row",
+                        span { id: "yt-swipe-delta", class: "player-swipe-delta", "+0:00" }
+                        span { id: "yt-swipe-time", class: "player-swipe-time", "0:00 / 0:00" }
+                    }
+                    div { class: "player-swipe-track",
+                        div { id: "yt-swipe-fill", class: "player-swipe-fill" }
+                    }
                 }
 
                 if let Some((sb_uuid, cat_name, seg_end)) = manual_sb_seg && !is_mini {
