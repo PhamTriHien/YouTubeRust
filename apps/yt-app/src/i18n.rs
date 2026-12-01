@@ -17,6 +17,8 @@ pub fn tr(lang: &str, key: &'static str) -> &'static str {
         "Downloads" => "Tải xuống",
         "Library" => "Thư viện",
         "Settings" => "Cài đặt",
+        "UI scale" => "Tỷ lệ hiển thị (UI Scale)",
+        "Auto (Responsive)" => "Tự động (Theo màn hình & DPI)",
         "Search" => "Tìm kiếm",
         "Search videos or paste YouTube URL" => "Tìm video, dán liên kết YouTube hoặc @kênh",
         "Clear search" => "Xóa tìm kiếm",

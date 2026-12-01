@@ -7,11 +7,13 @@
 package dev.dioxus.main
 
 import android.annotation.SuppressLint
-import android.webkit.*
 import android.content.Context
+import android.content.res.Configuration
+import android.webkit.*
 import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
 import kotlin.collections.Map
+import kotlin.math.roundToInt
 
 @SuppressLint("RestrictedApi")
 class RustWebView(context: Context, val initScripts: Array<String>, val id: String): WebView(context) {
@@ -24,6 +26,9 @@ class RustWebView(context: Context, val initScripts: Array<String>, val id: Stri
         settings.databaseEnabled = true
         settings.mediaPlaybackRequiresUserGesture = false
         settings.javaScriptCanOpenWindowsAutomatically = true
+        settings.useWideViewPort = true
+        settings.loadWithOverviewMode = true
+        applySystemFontScale(context.resources.configuration)
 
         if (WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
             isDocumentStartScriptEnabled = true
@@ -88,6 +93,13 @@ class RustWebView(context: Context, val initScripts: Array<String>, val id: Stri
     fun getCookies(url: String): String {
         val cookieManager = CookieManager.getInstance()
         return cookieManager.getCookie(url)
+    }
+
+    fun applySystemFontScale(config: Configuration = context.resources.configuration) {
+        val zoom = (config.fontScale * 100f).roundToInt().coerceIn(85, 145)
+        if (settings.textZoom != zoom) {
+            settings.textZoom = zoom
+        }
     }
 
     override fun onWindowVisibilityChanged(visibility: Int) {

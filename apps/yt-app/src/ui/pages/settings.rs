@@ -354,6 +354,29 @@ pub fn SettingsPage() -> Element {
                 }
             }
             div { class: "setting-row",
+                span { {crate::i18n::tr(&ui_lang, "UI scale")} }
+                select {
+                    class: "select-ctrl",
+                    value: "{s.ui_scale}",
+                    onchange: {
+                        let ctx = ctx.clone();
+                        move |e| {
+                            let val = e.value().parse::<u16>().unwrap_or(0);
+                            let next = ctx.apply_settings(|st| st.ui_scale = val);
+                            nav.settings.set(next);
+                        }
+                    },
+                    option { value: "0", selected: s.ui_scale == 0, {crate::i18n::tr(&ui_lang, "Auto (Responsive)")} }
+                    for pct in [85u16, 90, 100, 110, 125, 140, 150] {
+                        option {
+                            value: "{pct}",
+                            selected: s.ui_scale == pct,
+                            "{pct}%"
+                        }
+                    }
+                }
+            }
+            div { class: "setting-row",
                 span { {crate::i18n::tr(&ui_lang, "Region")} }
                 select {
                     class: "select-ctrl",

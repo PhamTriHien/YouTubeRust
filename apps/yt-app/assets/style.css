@@ -1,5 +1,7 @@
 :root {
     color-scheme: dark;
+    --ui-scale: 1;
+    --base-font-size: clamp(13px, calc(12.6px + 0.14vw), 16.5px);
     --bg: #060a12;
     --bg-canvas:
         radial-gradient(ellipse 68% 52% at 12% 4%, rgba(56, 189, 248, 0.17), transparent 62%),
@@ -46,9 +48,9 @@
     --shadow-droplet: 0 4px 14px rgba(2, 8, 20, 0.24);
     --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
     --ease-drawer: cubic-bezier(0.32, 0.72, 0, 1);
-    --sidebar-w: 214px;
-    --header-h: 56px;
-    --mobile-nav-h: 58px;
+    --sidebar-w: 15.2857rem;
+    --header-h: 4rem;
+    --mobile-nav-h: 4.1429rem;
 }
 
 .theme-light {
@@ -103,8 +105,8 @@
 }
 
 ::-webkit-scrollbar {
-    width: 8px;
-    height: 8px;
+    width: 0.5714rem;
+    height: 0.5714rem;
 }
 
 ::-webkit-scrollbar-track {
@@ -135,13 +137,17 @@
     padding: 0;
 }
 
+html {
+    font-size: calc(var(--base-font-size) * var(--ui-scale));
+}
+
 html, body {
     width: 100%;
     height: 100%;
     background: var(--bg);
     color: var(--text);
     font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-    font-size: 14px;
+    font-size: 1rem;
     line-height: 1.45;
     -webkit-font-smoothing: antialiased;
     overflow: hidden;
@@ -196,8 +202,8 @@ html:has(.app-shell.native-glass) body {
     min-height: calc(var(--header-h) + env(safe-area-inset-top, 0px));
     display: flex;
     align-items: center;
-    gap: 12px;
-    padding: env(safe-area-inset-top, 0px) 16px 0;
+    gap: 0.8571rem;
+    padding: env(safe-area-inset-top, 0px) 1.1429rem 0;
     background-color: var(--glass-chrome);
     background-image: var(--surface-sheen);
     backdrop-filter: blur(9px) saturate(210%) brightness(1.06);
@@ -214,11 +220,11 @@ html:has(.app-shell.native-glass) body {
 .brand-btn {
     display: flex;
     align-items: center;
-    gap: 8px;
+    gap: 0.5714rem;
     font-weight: 700;
-    font-size: 16px;
+    font-size: 1.1429rem;
     letter-spacing: -0.01em;
-    padding: 6px 10px;
+    padding: 0.4286rem 0.7143rem;
     border-radius: 999px;
     transition: background-color 0.15s var(--ease-out), transform 0.12s var(--ease-out);
 }
@@ -232,27 +238,27 @@ html:has(.app-shell.native-glass) body {
 }
 
 .brand-mark {
-    width: 28px;
-    height: 19px;
-    border-radius: 7px;
+    width: 2rem;
+    height: 1.3571rem;
+    border-radius: 0.5rem;
     background: linear-gradient(180deg, rgba(255, 255, 255, 0.28) 0%, rgba(255, 255, 255, 0) 58%), var(--accent);
     box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.42), 0 4px 12px rgba(255, 30, 66, 0.34);
     display: inline-flex;
     align-items: center;
     justify-content: center;
     color: #fff;
-    font-size: 10px;
+    font-size: 0.7143rem;
 }
 
 .nav-arrows {
     display: flex;
     align-items: center;
-    gap: 5px;
+    gap: 0.3571rem;
 }
 
 .icon-btn {
-    width: 34px;
-    height: 34px;
+    width: 2.4286rem;
+    height: 2.4286rem;
     border-radius: 50%;
     display: inline-flex;
     align-items: center;
@@ -282,7 +288,7 @@ html:has(.app-shell.native-glass) body {
 .search-wrap {
     position: relative;
     flex: 1;
-    max-width: 620px;
+    max-width: 44.2857rem;
     margin: 0 auto;
 }
 
@@ -309,7 +315,7 @@ html:has(.app-shell.native-glass) body {
     background: transparent;
     border: none;
     outline: none;
-    padding: 8px 16px;
+    padding: 0.5714rem 1.1429rem;
     min-width: 0;
 }
 
@@ -319,7 +325,7 @@ html:has(.app-shell.native-glass) body {
 }
 
 .search-submit {
-    padding: 8px 18px;
+    padding: 0.5714rem 1.2857rem;
     background-color: var(--glass-pill);
     background-image: var(--droplet-sheen);
     border-left: 1px solid var(--glass-border);
@@ -336,7 +342,7 @@ html:has(.app-shell.native-glass) body {
 
 .suggest-box {
     position: absolute;
-    top: calc(100% + 8px);
+    top: calc(100% + 0.5714rem);
     left: 0;
     right: 0;
     background-color: var(--glass-elev);
@@ -344,11 +350,11 @@ html:has(.app-shell.native-glass) body {
     backdrop-filter: blur(14px) saturate(220%);
     -webkit-backdrop-filter: blur(14px) saturate(220%);
     border: 1px solid var(--glass-border-strong);
-    border-radius: 18px;
+    border-radius: 1.2857rem;
     box-shadow: var(--glass-inset), var(--shadow-pop);
     z-index: 60;
     overflow: hidden;
-    padding: 6px;
+    padding: 0.4286rem;
     transform-origin: top center;
     transition: opacity 0.18s var(--ease-out), transform 0.18s var(--ease-out);
 }
@@ -356,7 +362,7 @@ html:has(.app-shell.native-glass) body {
 @starting-style {
     .suggest-box {
         opacity: 0;
-        transform: scale(0.97) translateY(-4px);
+        transform: scale(0.97) translateY(-0.2857rem);
     }
 }
 
@@ -364,8 +370,8 @@ html:has(.app-shell.native-glass) body {
     display: block;
     width: 100%;
     text-align: left;
-    padding: 9px 12px;
-    border-radius: 11px;
+    padding: 0.6429rem 0.8571rem;
+    border-radius: 0.7857rem;
     transition: background-color 0.12s var(--ease-out);
 }
 
@@ -376,7 +382,7 @@ html:has(.app-shell.native-glass) body {
 .top-bar-actions {
     display: flex;
     align-items: center;
-    gap: 8px;
+    gap: 0.5714rem;
     position: relative;
 }
 
@@ -384,14 +390,14 @@ html:has(.app-shell.native-glass) body {
     position: absolute;
     top: 1px;
     right: 1px;
-    min-width: 17px;
-    height: 17px;
-    padding: 0 5px;
+    min-width: 1.2143rem;
+    height: 1.2143rem;
+    padding: 0 0.3571rem;
     border-radius: 999px;
     background: linear-gradient(180deg, rgba(255, 255, 255, 0.28) 0%, transparent 60%), var(--accent);
     box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.42), 0 2px 8px rgba(255, 30, 66, 0.45);
     color: #fff;
-    font-size: 10px;
+    font-size: 0.7143rem;
     font-weight: 700;
     font-variant-numeric: tabular-nums;
     display: inline-flex;
@@ -401,8 +407,8 @@ html:has(.app-shell.native-glass) body {
 }
 
 .avatar-btn {
-    width: 34px;
-    height: 34px;
+    width: 2.4286rem;
+    height: 2.4286rem;
     border-radius: 50%;
     overflow: hidden;
     background-color: var(--glass-pill);
@@ -432,10 +438,10 @@ html:has(.app-shell.native-glass) body {
 
 .dropdown-panel {
     position: absolute;
-    top: calc(100% + 10px);
+    top: calc(100% + 0.7143rem);
     right: 0;
-    width: 340px;
-    max-width: calc(100vw - 24px);
+    width: 24.2857rem;
+    max-width: calc(100vw - 1.7143rem);
     max-height: 75vh;
     overflow-y: auto;
     background-color: var(--glass-elev);
@@ -443,10 +449,10 @@ html:has(.app-shell.native-glass) body {
     backdrop-filter: blur(14px) saturate(220%);
     -webkit-backdrop-filter: blur(14px) saturate(220%);
     border: 1px solid var(--glass-border-strong);
-    border-radius: 18px;
+    border-radius: 1.2857rem;
     box-shadow: var(--glass-inset), var(--shadow-pop);
     z-index: 70;
-    padding: 12px;
+    padding: 0.8571rem;
     transform-origin: top right;
     transition: opacity 0.18s var(--ease-out), transform 0.18s var(--ease-out);
 }
@@ -454,7 +460,7 @@ html:has(.app-shell.native-glass) body {
 @starting-style {
     .dropdown-panel {
         opacity: 0;
-        transform: scale(0.96) translateY(-4px);
+        transform: scale(0.96) translateY(-0.2857rem);
     }
 }
 
@@ -464,9 +470,9 @@ html:has(.app-shell.native-glass) body {
 
 .notif-item {
     display: flex;
-    gap: 10px;
-    padding: 8px;
-    border-radius: 12px;
+    gap: 0.7143rem;
+    padding: 0.5714rem;
+    border-radius: 0.8571rem;
     cursor: pointer;
     width: 100%;
     text-align: left;
@@ -485,10 +491,10 @@ html:has(.app-shell.native-glass) body {
 }
 
 .notif-thumb {
-    width: 68px;
-    height: 40px;
+    width: 4.8571rem;
+    height: 2.8571rem;
     object-fit: cover;
-    border-radius: 8px;
+    border-radius: 0.5714rem;
     flex-shrink: 0;
     background: var(--bg-card);
     border: 1px solid var(--glass-border);
@@ -510,10 +516,10 @@ html:has(.app-shell.native-glass) body {
     width: var(--sidebar-w);
     min-width: var(--sidebar-w);
     border-right: 1px solid var(--glass-border);
-    padding: 12px 9px calc(12px + env(safe-area-inset-bottom, 0px));
+    padding: 0.8571rem 0.6429rem calc(0.8571rem + env(safe-area-inset-bottom, 0px));
     display: flex;
     flex-direction: column;
-    gap: 4px;
+    gap: 0.2857rem;
     background-color: var(--glass-chrome);
     background-image: var(--surface-sheen);
     backdrop-filter: blur(9px) saturate(210%) brightness(1.06);
@@ -524,22 +530,22 @@ html:has(.app-shell.native-glass) body {
 }
 
 .sidebar.collapsed {
-    width: 72px;
-    min-width: 72px;
-    padding: 12px 6px;
+    width: 5.1429rem;
+    min-width: 5.1429rem;
+    padding: 0.8571rem 0.4286rem;
 }
 
 .sidebar.collapsed .nav-item {
     flex-direction: column;
     justify-content: center;
-    gap: 3px;
-    padding: 8px 4px;
-    font-size: 10.5px;
+    gap: 0.2143rem;
+    padding: 0.5714rem 0.2857rem;
+    font-size: 0.75rem;
     text-align: center;
 }
 
 .sidebar.collapsed .nav-item > span:last-child {
-    max-width: 62px;
+    max-width: 4.4286rem;
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
@@ -547,7 +553,7 @@ html:has(.app-shell.native-glass) body {
 
 .sidebar.collapsed .sidebar-sub-item {
     justify-content: center;
-    padding: 6px;
+    padding: 0.4286rem;
 }
 
 .sidebar.collapsed .sidebar-section-title,
@@ -561,10 +567,10 @@ html:has(.app-shell.native-glass) body {
     margin-left: auto;
     background: linear-gradient(180deg, rgba(255, 255, 255, 0.25) 0%, transparent 55%), var(--info);
     color: #061320;
-    font-size: 11px;
+    font-size: 0.7857rem;
     font-weight: 700;
     font-variant-numeric: tabular-nums;
-    padding: 1px 7px;
+    padding: 1px 0.5rem;
     border-radius: 999px;
     box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.45);
 }
@@ -572,9 +578,9 @@ html:has(.app-shell.native-glass) body {
 .nav-item {
     display: flex;
     align-items: center;
-    gap: 10px;
-    padding: 9px 12px;
-    border-radius: 13px;
+    gap: 0.7143rem;
+    padding: 0.6429rem 0.8571rem;
+    border-radius: 0.9286rem;
     border: 1px solid transparent;
     text-align: left;
     font-weight: 500;
@@ -606,25 +612,25 @@ html:has(.app-shell.native-glass) body {
 .sidebar-divider {
     height: 1px;
     background: linear-gradient(90deg, transparent, var(--glass-border), transparent);
-    margin: 8px 6px;
+    margin: 0.5714rem 0.4286rem;
 }
 
 .sidebar-section-title {
-    font-size: 12px;
+    font-size: 0.8571rem;
     font-weight: 600;
     color: var(--text-muted);
-    padding: 4px 12px;
+    padding: 0.2857rem 0.8571rem;
 }
 
 .sidebar-sub-item {
     display: flex;
     align-items: center;
-    gap: 8px;
-    padding: 6px 12px;
-    border-radius: 11px;
+    gap: 0.5714rem;
+    padding: 0.4286rem 0.8571rem;
+    border-radius: 0.7857rem;
     border: 1px solid transparent;
     text-align: left;
-    font-size: 13px;
+    font-size: 0.9286rem;
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
@@ -641,8 +647,8 @@ html:has(.app-shell.native-glass) body {
 }
 
 .avatar-xs {
-    width: 22px;
-    height: 22px;
+    width: 1.5714rem;
+    height: 1.5714rem;
     border-radius: 50%;
     object-fit: cover;
     background: var(--bg-card);
@@ -657,12 +663,12 @@ html:has(.app-shell.native-glass) body {
     height: 100dvh;
     overflow-y: auto;
     overflow-x: hidden;
-    padding: calc(var(--header-h) + env(safe-area-inset-top, 0px) + 18px) 22px calc(46px + env(safe-area-inset-bottom, 0px)) calc(var(--sidebar-w) + 22px);
+    padding: calc(var(--header-h) + env(safe-area-inset-top, 0px) + 1.2857rem) 1.5714rem calc(3.2857rem + env(safe-area-inset-bottom, 0px)) calc(var(--sidebar-w) + 1.5714rem);
     transition: padding-left 0.18s var(--ease-out);
 }
 
 .shell-body.sidebar-is-collapsed .main-scroll {
-    padding-left: calc(72px + 22px);
+    padding-left: calc(5.1429rem + 1.5714rem);
 }
 
 .mobile-nav {
@@ -673,13 +679,13 @@ html:has(.app-shell.native-glass) body {
     display: flex;
     flex-wrap: nowrap;
     overflow-x: auto;
-    gap: 8px;
-    margin-bottom: 18px;
-    padding: 2px 2px 6px;
+    gap: 0.5714rem;
+    margin-bottom: 1.2857rem;
+    padding: 2px 2px 0.4286rem;
 }
 
 .chip {
-    padding: 7px 15px;
+    padding: 0.5rem 1.0714rem;
     border-radius: 999px;
     background-color: var(--glass-pill);
     background-image: var(--droplet-sheen);
@@ -710,14 +716,14 @@ html:has(.app-shell.native-glass) body {
 
 .video-grid {
     display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(285px, 1fr));
-    gap: 20px 16px;
+    grid-template-columns: repeat(auto-fill, minmax(20.3571rem, 1fr));
+    gap: 1.4286rem 1.1429rem;
 }
 
 .video-card {
     display: flex;
     flex-direction: column;
-    gap: 9px;
+    gap: 0.6429rem;
     cursor: pointer;
 }
 
@@ -725,7 +731,7 @@ html:has(.app-shell.native-glass) body {
     position: relative;
     width: 100%;
     aspect-ratio: 16 / 9;
-    border-radius: 16px;
+    border-radius: 1.1429rem;
     overflow: hidden;
     background: var(--bg-card);
     box-shadow: var(--shadow-soft);
@@ -760,10 +766,10 @@ html:has(.app-shell.native-glass) body {
 
 .card-thumb-actions {
     position: absolute;
-    top: 8px;
-    right: 8px;
+    top: 0.5714rem;
+    right: 0.5714rem;
     display: flex;
-    gap: 5px;
+    gap: 0.3571rem;
     opacity: 0;
     pointer-events: none;
     z-index: 3;
@@ -784,9 +790,9 @@ html:has(.app-shell.native-glass) body {
     border: 1px solid rgba(255, 255, 255, 0.24);
     box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.28), 0 4px 12px rgba(0, 0, 0, 0.28);
     color: #fff;
-    padding: 4px 9px;
+    padding: 0.2857rem 0.6429rem;
     border-radius: 999px;
-    font-size: 11px;
+    font-size: 0.7857rem;
     font-weight: 600;
     transition: background-color 0.14s var(--ease-out), transform 0.12s var(--ease-out);
 }
@@ -802,8 +808,8 @@ html:has(.app-shell.native-glass) body {
 
 .badge-duration {
     position: absolute;
-    right: 8px;
-    bottom: 8px;
+    right: 0.5714rem;
+    bottom: 0.5714rem;
     background: rgba(8, 16, 29, 0.72);
     background-image: linear-gradient(180deg, rgba(255, 255, 255, 0.18) 0%, transparent 60%);
     backdrop-filter: blur(10px) saturate(160%);
@@ -811,9 +817,9 @@ html:has(.app-shell.native-glass) body {
     border: 1px solid rgba(255, 255, 255, 0.20);
     box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.26);
     color: #fff;
-    padding: 2px 8px;
+    padding: 2px 0.5714rem;
     border-radius: 999px;
-    font-size: 11.5px;
+    font-size: 0.8214rem;
     font-weight: 600;
     font-variant-numeric: tabular-nums;
     z-index: 3;
@@ -829,7 +835,7 @@ html:has(.app-shell.native-glass) body {
     left: 0;
     right: 0;
     bottom: 0;
-    height: 3.5px;
+    height: 0.25rem;
     background: rgba(255, 255, 255, 0.24);
     z-index: 3;
 }
@@ -842,13 +848,13 @@ html:has(.app-shell.native-glass) body {
 
 .card-meta {
     display: flex;
-    gap: 10px;
+    gap: 0.7143rem;
     align-items: flex-start;
 }
 
 .avatar-sm {
-    width: 34px;
-    height: 34px;
+    width: 2.4286rem;
+    height: 2.4286rem;
     border-radius: 50%;
     object-fit: cover;
     background: var(--bg-card);
@@ -870,15 +876,15 @@ html:has(.app-shell.native-glass) body {
     -webkit-box-orient: vertical;
     overflow: hidden;
     word-break: break-word;
-    margin-bottom: 3px;
+    margin-bottom: 0.2143rem;
 }
 
 .card-sub {
     color: var(--text-muted);
-    font-size: 12.5px;
+    font-size: 0.8929rem;
     display: flex;
     flex-wrap: wrap;
-    gap: 4px;
+    gap: 0.2857rem;
 }
 
 .link-muted:hover {
@@ -888,8 +894,8 @@ html:has(.app-shell.native-glass) body {
 /* Watch layout & player slot */
 .watch-layout {
     display: grid;
-    grid-template-columns: minmax(0, 1fr) 370px;
-    gap: 20px;
+    grid-template-columns: minmax(0, 1fr) clamp(21rem, 26vw, 28rem);
+    gap: 1.4286rem;
     align-items: start;
     max-width: 100%;
 }
@@ -906,13 +912,13 @@ html:has(.app-shell.native-glass) body {
 
 .watch-theater-slot {
     width: 100%;
-    margin-bottom: 14px;
+    margin-bottom: 1rem;
 }
 
 .watch-main-grid {
     display: grid;
-    grid-template-columns: minmax(0, 1fr) 370px;
-    gap: 20px;
+    grid-template-columns: minmax(0, 1fr) clamp(21rem, 26vw, 28rem);
+    gap: 1.4286rem;
     align-items: start;
     max-width: 100%;
 }
@@ -929,15 +935,15 @@ html:has(.app-shell.native-glass) body {
     width: 100%;
     aspect-ratio: 16 / 9;
     background: #000;
-    border-radius: 18px;
+    border-radius: 1.2857rem;
     overflow: hidden;
     position: relative;
 }
 
 .player-slot.slot-theater {
     aspect-ratio: auto;
-    height: min(74vh, 720px);
-    border-radius: 16px;
+    height: min(74vh, 51.4286rem);
+    border-radius: 1.1429rem;
 }
 
 /* Persistent player host */
@@ -945,7 +951,7 @@ html:has(.app-shell.native-glass) body {
     position: fixed;
     z-index: 25;
     background: #000;
-    border-radius: 18px;
+    border-radius: 1.2857rem;
     overflow: hidden;
     display: flex;
     flex-direction: column;
@@ -955,8 +961,8 @@ html:has(.app-shell.native-glass) body {
 .player-host.mode-hidden {
     left: -9999px;
     top: -9999px;
-    width: 320px;
-    height: 180px;
+    width: 22.8571rem;
+    height: 12.8571rem;
     opacity: 0;
     pointer-events: none;
 }
@@ -964,12 +970,12 @@ html:has(.app-shell.native-glass) body {
 .player-host.mode-mini {
     left: auto;
     top: auto;
-    right: 20px;
-    bottom: 20px;
-    width: 364px;
+    right: 1.4286rem;
+    bottom: 1.4286rem;
+    width: 26rem;
     height: auto;
     z-index: 48;
-    border-radius: 18px;
+    border-radius: 1.2857rem;
     background-color: var(--glass-elev);
     background-image: var(--surface-sheen);
     backdrop-filter: blur(14px) saturate(220%);
@@ -1004,7 +1010,7 @@ html:has(.app-shell.native-glass) body {
 }
 
 .player-host.mode-shorts {
-    border-radius: 18px;
+    border-radius: 1.2857rem;
 }
 
 .player-host.mode-shorts .video-el {
@@ -1026,15 +1032,15 @@ html:has(.app-shell.native-glass) body {
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 8px;
-    padding: 7px 11px;
+    gap: 0.5714rem;
+    padding: 0.5rem 0.7857rem;
     background: transparent;
     border-bottom: 1px solid var(--glass-border);
     color: var(--text);
 }
 
 .mini-title {
-    font-size: 12.5px;
+    font-size: 0.8929rem;
     font-weight: 600;
     white-space: nowrap;
     overflow: hidden;
@@ -1047,7 +1053,7 @@ html:has(.app-shell.native-glass) body {
     display: flex;
     align-items: center;
     justify-content: space-between;
-    padding: 6px 10px;
+    padding: 0.4286rem 0.7143rem;
     background: transparent;
     border-top: 1px solid var(--glass-border);
 }
@@ -1098,12 +1104,12 @@ html:has(.app-shell.native-glass) body {
     flex-direction: column;
     align-items: center;
     justify-content: center;
-    gap: 10px;
+    gap: 0.7143rem;
     background: rgba(6, 12, 22, 0.72);
     backdrop-filter: blur(8px);
     -webkit-backdrop-filter: blur(8px);
     color: #fff;
-    padding: 16px;
+    padding: 1.1429rem;
     text-align: center;
     z-index: 4;
 }
@@ -1114,10 +1120,10 @@ html:has(.app-shell.native-glass) body {
     right: 0;
     bottom: 0;
     background: linear-gradient(180deg, transparent 0%, rgba(6, 12, 24, 0.56) 36%, rgba(6, 12, 24, 0.88) 100%);
-    padding: 20px 12px 8px;
+    padding: 1.4286rem 0.8571rem 0.5714rem;
     display: flex;
     flex-direction: column;
-    gap: 6px;
+    gap: 0.4286rem;
     color: #fff;
     z-index: 5;
     opacity: 0;
@@ -1141,7 +1147,7 @@ html:has(.app-shell.native-glass) body {
 
 .seek-wrap {
     position: relative;
-    height: 22px;
+    height: 1.5714rem;
     display: flex;
     align-items: flex-end;
     cursor: pointer;
@@ -1153,16 +1159,16 @@ html:has(.app-shell.native-glass) body {
     position: absolute;
     left: 0;
     right: 0;
-    bottom: 4px;
+    bottom: 0.2857rem;
     width: 100%;
-    height: 20px;
+    height: 1.4286rem;
     pointer-events: none;
 }
 
 .seek-track {
     position: relative;
     width: 100%;
-    height: 5px;
+    height: 0.3571rem;
     border-radius: 999px;
     background: rgba(255, 255, 255, 0.28);
     box-shadow: inset 0 1px 1px rgba(0, 0, 0, 0.25);
@@ -1171,7 +1177,7 @@ html:has(.app-shell.native-glass) body {
 
 .seek-wrap:hover .seek-track,
 .seek-wrap.scrubbing .seek-track {
-    height: 7px;
+    height: 0.5rem;
 }
 
 .seek-buffered {
@@ -1197,8 +1203,8 @@ html:has(.app-shell.native-glass) body {
 .seek-thumb {
     position: absolute;
     top: 50%;
-    width: 13px;
-    height: 13px;
+    width: 0.9286rem;
+    height: 0.9286rem;
     border-radius: 50%;
     background: var(--accent);
     box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.55), 0 2px 6px rgba(0, 0, 0, 0.45);
@@ -1217,7 +1223,7 @@ html:has(.app-shell.native-glass) body {
     top: 16%;
     left: 50%;
     transform: translateX(-50%);
-    padding: 8px 18px;
+    padding: 0.5714rem 1.2857rem;
     border-radius: 999px;
     background: rgba(12, 22, 39, 0.72);
     background-image: linear-gradient(180deg, rgba(255, 255, 255, 0.22) 0%, transparent 62%);
@@ -1227,7 +1233,7 @@ html:has(.app-shell.native-glass) body {
     box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.34), 0 10px 24px rgba(0, 0, 0, 0.36);
     color: #fff;
     font-weight: 700;
-    font-size: 14px;
+    font-size: 1rem;
     font-variant-numeric: tabular-nums;
     pointer-events: none;
     z-index: 8;
@@ -1238,9 +1244,9 @@ html:has(.app-shell.native-glass) body {
     top: 18%;
     left: 50%;
     transform: translateX(-50%);
-    min-width: 170px;
-    padding: 9px 14px 10px;
-    border-radius: 14px;
+    min-width: 12.1429rem;
+    padding: 0.6429rem 1rem 0.7143rem;
+    border-radius: 1rem;
     background: rgba(12, 22, 39, 0.78);
     background-image: linear-gradient(180deg, rgba(255, 255, 255, 0.2) 0%, transparent 62%);
     backdrop-filter: blur(16px) saturate(180%);
@@ -1250,7 +1256,7 @@ html:has(.app-shell.native-glass) body {
     color: #fff;
     display: none;
     flex-direction: column;
-    gap: 6px;
+    gap: 0.4286rem;
     pointer-events: none;
     z-index: 9;
     font-variant-numeric: tabular-nums;
@@ -1264,24 +1270,24 @@ html:has(.app-shell.native-glass) body {
     display: flex;
     align-items: baseline;
     justify-content: space-between;
-    gap: 12px;
+    gap: 0.8571rem;
 }
 
 .player-swipe-delta {
-    font-size: 14px;
+    font-size: 1rem;
     font-weight: 800;
     color: #7cc4ff;
 }
 
 .player-swipe-time {
-    font-size: 12.5px;
+    font-size: 0.8929rem;
     font-weight: 600;
     color: rgba(255, 255, 255, 0.92);
 }
 
 .player-swipe-track {
     width: 100%;
-    height: 4px;
+    height: 0.2857rem;
     border-radius: 999px;
     background: rgba(255, 255, 255, 0.24);
     overflow: hidden;
@@ -1299,7 +1305,7 @@ html:has(.app-shell.native-glass) body {
     left: 0;
     right: 0;
     bottom: 0;
-    height: 4px;
+    height: 0.2857rem;
     background: rgba(255, 255, 255, 0.24);
     cursor: pointer;
     z-index: 8;
@@ -1313,7 +1319,7 @@ html:has(.app-shell.native-glass) body {
 
 .mini-progress-bar {
     width: 100%;
-    height: 3.5px;
+    height: 0.25rem;
     background: var(--border);
     cursor: pointer;
 }
@@ -1343,13 +1349,13 @@ html:has(.app-shell.native-glass) body {
 
 .storyboard-preview {
     position: absolute;
-    bottom: 28px;
+    bottom: 2rem;
     transform: translateX(-50%);
     background: rgba(12, 22, 39, 0.84);
     backdrop-filter: blur(14px) saturate(180%);
     -webkit-backdrop-filter: blur(14px) saturate(180%);
     border: 1px solid rgba(255, 255, 255, 0.34);
-    border-radius: 10px;
+    border-radius: 0.7143rem;
     overflow: hidden;
     box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.30), 0 10px 26px rgba(0, 0, 0, 0.55);
     pointer-events: none;
@@ -1358,8 +1364,8 @@ html:has(.app-shell.native-glass) body {
 }
 
 .storyboard-time {
-    padding: 3px 8px;
-    font-size: 11px;
+    padding: 0.2143rem 0.5714rem;
+    font-size: 0.7857rem;
     font-variant-numeric: tabular-nums;
     text-align: center;
     background: rgba(8, 16, 29, 0.85);
@@ -1370,24 +1376,24 @@ html:has(.app-shell.native-glass) body {
 .ctrl-row {
     display: flex;
     align-items: center;
-    gap: 4px;
+    gap: 0.2857rem;
     flex-wrap: nowrap;
     min-width: 0;
 }
 
 .ctrl-btn {
-    min-width: 30px;
-    height: 30px;
-    padding: 0 7px;
+    min-width: 2.1429rem;
+    height: 2.1429rem;
+    padding: 0 0.5rem;
     border-radius: 999px;
     border: 1px solid transparent;
     color: #fff;
-    font-size: 13px;
+    font-size: 0.9286rem;
     font-weight: 500;
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    gap: 4px;
+    gap: 0.2857rem;
     flex-shrink: 0;
     transition: background-color 0.14s var(--ease-out), border-color 0.14s var(--ease-out), transform 0.12s var(--ease-out);
 }
@@ -1411,7 +1417,7 @@ html:has(.app-shell.native-glass) body {
 }
 
 .chapter-pill {
-    max-width: 150px;
+    max-width: 10.7143rem;
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
@@ -1421,10 +1427,10 @@ html:has(.app-shell.native-glass) body {
 
 .player-settings-pop {
     position: absolute;
-    right: 12px;
-    bottom: 54px;
-    width: 274px;
-    max-width: calc(100% - 24px);
+    right: 0.8571rem;
+    bottom: 3.8571rem;
+    width: 19.5714rem;
+    max-width: calc(100% - 1.7143rem);
     max-height: 70%;
     overflow-y: auto;
     background: rgba(12, 22, 39, 0.80);
@@ -1433,27 +1439,27 @@ html:has(.app-shell.native-glass) body {
     -webkit-backdrop-filter: blur(22px) saturate(190%);
     color: #fff;
     border: 1px solid rgba(255, 255, 255, 0.24);
-    border-radius: 16px;
-    padding: 12px;
+    border-radius: 1.1429rem;
+    padding: 0.8571rem;
     z-index: 12;
     box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.28), 0 16px 36px rgba(0, 0, 0, 0.56);
     display: flex;
     flex-direction: column;
-    gap: 8px;
+    gap: 0.5714rem;
 }
 
 .player-settings-row {
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 8px;
-    font-size: 12.5px;
+    gap: 0.5714rem;
+    font-size: 0.8929rem;
 }
 
 .sb-manual-skip {
     position: absolute;
-    right: 16px;
-    bottom: 62px;
+    right: 1.1429rem;
+    bottom: 4.4286rem;
     z-index: 11;
     background: rgba(12, 22, 39, 0.74);
     background-image: linear-gradient(180deg, rgba(255, 255, 255, 0.22) 0%, transparent 60%);
@@ -1463,8 +1469,8 @@ html:has(.app-shell.native-glass) body {
     border: 1px solid rgba(255, 255, 255, 0.30);
     box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.34), 0 8px 20px rgba(0, 0, 0, 0.36);
     border-radius: 999px;
-    padding: 6px 15px;
-    font-size: 12.5px;
+    padding: 0.4286rem 1.0714rem;
+    font-size: 0.8929rem;
     font-weight: 600;
     cursor: pointer;
     transition: background-color 0.14s var(--ease-out), transform 0.12s var(--ease-out);
@@ -1480,19 +1486,19 @@ html:has(.app-shell.native-glass) body {
 
 .stats-overlay {
     position: absolute;
-    left: 12px;
-    top: 12px;
+    left: 0.8571rem;
+    top: 0.8571rem;
     z-index: 11;
-    max-width: min(360px, calc(100% - 24px));
+    max-width: min(25.7143rem, calc(100% - 1.7143rem));
     background: rgba(12, 22, 39, 0.76);
     backdrop-filter: blur(18px) saturate(180%);
     -webkit-backdrop-filter: blur(18px) saturate(180%);
     color: #f1f6ff;
     border: 1px solid rgba(255, 255, 255, 0.22);
     box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.26), 0 10px 26px rgba(0, 0, 0, 0.42);
-    border-radius: 14px;
-    padding: 10px 12px;
-    font-size: 11.5px;
+    border-radius: 1rem;
+    padding: 0.7143rem 0.8571rem;
+    font-size: 0.8214rem;
     line-height: 1.45;
     font-variant-numeric: tabular-nums;
     font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
@@ -1502,9 +1508,9 @@ html:has(.app-shell.native-glass) body {
     background: rgba(16, 29, 50, 0.85);
     color: #fff;
     border: 1px solid rgba(255, 255, 255, 0.26);
-    border-radius: 8px;
-    padding: 3px 8px;
-    font-size: 12px;
+    border-radius: 0.5714rem;
+    padding: 0.2143rem 0.5714rem;
+    font-size: 0.8571rem;
 }
 
 .ctrl-select option {
@@ -1513,41 +1519,41 @@ html:has(.app-shell.native-glass) body {
 }
 
 .vol-slider {
-    width: 72px;
+    width: 5.1429rem;
     accent-color: #fff;
 }
 
 .time-label {
-    font-size: 12px;
+    font-size: 0.8571rem;
     color: rgba(255, 255, 255, 0.92);
     font-variant-numeric: tabular-nums;
 }
 
 .toast-banner {
     position: absolute;
-    top: 12px;
-    right: 12px;
+    top: 0.8571rem;
+    right: 0.8571rem;
     display: flex;
     align-items: center;
-    gap: 10px;
-    padding: 9px 14px;
+    gap: 0.7143rem;
+    padding: 0.6429rem 1rem;
     background: rgba(12, 22, 39, 0.80);
     background-image: linear-gradient(180deg, rgba(255, 255, 255, 0.14) 0%, transparent 55%);
     backdrop-filter: blur(18px) saturate(185%);
     -webkit-backdrop-filter: blur(18px) saturate(185%);
     border: 1px solid rgba(255, 123, 137, 0.55);
     box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.26), 0 10px 26px rgba(0, 0, 0, 0.42);
-    border-radius: 14px;
+    border-radius: 1rem;
     color: #fff;
-    font-size: 13px;
+    font-size: 0.9286rem;
     z-index: 8;
 }
 
 .btn {
     display: inline-flex;
     align-items: center;
-    gap: 6px;
-    padding: 7px 15px;
+    gap: 0.4286rem;
+    padding: 0.5rem 1.0714rem;
     border-radius: 999px;
     background-color: var(--glass-pill);
     background-image: var(--droplet-sheen);
@@ -1612,9 +1618,9 @@ html:has(.app-shell.native-glass) body {
     background-image: var(--droplet-sheen);
     border: 1px solid var(--glass-border);
     box-shadow: var(--droplet-inset);
-    border-radius: 10px;
-    padding: 5px 10px;
-    font-size: 13px;
+    border-radius: 0.7143rem;
+    padding: 0.3571rem 0.7143rem;
+    font-size: 0.9286rem;
 }
 
 .select-ctrl option {
@@ -1623,10 +1629,10 @@ html:has(.app-shell.native-glass) body {
 }
 
 .watch-title {
-    font-size: 19px;
+    font-size: 1.3571rem;
     font-weight: 700;
     letter-spacing: -0.015em;
-    margin: 12px 0 10px;
+    margin: 0.8571rem 0 0.7143rem;
     overflow-wrap: anywhere;
     word-break: break-word;
 }
@@ -1636,8 +1642,8 @@ html:has(.app-shell.native-glass) body {
     flex-wrap: wrap;
     justify-content: space-between;
     align-items: center;
-    gap: 12px;
-    margin-bottom: 12px;
+    gap: 0.8571rem;
+    margin-bottom: 0.8571rem;
     min-width: 0;
     max-width: 100%;
 }
@@ -1645,7 +1651,7 @@ html:has(.app-shell.native-glass) body {
 .channel-chip {
     display: flex;
     align-items: center;
-    gap: 10px;
+    gap: 0.7143rem;
     min-width: 0;
     max-width: 100%;
 }
@@ -1654,7 +1660,7 @@ html:has(.app-shell.native-glass) body {
     display: flex;
     flex-wrap: wrap;
     align-items: center;
-    gap: 8px;
+    gap: 0.5714rem;
     position: relative;
     min-width: 0;
     max-width: 100%;
@@ -1667,9 +1673,9 @@ html:has(.app-shell.native-glass) body {
     -webkit-backdrop-filter: blur(9px) saturate(210%) brightness(1.06);
     border: 1px solid var(--glass-border);
     box-shadow: var(--glass-inset), var(--shadow-soft);
-    border-radius: 18px;
-    padding: 13px 16px;
-    margin-bottom: 16px;
+    border-radius: 1.2857rem;
+    padding: 0.9286rem 1.1429rem;
+    margin-bottom: 1.1429rem;
     min-width: 0;
     max-width: 100%;
 }
@@ -1678,8 +1684,8 @@ html:has(.app-shell.native-glass) body {
     white-space: pre-wrap;
     overflow-wrap: anywhere;
     word-break: break-word;
-    margin-top: 8px;
-    font-size: 13.5px;
+    margin-top: 0.5714rem;
+    font-size: 0.9643rem;
 }
 
 .panel-card {
@@ -1689,9 +1695,9 @@ html:has(.app-shell.native-glass) body {
     -webkit-backdrop-filter: blur(9px) saturate(210%) brightness(1.06);
     border: 1px solid var(--glass-border);
     box-shadow: var(--glass-inset), var(--shadow-soft);
-    border-radius: 18px;
-    padding: 13px 16px;
-    margin-bottom: 16px;
+    border-radius: 1.2857rem;
+    padding: 0.9286rem 1.1429rem;
+    margin-bottom: 1.1429rem;
     min-width: 0;
     max-width: 100%;
 }
@@ -1700,8 +1706,8 @@ html:has(.app-shell.native-glass) body {
     display: flex;
     justify-content: space-between;
     width: 100%;
-    padding: 7px 10px;
-    border-radius: 10px;
+    padding: 0.5rem 0.7143rem;
+    border-radius: 0.7143rem;
     border: 1px solid transparent;
     text-align: left;
     transition: background-color 0.13s var(--ease-out), border-color 0.13s var(--ease-out);
@@ -1720,24 +1726,24 @@ html:has(.app-shell.native-glass) body {
 
 .side-tabs {
     display: flex;
-    gap: 6px;
-    margin-bottom: 12px;
+    gap: 0.4286rem;
+    margin-bottom: 0.8571rem;
 }
 
 .related-list {
     display: flex;
     flex-direction: column;
-    gap: 11px;
+    gap: 0.7857rem;
 }
 
 .related-item {
     display: grid;
-    grid-template-columns: 158px minmax(0, 1fr);
-    gap: 10px;
+    grid-template-columns: 11.2857rem minmax(0, 1fr);
+    gap: 0.7143rem;
     cursor: pointer;
-    padding: 5px;
-    margin: -5px;
-    border-radius: 14px;
+    padding: 0.3571rem;
+    margin: -0.3571rem;
+    border-radius: 1rem;
     transition: background-color 0.15s var(--ease-out);
 }
 
@@ -1746,7 +1752,7 @@ html:has(.app-shell.native-glass) body {
 }
 
 .related-item .thumb-wrap {
-    border-radius: 11px;
+    border-radius: 0.7857rem;
 }
 
 /* Live chat & transcript */
@@ -1757,10 +1763,10 @@ html:has(.app-shell.native-glass) body {
     -webkit-backdrop-filter: blur(9px) saturate(210%) brightness(1.06);
     border: 1px solid var(--glass-border);
     box-shadow: var(--glass-inset), var(--shadow-soft);
-    border-radius: 18px;
+    border-radius: 1.2857rem;
     display: flex;
     flex-direction: column;
-    height: 520px;
+    height: 37.1429rem;
     overflow: hidden;
 }
 
@@ -1768,29 +1774,29 @@ html:has(.app-shell.native-glass) body {
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 8px;
-    padding: 10px 14px;
+    gap: 0.5714rem;
+    padding: 0.7143rem 1rem;
     border-bottom: 1px solid var(--glass-border);
 }
 
 .chat-messages, .transcript-cues {
     flex: 1;
     overflow-y: auto;
-    padding: 10px 14px;
+    padding: 0.7143rem 1rem;
     display: flex;
     flex-direction: column;
-    gap: 8px;
+    gap: 0.5714rem;
 }
 
 .chat-msg {
-    font-size: 13px;
+    font-size: 0.9286rem;
     line-height: 1.38;
     word-break: break-word;
 }
 
 .chat-author {
     font-weight: 600;
-    margin-right: 6px;
+    margin-right: 0.4286rem;
 }
 
 .chat-owner {
@@ -1808,22 +1814,22 @@ html:has(.app-shell.native-glass) body {
 .chat-paid {
     background: rgba(52, 211, 153, 0.16);
     border: 1px solid rgba(52, 211, 153, 0.34);
-    padding: 7px 10px;
-    border-radius: 12px;
+    padding: 0.5rem 0.7143rem;
+    border-radius: 0.8571rem;
 }
 
 .chat-form {
     display: flex;
-    gap: 8px;
-    padding: 10px 12px;
+    gap: 0.5714rem;
+    padding: 0.7143rem 0.8571rem;
     border-top: 1px solid var(--glass-border);
 }
 
 .transcript-cue {
     display: flex;
-    gap: 10px;
-    padding: 6px 9px;
-    border-radius: 10px;
+    gap: 0.7143rem;
+    padding: 0.4286rem 0.6429rem;
+    border-radius: 0.7143rem;
     text-align: left;
     width: 100%;
     cursor: pointer;
@@ -1840,9 +1846,9 @@ html:has(.app-shell.native-glass) body {
 
 .transcript-ts {
     color: var(--info);
-    font-size: 12px;
+    font-size: 0.8571rem;
     font-weight: 600;
-    min-width: 44px;
+    min-width: 3.1429rem;
     font-variant-numeric: tabular-nums;
 }
 
@@ -1850,18 +1856,18 @@ html:has(.app-shell.native-glass) body {
 .comment-composer {
     display: flex;
     flex-direction: column;
-    gap: 8px;
-    margin-bottom: 14px;
+    gap: 0.5714rem;
+    margin-bottom: 1rem;
 }
 
 .comment-textarea {
     width: 100%;
-    min-height: 68px;
+    min-height: 4.8571rem;
     background: var(--bg-input);
     border: 1px solid var(--glass-border);
     box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.12);
-    border-radius: 13px;
-    padding: 9px 12px;
+    border-radius: 0.9286rem;
+    padding: 0.6429rem 0.8571rem;
     resize: vertical;
     transition: border-color 0.15s var(--ease-out), box-shadow 0.15s var(--ease-out);
 }
@@ -1874,30 +1880,30 @@ html:has(.app-shell.native-glass) body {
 
 .comment-item {
     display: flex;
-    gap: 10px;
-    padding: 11px 0;
+    gap: 0.7143rem;
+    padding: 0.7857rem 0;
     border-bottom: 1px solid var(--border);
 }
 
 .comment-emoji {
-    width: 18px;
-    height: 18px;
+    width: 1.2857rem;
+    height: 1.2857rem;
     vertical-align: middle;
 }
 
 .comment-inline-img {
-    max-width: 240px;
-    border-radius: 12px;
-    margin-top: 6px;
+    max-width: 17.1429rem;
+    border-radius: 0.8571rem;
+    margin-top: 0.4286rem;
     display: block;
 }
 
 .comment-preview-card {
     display: flex;
     align-items: flex-start;
-    gap: 10px;
-    padding: 10px 12px;
-    border-radius: 13px;
+    gap: 0.7143rem;
+    padding: 0.7143rem 0.8571rem;
+    border-radius: 0.9286rem;
     background: var(--glass-pill);
     border: 1px solid var(--glass-border);
     cursor: pointer;
@@ -1909,7 +1915,7 @@ html:has(.app-shell.native-glass) body {
 }
 
 .comment-preview-text {
-    font-size: 13px;
+    font-size: 0.9286rem;
     color: var(--text-muted);
     display: -webkit-box;
     -webkit-line-clamp: 2;
@@ -1926,9 +1932,9 @@ html:has(.app-shell.native-glass) body {
 }
 
 .comment-expand-btn {
-    margin-top: 4px;
+    margin-top: 0.2857rem;
     padding: 0;
-    font-size: 12px;
+    font-size: 0.8571rem;
     font-weight: 600;
     color: var(--info);
 }
@@ -1947,20 +1953,20 @@ html:has(.app-shell.native-glass) body {
     display: flex;
     align-items: center;
     justify-content: center;
-    padding: 16px;
+    padding: 1.1429rem;
     z-index: 90;
 }
 
 .modal-dialog {
     width: 100%;
-    max-width: 500px;
+    max-width: 35.7143rem;
     background-color: var(--glass-elev);
     background-image: var(--surface-sheen);
     backdrop-filter: blur(14px) saturate(220%);
     -webkit-backdrop-filter: blur(14px) saturate(220%);
     border: 1px solid var(--glass-border-strong);
-    border-radius: 22px;
-    padding: 20px;
+    border-radius: 1.5714rem;
+    padding: 1.4286rem;
     box-shadow: var(--glass-inset), var(--shadow-pop);
     transform-origin: center;
     transition: opacity 0.2s var(--ease-out), transform 0.2s var(--ease-out);
@@ -1977,13 +1983,13 @@ html:has(.app-shell.native-glass) body {
     display: flex;
     align-items: center;
     justify-content: space-between;
-    margin-bottom: 14px;
+    margin-bottom: 1rem;
 }
 
 .modal-tabs {
     display: flex;
-    gap: 8px;
-    margin-bottom: 14px;
+    gap: 0.5714rem;
+    margin-bottom: 1rem;
 }
 
 .device-code-box {
@@ -1991,29 +1997,29 @@ html:has(.app-shell.native-glass) body {
     background-image: var(--droplet-sheen);
     border: 1px solid var(--glass-border);
     box-shadow: var(--droplet-inset);
-    border-radius: 16px;
-    padding: 16px;
+    border-radius: 1.1429rem;
+    padding: 1.1429rem;
     text-align: center;
-    margin: 12px 0;
+    margin: 0.8571rem 0;
 }
 
 .device-code-value {
-    font-size: 26px;
+    font-size: 1.8571rem;
     font-weight: 800;
-    letter-spacing: 3px;
-    margin: 8px 0;
+    letter-spacing: 0.2143rem;
+    margin: 0.5714rem 0;
     font-variant-numeric: tabular-nums;
 }
 
 .cookie-textarea {
     width: 100%;
-    min-height: 110px;
+    min-height: 7.8571rem;
     background: var(--bg-input);
     border: 1px solid var(--glass-border);
-    border-radius: 13px;
-    padding: 9px 12px;
+    border-radius: 0.9286rem;
+    padding: 0.6429rem 0.8571rem;
     font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
-    font-size: 12px;
+    font-size: 0.8571rem;
 }
 
 .cookie-textarea:focus {
@@ -2034,7 +2040,7 @@ html:has(.app-shell.native-glass) body {
 }
 
 .queue-drawer {
-    width: min(392px, 100vw);
+    width: min(28rem, 100vw);
     height: 100%;
     background-color: var(--glass-elev);
     background-image: var(--surface-sheen);
@@ -2050,34 +2056,34 @@ html:has(.app-shell.native-glass) body {
 @starting-style {
     .queue-drawer {
         opacity: 0;
-        transform: translateX(18px);
+        transform: translateX(1.2857rem);
     }
 }
 
 .queue-header {
-    padding: 14px 16px;
+    padding: 1rem 1.1429rem;
     border-bottom: 1px solid var(--glass-border);
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 8px;
+    gap: 0.5714rem;
 }
 
 .queue-list {
     flex: 1;
     overflow-y: auto;
-    padding: 10px;
+    padding: 0.7143rem;
     display: flex;
     flex-direction: column;
-    gap: 8px;
+    gap: 0.5714rem;
 }
 
 .queue-item {
     display: flex;
     align-items: center;
-    gap: 10px;
-    padding: 8px 10px;
-    border-radius: 13px;
+    gap: 0.7143rem;
+    padding: 0.5714rem 0.7143rem;
+    border-radius: 0.9286rem;
     border: 1px solid transparent;
     cursor: pointer;
     transition: background-color 0.13s var(--ease-out), border-color 0.13s var(--ease-out);
@@ -2097,21 +2103,21 @@ html:has(.app-shell.native-glass) body {
 
 /* Shorts */
 .shorts-stage {
-    height: calc(100vh - var(--header-h) - 48px);
-    height: calc(100dvh - var(--header-h) - env(safe-area-inset-top, 0px) - 48px);
-    min-height: 460px;
+    height: calc(100vh - var(--header-h) - 3.4286rem);
+    height: calc(100dvh - var(--header-h) - env(safe-area-inset-top, 0px) - 3.4286rem);
+    min-height: 32.8571rem;
     display: flex;
     align-items: center;
     justify-content: center;
-    gap: 18px;
+    gap: 1.2857rem;
 }
 
 .shorts-frame {
     position: relative;
     height: 100%;
-    max-height: 820px;
+    max-height: 58.5714rem;
     aspect-ratio: 9 / 16;
-    border-radius: 18px;
+    border-radius: 1.2857rem;
     overflow: hidden;
     background: #000;
     box-shadow: var(--shadow-pop), 0 0 0 1px var(--glass-border);
@@ -2127,8 +2133,8 @@ html:has(.app-shell.native-glass) body {
     position: absolute;
     left: 0;
     right: 0;
-    bottom: 4px;
-    padding: 44px 14px 12px;
+    bottom: 0.2857rem;
+    padding: 3.1429rem 1rem 0.8571rem;
     background: linear-gradient(transparent, rgba(6, 12, 24, 0.82));
     z-index: 28;
     pointer-events: none;
@@ -2145,8 +2151,8 @@ html:has(.app-shell.native-glass) body {
     left: 50%;
     top: 50%;
     transform: translate(-50%, -50%);
-    width: 62px;
-    height: 62px;
+    width: 4.4286rem;
+    height: 4.4286rem;
     border-radius: 50%;
     background: rgba(12, 22, 39, 0.68);
     background-image: linear-gradient(180deg, rgba(255, 255, 255, 0.24) 0%, transparent 60%);
@@ -2167,7 +2173,7 @@ html:has(.app-shell.native-glass) body {
     z-index: 28;
     display: flex;
     flex-direction: column;
-    gap: 12px;
+    gap: 0.8571rem;
     align-items: center;
 }
 
@@ -2175,8 +2181,8 @@ html:has(.app-shell.native-glass) body {
     display: flex;
     flex-direction: column;
     align-items: center;
-    gap: 4px;
-    font-size: 12px;
+    gap: 0.2857rem;
+    font-size: 0.8571rem;
 }
 
 .shorts-rail-btn:disabled {
@@ -2185,8 +2191,8 @@ html:has(.app-shell.native-glass) body {
 }
 
 .shorts-rail-circle {
-    width: 46px;
-    height: 46px;
+    width: 3.2857rem;
+    height: 3.2857rem;
     border-radius: 50%;
     background-color: var(--glass-pill);
     background-image: var(--droplet-sheen);
@@ -2198,7 +2204,7 @@ html:has(.app-shell.native-glass) body {
     display: flex;
     align-items: center;
     justify-content: center;
-    font-size: 17px;
+    font-size: 1.2143rem;
     transition: background-color 0.14s var(--ease-out), transform 0.12s var(--ease-out), border-color 0.14s var(--ease-out);
 }
 
@@ -2219,15 +2225,15 @@ html:has(.app-shell.native-glass) body {
 
 .shorts-grid {
     display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(170px, 1fr));
-    gap: 14px;
-    margin-bottom: 18px;
+    grid-template-columns: repeat(auto-fill, minmax(12.1429rem, 1fr));
+    gap: 1rem;
+    margin-bottom: 1.2857rem;
 }
 
 .short-card {
     display: flex;
     flex-direction: column;
-    gap: 6px;
+    gap: 0.4286rem;
     cursor: pointer;
 }
 
@@ -2235,7 +2241,7 @@ html:has(.app-shell.native-glass) body {
     position: relative;
     width: 100%;
     aspect-ratio: 9 / 16;
-    border-radius: 16px;
+    border-radius: 1.1429rem;
     overflow: hidden;
     background: var(--bg-card);
     box-shadow: var(--shadow-soft);
@@ -2270,8 +2276,8 @@ html:has(.app-shell.native-glass) body {
 }
 
 .card-menu-btn {
-    width: 28px;
-    height: 28px;
+    width: 2rem;
+    height: 2rem;
     border-radius: 50%;
     display: inline-flex;
     align-items: center;
@@ -2288,15 +2294,15 @@ html:has(.app-shell.native-glass) body {
 .card-menu-pop {
     position: absolute;
     right: 0;
-    top: calc(100% + 6px);
-    min-width: 215px;
+    top: calc(100% + 0.4286rem);
+    min-width: 15.3571rem;
     background-color: var(--glass-elev);
     background-image: var(--surface-sheen);
     backdrop-filter: blur(14px) saturate(220%);
     -webkit-backdrop-filter: blur(14px) saturate(220%);
     border: 1px solid var(--glass-border-strong);
-    border-radius: 16px;
-    padding: 6px;
+    border-radius: 1.1429rem;
+    padding: 0.4286rem;
     z-index: 46;
     box-shadow: var(--glass-inset), var(--shadow-pop);
     transform-origin: top right;
@@ -2322,31 +2328,31 @@ html:has(.app-shell.native-glass) body {
 }
 
 .watch-playlist-scroll {
-    max-height: 420px;
+    max-height: 30rem;
     overflow-y: auto;
 }
 
 .subs-strip {
     display: flex;
-    gap: 10px;
+    gap: 0.7143rem;
     overflow-x: auto;
-    padding: 4px 2px 10px;
-    margin-bottom: 14px;
+    padding: 0.2857rem 2px 0.7143rem;
+    margin-bottom: 1rem;
     align-items: center;
 }
 
 .subs-strip-chip {
     display: inline-flex;
     align-items: center;
-    gap: 8px;
-    padding: 6px 13px;
+    gap: 0.5714rem;
+    padding: 0.4286rem 0.9286rem;
     border-radius: 999px;
     background-color: var(--glass-pill);
     background-image: var(--droplet-sheen);
     border: 1px solid var(--glass-border);
     box-shadow: var(--droplet-inset), var(--shadow-droplet);
     white-space: nowrap;
-    font-size: 13px;
+    font-size: 0.9286rem;
     flex-shrink: 0;
     transition: background-color 0.14s var(--ease-out), border-color 0.14s var(--ease-out), transform 0.12s var(--ease-out);
 }
@@ -2371,23 +2377,23 @@ html:has(.app-shell.native-glass) body {
 .sub-mgr-panel {
     display: flex;
     flex-direction: column;
-    gap: 12px;
+    gap: 0.8571rem;
 }
 
 .sub-mgr-toolbar {
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 12px;
+    gap: 0.8571rem;
     flex-wrap: wrap;
 }
 
 .sub-mgr-search-wrap {
     display: flex;
     align-items: center;
-    gap: 10px;
+    gap: 0.7143rem;
     flex: 1;
-    min-width: 260px;
+    min-width: 18.5714rem;
 }
 
 .sub-mgr-rules,
@@ -2399,48 +2405,48 @@ html:has(.app-shell.native-glass) body {
     -webkit-backdrop-filter: blur(9px) saturate(210%) brightness(1.06);
     border: 1px solid var(--glass-border);
     box-shadow: var(--glass-inset), var(--shadow-card);
-    border-radius: 16px;
-    padding: 14px 16px;
+    border-radius: 1.1429rem;
+    padding: 1rem 1.1429rem;
 }
 
 .sub-mgr-rules {
     display: flex;
     flex-direction: column;
-    gap: 12px;
+    gap: 0.8571rem;
 }
 
 .sub-mgr-rules-head {
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 12px;
+    gap: 0.8571rem;
     flex-wrap: wrap;
 }
 
 .sub-mgr-rules-title {
     font-weight: 600;
-    font-size: 14px;
+    font-size: 1rem;
 }
 
 .sub-mgr-rules-grid {
     display: flex;
     flex-wrap: wrap;
-    gap: 14px 22px;
+    gap: 1rem 1.5714rem;
     align-items: center;
 }
 
 .sub-mgr-rule-item {
     display: inline-flex;
     align-items: center;
-    gap: 8px;
-    font-size: 13px;
+    gap: 0.5714rem;
+    font-size: 0.9286rem;
 }
 
 .sub-mgr-warn {
-    font-size: 12px;
+    font-size: 0.8571rem;
     color: var(--warn, #fbbf24);
-    padding: 8px 12px;
-    border-radius: 10px;
+    padding: 0.5714rem 0.8571rem;
+    border-radius: 0.7143rem;
     background: rgba(251, 191, 36, 0.12);
     border: 1px solid rgba(251, 191, 36, 0.3);
 }
@@ -2455,7 +2461,7 @@ html:has(.app-shell.native-glass) body {
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 12px;
+    gap: 0.8571rem;
     flex-wrap: wrap;
 }
 
@@ -2467,33 +2473,33 @@ html:has(.app-shell.native-glass) body {
 .sub-mgr-undo-bar {
     display: flex;
     flex-wrap: wrap;
-    gap: 8px;
+    gap: 0.5714rem;
 }
 
 .sub-mgr-undo-chip {
     display: inline-flex;
     align-items: center;
-    gap: 8px;
-    padding: 5px 10px;
+    gap: 0.5714rem;
+    padding: 0.3571rem 0.7143rem;
     border-radius: 999px;
     background-color: var(--glass-pill);
     border: 1px solid var(--glass-border);
-    font-size: 13px;
+    font-size: 0.9286rem;
 }
 
 .sub-mgr-list {
     display: flex;
     flex-direction: column;
-    gap: 8px;
+    gap: 0.5714rem;
 }
 
 .sub-mgr-row {
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 14px;
-    padding: 12px 14px;
-    border-radius: 14px;
+    gap: 1rem;
+    padding: 0.8571rem 1rem;
+    border-radius: 1rem;
     background-color: var(--glass-surface);
     background-image: var(--surface-sheen);
     border: 1px solid var(--glass-border);
@@ -2513,7 +2519,7 @@ html:has(.app-shell.native-glass) body {
 .sub-mgr-row-left {
     display: flex;
     align-items: center;
-    gap: 12px;
+    gap: 0.8571rem;
     min-width: 0;
     flex: 1;
 }
@@ -2521,13 +2527,13 @@ html:has(.app-shell.native-glass) body {
 .sub-mgr-meta {
     display: flex;
     flex-direction: column;
-    gap: 4px;
+    gap: 0.2857rem;
     min-width: 0;
 }
 
 .sub-mgr-name {
     font-weight: 600;
-    font-size: 14px;
+    font-size: 1rem;
     text-align: left;
     color: var(--text);
 }
@@ -2544,16 +2550,16 @@ html:has(.app-shell.native-glass) body {
 .sub-mgr-row-actions {
     display: flex;
     align-items: center;
-    gap: 8px;
+    gap: 0.5714rem;
     flex-shrink: 0;
 }
 
 .sub-mgr-pill {
     display: inline-flex;
     align-items: center;
-    padding: 2px 8px;
+    padding: 2px 0.5714rem;
     border-radius: 999px;
-    font-size: 11px;
+    font-size: 0.7857rem;
     font-weight: 600;
     white-space: nowrap;
 }
@@ -2615,16 +2621,16 @@ input[type="checkbox"] {
 .shorts-comments-drawer {
     position: relative;
     z-index: 28;
-    width: 360px;
+    width: 25.7143rem;
     height: 100%;
-    max-height: 820px;
+    max-height: 58.5714rem;
     background-color: var(--glass-surface);
     background-image: var(--surface-sheen);
     backdrop-filter: blur(9px) saturate(210%) brightness(1.06);
     -webkit-backdrop-filter: blur(9px) saturate(210%) brightness(1.06);
     border: 1px solid var(--glass-border);
     box-shadow: var(--glass-inset), var(--shadow-pop);
-    border-radius: 18px;
+    border-radius: 1.2857rem;
     display: flex;
     flex-direction: column;
     overflow: hidden;
@@ -2634,31 +2640,31 @@ input[type="checkbox"] {
 .download-list {
     display: flex;
     flex-direction: column;
-    gap: 12px;
+    gap: 0.8571rem;
 }
 
 .download-card {
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 14px;
-    padding: 13px 15px;
+    gap: 1rem;
+    padding: 0.9286rem 1.0714rem;
     background-color: var(--glass-surface);
     background-image: var(--surface-sheen);
     backdrop-filter: blur(9px) saturate(210%) brightness(1.06);
     -webkit-backdrop-filter: blur(9px) saturate(210%) brightness(1.06);
     border: 1px solid var(--glass-border);
     box-shadow: var(--glass-inset), var(--shadow-soft);
-    border-radius: 18px;
+    border-radius: 1.2857rem;
 }
 
 .progress-bar-outer {
     width: 100%;
-    height: 6px;
+    height: 0.4286rem;
     border-radius: 999px;
     background: var(--bg-card);
     overflow: hidden;
-    margin-top: 6px;
+    margin-top: 0.4286rem;
 }
 
 .progress-bar-inner {
@@ -2669,12 +2675,12 @@ input[type="checkbox"] {
 
 .channel-banner {
     width: 100%;
-    max-height: 185px;
+    max-height: 13.2143rem;
     object-fit: cover;
-    border-radius: 18px;
+    border-radius: 1.2857rem;
     border: 1px solid var(--glass-border);
     box-shadow: var(--shadow-soft);
-    margin-bottom: 14px;
+    margin-bottom: 1rem;
 }
 
 .channel-header {
@@ -2682,13 +2688,13 @@ input[type="checkbox"] {
     flex-wrap: wrap;
     align-items: center;
     justify-content: space-between;
-    gap: 14px;
-    margin-bottom: 14px;
+    gap: 1rem;
+    margin-bottom: 1rem;
 }
 
 .avatar-lg {
-    width: 68px;
-    height: 68px;
+    width: 4.8571rem;
+    height: 4.8571rem;
     border-radius: 50%;
     object-fit: cover;
     background: var(--bg-card);
@@ -2703,15 +2709,15 @@ input[type="checkbox"] {
     -webkit-backdrop-filter: blur(9px) saturate(210%) brightness(1.06);
     border: 1px solid var(--glass-border);
     box-shadow: var(--glass-inset), var(--shadow-soft);
-    border-radius: 18px;
-    padding: 15px 18px;
-    margin-bottom: 14px;
-    max-width: 780px;
+    border-radius: 1.2857rem;
+    padding: 1.0714rem 1.2857rem;
+    margin-bottom: 1rem;
+    max-width: 55.7143rem;
 }
 
 .settings-group h3 {
-    margin-bottom: 10px;
-    font-size: 15px;
+    margin-bottom: 0.7143rem;
+    font-size: 1.0714rem;
     letter-spacing: -0.01em;
 }
 
@@ -2720,8 +2726,8 @@ input[type="checkbox"] {
     flex-wrap: wrap;
     align-items: center;
     justify-content: space-between;
-    gap: 12px;
-    padding: 9px 0;
+    gap: 0.8571rem;
+    padding: 0.6429rem 0;
     border-top: 1px solid var(--border);
 }
 
@@ -2732,9 +2738,9 @@ input[type="checkbox"] {
 .text-input {
     background: var(--bg-input);
     border: 1px solid var(--glass-border);
-    border-radius: 11px;
-    padding: 7px 11px;
-    min-width: 180px;
+    border-radius: 0.7857rem;
+    padding: 0.5rem 0.7857rem;
+    min-width: 12.8571rem;
     transition: border-color 0.15s var(--ease-out), box-shadow 0.15s var(--ease-out);
 }
 
@@ -2745,8 +2751,8 @@ input[type="checkbox"] {
 }
 
 .status-box {
-    padding: 18px;
-    border-radius: 18px;
+    padding: 1.2857rem;
+    border-radius: 1.2857rem;
     background-color: var(--glass-surface);
     background-image: var(--surface-sheen);
     backdrop-filter: blur(9px) saturate(210%) brightness(1.06);
@@ -2754,7 +2760,7 @@ input[type="checkbox"] {
     border: 1px solid var(--glass-border);
     box-shadow: var(--glass-inset), var(--shadow-soft);
     color: var(--text-muted);
-    margin: 12px 0;
+    margin: 0.8571rem 0;
 }
 
 .status-err {
@@ -2765,16 +2771,16 @@ input[type="checkbox"] {
 
 .popover-menu {
     position: absolute;
-    top: calc(100% + 8px);
+    top: calc(100% + 0.5714rem);
     right: 0;
-    min-width: 230px;
+    min-width: 16.4286rem;
     background-color: var(--glass-elev);
     background-image: var(--surface-sheen);
     backdrop-filter: blur(14px) saturate(220%);
     -webkit-backdrop-filter: blur(14px) saturate(220%);
     border: 1px solid var(--glass-border-strong);
-    border-radius: 16px;
-    padding: 6px;
+    border-radius: 1.1429rem;
+    padding: 0.4286rem;
     z-index: 45;
     box-shadow: var(--glass-inset), var(--shadow-pop);
     transform-origin: top right;
@@ -2794,19 +2800,19 @@ input[type="checkbox"] {
     -webkit-backdrop-filter: blur(9px) saturate(210%) brightness(1.06);
     border: 1px solid var(--glass-border);
     box-shadow: var(--glass-inset), var(--shadow-soft);
-    border-radius: 18px;
-    padding: 15px;
+    border-radius: 1.2857rem;
+    padding: 1.0714rem;
     display: flex;
     flex-direction: column;
-    gap: 10px;
+    gap: 0.7143rem;
 }
 
 .confirm-inline {
     display: inline-flex;
     align-items: center;
-    gap: 6px;
-    padding: 5px 10px;
-    border-radius: 12px;
+    gap: 0.4286rem;
+    padding: 0.3571rem 0.7143rem;
+    border-radius: 0.8571rem;
     background: var(--err-bg);
     backdrop-filter: blur(12px);
     -webkit-backdrop-filter: blur(12px);
@@ -2814,8 +2820,8 @@ input[type="checkbox"] {
 }
 
 .skel-card {
-    height: 215px;
-    border-radius: 16px;
+    height: 15.3571rem;
+    border-radius: 1.1429rem;
     background-color: var(--glass-surface);
     border: 1px solid var(--glass-border);
     animation: skelPulse 1.4s ease-in-out infinite;
@@ -2831,8 +2837,8 @@ input[type="checkbox"] {
     align-items: center;
     justify-content: space-between;
     width: 100%;
-    padding: 8px 10px;
-    border-radius: 10px;
+    padding: 0.5714rem 0.7143rem;
+    border-radius: 0.7143rem;
     text-align: left;
     transition: background-color 0.12s var(--ease-out);
 }
@@ -2845,28 +2851,29 @@ input[type="checkbox"] {
     display: flex;
     flex-wrap: wrap;
     align-items: center;
-    gap: 10px;
+    gap: 0.7143rem;
 }
 
 .center-actions {
     display: flex;
     justify-content: center;
-    margin-top: 20px;
+    margin-top: 1.4286rem;
 }
 
 .sync-grid {
     display: grid;
     grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: 16px;
+    gap: 1.1429rem;
     align-items: start;
 }
 
 .sync-qr-box {
     background: #fff;
-    padding: 12px;
-    border-radius: 12px;
-    width: 220px;
-    height: 220px;
+    padding: 0.8571rem;
+    border-radius: 0.8571rem;
+    width: min(15.7143rem, 100%);
+    height: auto;
+    aspect-ratio: 1;
     display: flex;
     align-items: center;
     justify-content: center;
@@ -2915,7 +2922,7 @@ input[type="checkbox"] {
 
     .main-scroll,
     .shell-body.sidebar-is-collapsed .main-scroll {
-        padding: calc(var(--header-h) + env(safe-area-inset-top, 0px) + 12px) 12px calc(var(--mobile-nav-h) + env(safe-area-inset-bottom, 0px) + 20px);
+        padding: calc(var(--header-h) + env(safe-area-inset-top, 0px) + 0.8571rem) 0.8571rem calc(var(--mobile-nav-h) + env(safe-area-inset-bottom, 0px) + 1.4286rem);
     }
 
     .video-grid {
@@ -2923,11 +2930,11 @@ input[type="checkbox"] {
     }
 
     .watch-title {
-        font-size: 17px;
+        font-size: 1.2143rem;
     }
 
     .related-item {
-        grid-template-columns: 132px minmax(0, 1fr);
+        grid-template-columns: 9.4286rem minmax(0, 1fr);
         margin: 0;
     }
 
@@ -2954,7 +2961,7 @@ input[type="checkbox"] {
         flex-direction: column;
         align-items: center;
         justify-content: center;
-        font-size: 11px;
+        font-size: 0.7857rem;
         gap: 2px;
         color: var(--text-muted);
     }
@@ -2969,9 +2976,9 @@ input[type="checkbox"] {
     }
 
     .player-host.mode-mini {
-        left: 8px;
-        right: 8px;
-        bottom: calc(var(--mobile-nav-h) + env(safe-area-inset-bottom, 0px) + 8px);
+        left: 0.5714rem;
+        right: 0.5714rem;
+        bottom: calc(var(--mobile-nav-h) + env(safe-area-inset-bottom, 0px) + 0.5714rem);
         width: auto;
     }
 
@@ -2982,7 +2989,7 @@ input[type="checkbox"] {
 
     .shorts-frame {
         width: 100%;
-        max-width: 400px;
+        max-width: 28.5714rem;
         height: 68vh;
         height: 68dvh;
     }
@@ -2995,7 +3002,7 @@ input[type="checkbox"] {
 
     .shorts-comments-drawer {
         width: 100%;
-        height: 420px;
+        height: 30rem;
     }
 
     .sub-mgr-row {
@@ -3018,8 +3025,8 @@ input[type="checkbox"] {
 
 @media (max-width: 640px) {
     .top-bar {
-        padding: env(safe-area-inset-top, 0px) 8px 0;
-        gap: 6px;
+        padding: env(safe-area-inset-top, 0px) 0.5714rem 0;
+        gap: 0.4286rem;
     }
 
     .desktop-nav-btn {
@@ -3027,11 +3034,11 @@ input[type="checkbox"] {
     }
 
     .search-submit {
-        padding: 8px 12px;
+        padding: 0.5714rem 0.8571rem;
     }
 
     .top-bar-actions {
-        gap: 4px;
+        gap: 0.2857rem;
     }
 
     .ctrl-row {
@@ -3055,7 +3062,7 @@ video::cue {
 
 .ambient-glow {
     position: absolute;
-    inset: -24px;
+    inset: -1.7143rem;
     background-size: cover;
     background-position: center;
     filter: blur(44px) saturate(1.4);
@@ -3070,15 +3077,15 @@ video::cue {
 
 .upnext-overlay {
     position: absolute;
-    right: 16px;
-    bottom: 58px;
-    max-width: min(340px, calc(100% - 32px));
+    right: 1.1429rem;
+    bottom: 4.1429rem;
+    max-width: min(24.2857rem, calc(100% - 2.2857rem));
     z-index: 10;
     display: flex;
     flex-direction: column;
-    gap: 8px;
-    padding: 12px 14px;
-    border-radius: 16px;
+    gap: 0.5714rem;
+    padding: 0.8571rem 1rem;
+    border-radius: 1.1429rem;
     background-color: var(--glass-elev);
     background-image: var(--surface-sheen);
     backdrop-filter: blur(14px) saturate(220%);
@@ -3145,8 +3152,8 @@ video::cue {
     position: relative;
     width: 100%;
     text-align: left;
-    padding: 9px 12px;
-    border-radius: 12px;
+    padding: 0.6429rem 0.8571rem;
+    border-radius: 0.8571rem;
     border: 1px solid var(--glass-border);
     background: var(--glass-pill);
     box-shadow: var(--droplet-inset);
@@ -3154,7 +3161,7 @@ video::cue {
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 8px;
+    gap: 0.5714rem;
     transition: background-color 0.14s var(--ease-out), border-color 0.14s var(--ease-out);
 }
 
@@ -3177,10 +3184,10 @@ video::cue {
 
 .post-attachment-card {
     display: flex;
-    gap: 10px;
+    gap: 0.7143rem;
     align-items: center;
-    padding: 9px;
-    border-radius: 14px;
+    padding: 0.6429rem;
+    border-radius: 1rem;
     background: var(--glass-pill);
     border: 1px solid var(--glass-border);
     box-shadow: var(--droplet-inset);
@@ -3193,18 +3200,18 @@ video::cue {
 }
 
 .channel-shelf {
-    margin-bottom: 22px;
+    margin-bottom: 1.5714rem;
 }
 
 .channel-shelf-title {
-    font-size: 16px;
+    font-size: 1.1429rem;
     font-weight: 700;
-    margin-bottom: 10px;
+    margin-bottom: 0.7143rem;
 }
 
 .chat-custom-emoji {
-    width: 18px;
-    height: 18px;
+    width: 1.2857rem;
+    height: 1.2857rem;
     vertical-align: middle;
     margin: 0 2px;
 }
@@ -3220,26 +3227,26 @@ video::cue {
 .sb-vote-row {
     display: inline-flex;
     align-items: center;
-    gap: 4px;
+    gap: 0.2857rem;
 }
 
 .sb-submit-box {
     border-top: 1px solid rgba(255, 255, 255, 0.16);
-    padding-top: 8px;
+    padding-top: 0.5714rem;
     display: flex;
     flex-direction: column;
-    gap: 6px;
+    gap: 0.4286rem;
 }
 
 .mini-time {
-    font-size: 11px;
+    font-size: 0.7857rem;
     color: var(--text-muted);
     font-variant-numeric: tabular-nums;
     white-space: nowrap;
 }
 
 .mini-vol-slider {
-    width: 58px;
+    width: 4.1429rem;
     accent-color: var(--accent);
     cursor: pointer;
 }
@@ -3248,17 +3255,17 @@ video::cue {
     display: flex;
     flex-direction: column;
     align-items: center;
-    gap: 4px;
+    gap: 0.2857rem;
 }
 
 .shorts-vol-slider {
-    width: 52px;
+    width: 3.7143rem;
     accent-color: var(--accent);
     cursor: pointer;
 }
 
 .shorts-speed-btn {
-    font-size: 12px;
+    font-size: 0.8571rem;
     font-weight: 700;
 }
 
@@ -3267,8 +3274,8 @@ video::cue {
     left: 50%;
     top: 50%;
     transform: translate(-50%, -50%);
-    width: 74px;
-    height: 74px;
+    width: 5.2857rem;
+    height: 5.2857rem;
     border-radius: 50%;
     background: rgba(12, 22, 39, 0.72);
     background-image: linear-gradient(180deg, rgba(255, 255, 255, 0.24) 0%, transparent 60%);
@@ -3287,7 +3294,80 @@ video::cue {
 .infinite-sentinel {
     height: 1px;
     width: 100%;
-    margin-top: 6px;
+    margin-top: 0.4286rem;
+}
+
+@media (max-width: 380px) {
+    :root {
+        --header-h: 3.5rem;
+        --mobile-nav-h: 3.65rem;
+    }
+
+    .top-bar {
+        padding: env(safe-area-inset-top, 0px) 0.35rem 0;
+        gap: 0.25rem;
+    }
+
+    .search-wrap {
+        min-width: 0;
+    }
+
+    .search-input {
+        padding: 0.45rem 0.55rem;
+        font-size: 0.9rem;
+    }
+
+    .search-submit {
+        padding: 0.45rem 0.65rem;
+    }
+
+    .related-item {
+        grid-template-columns: 7.5rem minmax(0, 1fr);
+        gap: 0.5rem;
+    }
+
+    .watch-actions-row .btn,
+    .channel-header .btn {
+        padding: 0.42rem 0.65rem;
+        font-size: 0.86rem;
+    }
+}
+
+@media (max-height: 500px) and (pointer: coarse) {
+    :root {
+        --header-h: 3.25rem;
+        --mobile-nav-h: 3.25rem;
+    }
+
+    .main-scroll,
+    .shell-body.sidebar-is-collapsed .main-scroll {
+        padding: calc(var(--header-h) + env(safe-area-inset-top, 0px) + 0.5rem) 0.75rem calc(var(--mobile-nav-h) + env(safe-area-inset-bottom, 0px) + 0.75rem);
+    }
+
+    .shorts-frame {
+        height: 80vh;
+        height: 80dvh;
+    }
+}
+
+@media (min-width: 1600px) {
+    .video-grid {
+        grid-template-columns: repeat(auto-fill, minmax(19rem, 1fr));
+        max-width: 155rem;
+        margin-inline: auto;
+    }
+
+    .watch-layout {
+        max-width: 138rem;
+        margin-inline: auto;
+    }
+
+    .channel-header,
+    .channel-banner,
+    .download-list {
+        max-width: 155rem;
+        margin-inline: auto;
+    }
 }
 
 @media (prefers-reduced-motion: reduce) {

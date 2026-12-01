@@ -19,7 +19,7 @@ static HLS_MIN_JS: &[u8] = include_bytes!("../assets/hls.min.js");
 static STYLE_CSS: &str = include_str!("../assets/style.css");
 
 #[cfg(feature = "desktop")]
-const DESKTOP_FAVICON_HEAD: &str = r#"<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect x='2' y='6' width='28' height='20' rx='5' fill='%23e61823'/%3E%3Cpath d='M13 11l9 5-9 5z' fill='%23fff'/%3E%3C/svg%3E">"#;
+const DESKTOP_FAVICON_HEAD: &str = r#"<meta name="viewport" content="width=device-width, initial-scale=1.0"><link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect x='2' y='6' width='28' height='20' rx='5' fill='%23e61823'/%3E%3Cpath d='M13 11l9 5-9 5z' fill='%23fff'/%3E%3C/svg%3E">"#;
 
 #[cfg(all(feature = "desktop", target_os = "windows"))]
 mod win_glass {
@@ -248,13 +248,13 @@ pub fn run() {
         let _ = (initial_theme, init_w, init_h, init_x, init_y, init_max, init_tray);
         #[allow(unused_mut)]
         let mut builder = dioxus::LaunchBuilder::new().with_context(app_ctx);
-        #[cfg(all(feature = "mobile", target_os = "ios"))]
+        #[cfg(all(feature = "mobile", any(target_os = "ios", target_os = "android")))]
         {
-            let ios_cfg = dioxus::mobile::Config::new().with_custom_head(
+            let mobile_cfg = dioxus::mobile::Config::new().with_custom_head(
                 r#"<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">"#
                     .to_string(),
             );
-            builder = builder.with_cfg(ios_cfg);
+            builder = builder.with_cfg(mobile_cfg);
         }
         builder.launch(App);
     }
@@ -530,7 +530,63 @@ pub fn App() -> Element {
                 }
             }
         }));
+
+        let ctx_zoom = ctx.clone();
+        use_hook(move || {
+            let mut nav_zoom = nav;
+            spawn(async move {
+                let mut eval = document::eval(
+                    r#"
+                    if (window.__ytZoomKeyListener) window.removeEventListener('keydown', window.__ytZoomKeyListener);
+                    window.__ytZoomKeyListener = (e) => {
+                        if (!(e.ctrlKey || e.metaKey) || e.altKey) return;
+                        if (e.key === '+' || e.key === '=' || e.code === 'NumpadAdd') {
+                            e.preventDefault();
+                            dioxus.send(1);
+                        } else if (e.key === '-' || e.key === '_' || e.code === 'NumpadSubtract') {
+                            e.preventDefault();
+                            dioxus.send(-1);
+                        } else if (e.key === '0' || e.code === 'Numpad0') {
+                            e.preventDefault();
+                            dioxus.send(0);
+                        }
+                    };
+                    window.addEventListener('keydown', window.__ytZoomKeyListener);
+                    await new Promise(() => {});
+                    "#,
+                );
+                const STEPS: [u16; 8] = [75, 85, 90, 100, 110, 125, 140, 150];
+                while let Ok(cmd) = eval.recv::<i32>().await {
+                    let cur = nav_zoom.settings.peek().ui_scale;
+                    let next_val = if cmd == 0 {
+                        0
+                    } else {
+                        let base = if cur == 0 { 100 } else { cur };
+                        if cmd > 0 {
+                            STEPS.iter().copied().find(|&v| v > base).unwrap_or(150)
+                        } else {
+                            STEPS.iter().copied().rev().find(|&v| v < base).unwrap_or(75)
+                        }
+                    };
+                    let updated = ctx_zoom.apply_settings(|st| st.ui_scale = next_val);
+                    nav_zoom.settings.set(updated);
+                }
+            });
+        });
     }
+
+    let ui_scale_eff = nav.settings.read().ui_scale;
+    use_effect(use_reactive((&ui_scale_eff,), move |(scale,)| {
+        let js = if scale == 0 {
+            "document.documentElement.style.setProperty('--ui-scale', '1'); document.documentElement.style.removeProperty('--base-font-size');".to_string()
+        } else {
+            let factor = (scale as f64) / 100.0;
+            format!(
+                "document.documentElement.style.setProperty('--base-font-size', '14px'); document.documentElement.style.setProperty('--ui-scale', '{factor:.2}');"
+            )
+        };
+        let _ = document::eval(&js);
+    }));
 
     let settings_render = nav.settings.read().clone();
     let is_light = settings_render.theme == "light";

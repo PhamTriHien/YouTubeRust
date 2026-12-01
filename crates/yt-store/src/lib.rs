@@ -56,7 +56,10 @@ pub struct Settings {
     pub sb_user_id: String,
     pub shorts_autoadvance: bool,
     pub theater_mode: bool,
+    #[serde(default)]
     pub ui_language: String,
+    #[serde(default)]
+    pub ui_scale: u16,
     pub ambient_mode: bool,
     pub caption_font_size: u32,
     pub caption_bg_opacity: u32,
@@ -116,6 +119,7 @@ impl Default for Settings {
             shorts_autoadvance: false,
             theater_mode: false,
             ui_language: "en".into(),
+            ui_scale: 0,
             ambient_mode: true,
             caption_font_size: 100,
             caption_bg_opacity: 75,
@@ -196,6 +200,9 @@ fn normalize_settings(s: &mut Settings) {
     }
     if s.ui_language != "vi" {
         s.ui_language = "en".into();
+    }
+    if s.ui_scale != 0 {
+        s.ui_scale = s.ui_scale.clamp(75, 150);
     }
     s.caption_font_size = s.caption_font_size.clamp(75, 200);
     s.caption_bg_opacity = s.caption_bg_opacity.clamp(0, 100);
@@ -2300,6 +2307,7 @@ pub(crate) mod tests {
     fn normalize_settings_clamps_new_fields_and_generates_sb_user_id() {
         let mut s = Settings {
             ui_language: "fr".into(),
+            ui_scale: 50,
             caption_font_size: 10,
             caption_bg_opacity: 250,
             window_width: 200,
@@ -2309,6 +2317,7 @@ pub(crate) mod tests {
         };
         normalize_settings(&mut s);
         assert_eq!(s.ui_language, "en");
+        assert_eq!(s.ui_scale, 75);
         assert_eq!(s.caption_font_size, 75);
         assert_eq!(s.caption_bg_opacity, 100);
         assert_eq!(s.window_width, 640);
@@ -2316,8 +2325,13 @@ pub(crate) mod tests {
         assert_eq!(s.sb_user_id.len(), 36);
         assert!(s.sb_user_id.chars().all(|c| c.is_ascii_alphanumeric()));
 
+        let mut s_auto = Settings::default();
+        normalize_settings(&mut s_auto);
+        assert_eq!(s_auto.ui_scale, 0);
+
         let mut s_vi = Settings {
             ui_language: "vi".into(),
+            ui_scale: 250,
             caption_font_size: 999,
             caption_bg_opacity: 50,
             window_width: 99999,
@@ -2327,6 +2341,7 @@ pub(crate) mod tests {
         };
         normalize_settings(&mut s_vi);
         assert_eq!(s_vi.ui_language, "vi");
+        assert_eq!(s_vi.ui_scale, 150);
         assert_eq!(s_vi.caption_font_size, 200);
         assert_eq!(s_vi.caption_bg_opacity, 50);
         assert_eq!(s_vi.window_width, 7680);
