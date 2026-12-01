@@ -12,7 +12,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use yt_core::json::compact_number;
-use yt_core::studio::{DEFAULT_VIDEO_CATEGORIES, MAX_THUMBNAIL_BYTES, guess_media_mime_from_ext};
+#[cfg(any(feature = "desktop", target_os = "android"))]
+use yt_core::studio::guess_media_mime_from_ext;
+use yt_core::studio::{DEFAULT_VIDEO_CATEGORIES, MAX_THUMBNAIL_BYTES};
 use yt_core::{
     StudioBackend, StudioOAuthConfig, StudioPrivacy, StudioVideoCategory, StudioVideoItem,
     StudioVideoMetadataUpdate, YtClient,
@@ -240,6 +242,7 @@ async fn pick_media_file(is_image: bool) -> Result<Option<PickedFile>, String> {
     }
 }
 
+#[cfg(any(feature = "desktop", target_os = "android"))]
 fn infer_media_mime(name: &str, path: &Path) -> String {
     let by_name = guess_media_mime_from_ext(name);
     if by_name == "application/octet-stream" {
