@@ -15,7 +15,7 @@ path = "src/main.rs"
 
 [features]
 default = ["desktop"]
-desktop = ["dioxus/desktop", "dep:dioxus-desktop", "yt-core/browser-login"]
+desktop = ["dioxus/desktop", "dep:dioxus-desktop", "dep:rfd", "yt-core/browser-login"]
 mobile = ["dioxus/mobile"]
 
 [dependencies]
@@ -25,12 +25,15 @@ yt-services.workspace = true
 yt-store.workspace = true
 dioxus.workspace = true
 dioxus-desktop = { workspace = true, optional = true }
+rfd = { version = "0.15", optional = true }
 tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 futures-util.workspace = true
+base64.workspace = true
+chrono.workspace = true
 
 [target.'cfg(target_os = "android")'.dependencies]
 jni = "0.21"

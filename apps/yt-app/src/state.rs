@@ -6,6 +6,7 @@ use yt_core::{
 use yt_proxy::StreamProxy;
 use yt_services::{RydVotes, ServicesClient, SponsorSegment};
 use yt_store::downloads::DownloadManager;
+use yt_store::uploads::UploadManager;
 use yt_store::{Settings, Store, settings_to_client_config};
 
 #[derive(Clone, Debug, PartialEq)]
@@ -35,6 +36,9 @@ pub enum Route {
         tab: String,
     },
     Downloads,
+    Studio {
+        tab: String,
+    },
     Settings,
 }
 
@@ -52,6 +56,10 @@ impl Route {
             tab: "history".into(),
         }
     }
+
+    pub fn studio(tab: impl Into<String>) -> Self {
+        Self::Studio { tab: tab.into() }
+    }
 }
 
 #[derive(Clone)]
@@ -61,6 +69,7 @@ pub struct AppContext {
     pub proxy: Arc<StreamProxy>,
     pub services: ServicesClient,
     pub downloads: Arc<DownloadManager>,
+    pub uploads: Arc<UploadManager>,
     pub rt: Arc<tokio::runtime::Runtime>,
 }
 
@@ -167,6 +176,8 @@ pub struct AuthState {
     pub signed_in: Signal<bool>,
     pub has_web: Signal<bool>,
     pub has_tv: Signal<bool>,
+    pub has_studio_oauth: Signal<bool>,
+    pub active_uploads: Signal<usize>,
     pub account: Signal<Option<AccountInfo>>,
     pub channels: Signal<Vec<ChannelAccount>>,
     pub unseen_notifs: Signal<u64>,
@@ -180,15 +191,18 @@ impl AuthState {
         let sess = yt.auth_session();
         let signed = yt.is_signed_in();
         let has_web = yt.has_web_auth();
+        let has_studio = yt.has_studio_oauth();
         self.signed_in.set(signed);
         self.has_web.set(has_web);
         self.has_tv.set(yt.has_tv_auth());
+        self.has_studio_oauth.set(has_studio);
         self.account.set(sess.account.clone());
         self.channels.set(sess.channels.clone());
         if !has_web {
             self.unseen_notifs.set(0);
         }
         store.auth_session_save(if signed { Some(&sess) } else { None });
+        store.studio_oauth_save(yt.studio_oauth().as_ref());
         let next_ver = *self.version.peek() + 1;
         self.version.set(next_ver);
     }

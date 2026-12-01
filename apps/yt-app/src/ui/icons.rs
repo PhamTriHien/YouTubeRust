@@ -593,3 +593,73 @@ pub fn IconShield(#[props(default = 16)] size: u32) -> Element {
         }
     }
 }
+
+#[component]
+pub fn IconVideoUpload(#[props(default = 20)] size: u32) -> Element {
+    let sz = icon_rem(size);
+    rsx! {
+        svg { width: "{sz}", height: "{sz}", style: "flex-shrink: 0;", view_box: "0 0 24 24", fill: "currentColor",
+            path { d: "M17 10.5V7c0-.55-.45-1-1-1H4c-.55 0-1 .45-1 1v10c0 .55.45 1 1 1h12c.55 0 1-.45 1-1v-3.5l4 4v-11l-4 4zM14 13h-3v3H9v-3H6v-2h3V8h2v3h3v2z" }
+        }
+    }
+}
+
+#[component]
+pub fn IconUpload(#[props(default = 20)] size: u32) -> Element {
+    let sz = icon_rem(size);
+    rsx! {
+        svg { width: "{sz}", height: "{sz}", style: "flex-shrink: 0;", view_box: "0 0 24 24", fill: "currentColor",
+            path { d: "M5 20h14v-2H5v2zm0-10h4v6h6v-6h4l-7-7-7 7z" }
+        }
+    }
+}
+
+#[component]
+pub fn IconStudio(#[props(default = 20)] size: u32) -> Element {
+    let sz = icon_rem(size);
+    rsx! {
+        svg { width: "{sz}", height: "{sz}", style: "flex-shrink: 0;", view_box: "0 0 24 24", fill: "currentColor",
+            path { d: "M18 4l2 4h-3l-2-4h-2l2 4h-3l-2-4H8l2 4H7L5 4H4c-1.1 0-1.99.9-1.99 2L2 18c0 1.1.9 2 2 2h16c1.1 0 2-.9 2-2V4h-4z" }
+        }
+    }
+}
+
+#[component]
+pub fn IconGlobe(#[props(default = 20)] size: u32) -> Element {
+    let sz = icon_rem(size);
+    rsx! {
+        svg { width: "{sz}", height: "{sz}", style: "flex-shrink: 0;", view_box: "0 0 24 24", fill: "currentColor",
+            path { d: "M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm-1 17.93c-3.95-.49-7-3.85-7-7.93 0-.62.08-1.21.21-1.79L9 15v1c0 1.1.9 2 2 2v1.93zm6.9-2.54c-.26-.81-1-1.39-1.9-1.39h-1v-3c0-.55-.45-1-1-1H8v-2h2c.55 0 1-.45 1-1V7h2c1.1 0 2-.9 2-2v-.41c2.93 1.19 5 4.06 5 7.41 0 2.08-.8 3.97-2.1 5.39z" }
+        }
+    }
+}
+
+#[component]
+pub fn IconLink(#[props(default = 20)] size: u32) -> Element {
+    let sz = icon_rem(size);
+    rsx! {
+        svg { width: "{sz}", height: "{sz}", style: "flex-shrink: 0;", view_box: "0 0 24 24", fill: "currentColor",
+            path { d: "M3.9 12c0-1.71 1.39-3.1 3.1-3.1h4V7H7c-2.76 0-5 2.24-5 5s2.24 5 5 5h4v-1.9H7c-1.71 0-3.1-1.39-3.1-3.1zM8 13h8v-2H8v2zm9-6h-4v1.9h4c1.71 0 3.1 1.39 3.1 3.1s-1.39 3.1-3.1 3.1h-4V17h4c2.76 0 5-2.24 5-5s-2.24-5-5-5z" }
+        }
+    }
+}
+
+#[component]
+pub fn IconLock(#[props(default = 20)] size: u32) -> Element {
+    let sz = icon_rem(size);
+    rsx! {
+        svg { width: "{sz}", height: "{sz}", style: "flex-shrink: 0;", view_box: "0 0 24 24", fill: "currentColor",
+            path { d: "M18 8h-1V6c0-2.76-2.24-5-5-5S7 3.24 7 6v2H6c-1.1 0-2 .9-2 2v10c0 1.1.9 2 2 2h12c1.1 0 2-.9 2-2V10c0-1.1-.9-2-2-2zm-6 9c-1.1 0-2-.9-2-2s.9-2 2-2 2 .9 2 2-.9 2-2 2zm3.1-9H8.9V6c0-1.71 1.39-3.1 3.1-3.1 1.71 0 3.1 1.39 3.1 3.1v2z" }
+        }
+    }
+}
+
+#[component]
+pub fn IconImage(#[props(default = 20)] size: u32) -> Element {
+    let sz = icon_rem(size);
+    rsx! {
+        svg { width: "{sz}", height: "{sz}", style: "flex-shrink: 0;", view_box: "0 0 24 24", fill: "currentColor",
+            path { d: "M21 19V5c0-1.1-.9-2-2-2H5c-1.1 0-2 .9-2 2v14c0 1.1.9 2 2 2h14c1.1 0 2-.9 2-2zM8.5 13.5l2.5 3.01L14.5 12l4.5 6H5l3.5-4.5z" }
+        }
+    }
+}

@@ -173,10 +173,17 @@ pub fn run() {
     if let Some(saved_auth) = store.auth_session_load() {
         yt.load_auth_session(saved_auth);
     }
+    if let Some(saved_studio_oauth) = store.studio_oauth_load() {
+        yt.load_studio_oauth(Some(saved_studio_oauth));
+    }
     let services = ServicesClient::new(yt.http_client());
     let downloads = {
         let _guard = rt.enter();
         DownloadManager::new(Arc::clone(&store), yt.clone())
+    };
+    let uploads = {
+        let _guard = rt.enter();
+        yt_store::UploadManager::new(Arc::clone(&store), yt.clone())
     };
     let proxy = rt
         .block_on(StreamProxy::start(yt.http_client(), HLS_MIN_JS))
@@ -195,6 +202,7 @@ pub fn run() {
         proxy,
         services,
         downloads,
+        uploads,
         rt,
     };
 
@@ -294,6 +302,8 @@ pub fn App() -> Element {
         signed_in: use_signal(|| ctx.yt.is_signed_in()),
         has_web: use_signal(|| ctx.yt.has_web_auth()),
         has_tv: use_signal(|| ctx.yt.has_tv_auth()),
+        has_studio_oauth: use_signal(|| ctx.yt.has_studio_oauth()),
+        active_uploads: use_signal(|| ctx.uploads.active_count()),
         account: use_signal(|| initial_sess.account.clone()),
         channels: use_signal(|| initial_sess.channels.clone()),
         unseen_notifs: use_signal(|| 0u64),
@@ -415,8 +425,12 @@ pub fn App() -> Element {
             loop {
                 tokio::time::sleep(std::time::Duration::from_secs(10)).await;
                 ticks = ticks.wrapping_add(1);
-                if ctx_auth_sync.yt.take_auth_dirty() {
+                if ctx_auth_sync.yt.take_auth_dirty() || ctx_auth_sync.yt.take_studio_oauth_dirty() {
                     auth.refresh_from_client(&ctx_auth_sync.yt, &ctx_auth_sync.store);
+                }
+                let up_cnt = ctx_auth_sync.uploads.active_count();
+                if *auth.active_uploads.peek() != up_cnt {
+                    auth.active_uploads.set(up_cnt);
                 }
                 if ticks.is_multiple_of(18)
                     && ctx_auth_sync.yt.has_web_auth()
@@ -604,6 +618,9 @@ pub fn App() -> Element {
     }
     if *native_glass.read() {
         shell_class.push_str(" native-glass");
+    }
+    if matches!(nav.current(), Route::Shorts { .. }) {
+        shell_class.push_str(" route-shorts");
     }
     let body_class = if *nav.sidebar_collapsed.read() {
         "shell-body sidebar-is-collapsed"

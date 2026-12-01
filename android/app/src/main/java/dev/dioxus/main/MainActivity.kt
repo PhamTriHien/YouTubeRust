@@ -18,6 +18,7 @@ import android.graphics.drawable.Icon
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.provider.OpenableColumns
 import android.util.Rational
 import android.view.Gravity
 import android.view.KeyEvent
@@ -30,6 +31,7 @@ import android.webkit.WebViewClient
 import android.widget.Button
 import android.widget.LinearLayout
 import androidx.activity.OnBackPressedCallback
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.annotation.RequiresApi
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
@@ -38,8 +40,11 @@ import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import java.io.File
+import java.io.FileOutputStream
 import java.lang.ref.WeakReference
+import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
+import org.json.JSONObject
 
 class MainActivity : WryActivity() {
 
@@ -58,6 +63,11 @@ class MainActivity : WryActivity() {
             }
         }
     }
+
+    private val mediaPickerLauncher =
+        registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
+            handlePickedMediaUri(uri)
+        }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -478,6 +488,145 @@ class MainActivity : WryActivity() {
         }
     }
 
+    fun pickMediaFile(mimeType: String) {
+        runOnUiThread {
+            if (isFinishing || isDestroyed) {
+                invokeMediaPickedError("activity_unavailable")
+                return@runOnUiThread
+            }
+            try {
+                mediaPickerLauncher.launch(arrayOf(mimeType.ifBlank { "*/*" }))
+            } catch (ex: Exception) {
+                Logger.error("Failed to launch media file picker", ex)
+                invokeMediaPickedError(ex.message?.takeIf { it.isNotBlank() } ?: "picker_failed")
+            }
+        }
+    }
+
+    private fun handlePickedMediaUri(uri: Uri?) {
+        if (uri == null) {
+            invokeMediaPickedError("cancelled")
+            return
+        }
+        Thread({
+            var destFile: File? = null
+            try {
+                var displayName = "media"
+                var queriedSize = -1L
+                contentResolver.query(
+                    uri,
+                    arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE),
+                    null,
+                    null,
+                    null
+                )?.use { cursor ->
+                    if (cursor.moveToFirst()) {
+                        val nameIndex = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                        if (nameIndex >= 0 && !cursor.isNull(nameIndex)) {
+                            val candidate = cursor.getString(nameIndex)?.trim()
+                            if (!candidate.isNullOrEmpty()) {
+                                displayName = candidate
+                            }
+                        }
+                        val sizeIndex = cursor.getColumnIndex(OpenableColumns.SIZE)
+                        if (sizeIndex >= 0 && !cursor.isNull(sizeIndex)) {
+                            queriedSize = cursor.getLong(sizeIndex)
+                        }
+                    }
+                }
+
+                val leafName = displayName.substringAfterLast('/').substringAfterLast('\\')
+                val sanitized = leafName.replace(Regex("[^A-Za-z0-9._-]"), "_")
+                val safeNameRaw = if (sanitized.any { it in 'a'..'z' || it in 'A'..'Z' || it in '0'..'9' }) {
+                    sanitized.trimStart('.')
+                } else {
+                    val ext = sanitized.substringAfterLast('.', "")
+                    if (ext.isNotEmpty() && ext.any { it in 'a'..'z' || it in 'A'..'Z' || it in '0'..'9' }) {
+                        "media.$ext"
+                    } else {
+                        "media"
+                    }
+                }
+                val safeName = (if (safeNameRaw.length > 180) {
+                    safeNameRaw.takeLast(180).trimStart('.')
+                } else {
+                    safeNameRaw
+                }).ifBlank { "media" }
+
+                val mimeType = contentResolver.getType(uri)?.takeIf { it.isNotBlank() }
+                    ?: "application/octet-stream"
+
+                val stagingDir = File(File(filesDir, "YouTubeRust"), "upload_staging").apply {
+                    mkdirs()
+                }
+                if (!stagingDir.isDirectory) {
+                    throw IllegalStateException("Failed to create upload staging directory")
+                }
+
+                val targetFile = File(stagingDir, "${UUID.randomUUID()}_$safeName")
+                destFile = targetFile
+
+                val input = contentResolver.openInputStream(uri)
+                    ?: throw IllegalStateException("Unable to open selected media stream")
+                var bytesCopied = 0L
+                input.use { src ->
+                    FileOutputStream(targetFile).use { dst ->
+                        val buffer = ByteArray(128 * 1024)
+                        while (true) {
+                            val read = src.read(buffer)
+                            if (read < 0) break
+                            if (read > 0) {
+                                dst.write(buffer, 0, read)
+                                bytesCopied += read
+                            }
+                        }
+                        dst.flush()
+                    }
+                }
+                if (bytesCopied <= 0L) {
+                    throw IllegalStateException("Selected media file is empty")
+                }
+
+                val diskSize = targetFile.length()
+                val finalSize = if (diskSize > 0L) {
+                    diskSize
+                } else if (queriedSize > 0L) {
+                    queriedSize
+                } else {
+                    bytesCopied
+                }
+
+                val json = JSONObject().apply {
+                    put("path", targetFile.absolutePath)
+                    put("name", displayName)
+                    put("mime", mimeType)
+                    put("size", finalSize)
+                }
+                invokeMediaPicked(json.toString())
+            } catch (ex: Exception) {
+                destFile?.delete()
+                Logger.error("Failed to stage picked media file", ex)
+                invokeMediaPickedError(ex.message?.takeIf { it.isNotBlank() } ?: "copy_failed")
+            }
+        }, "yt-media-picker").start()
+    }
+
+    private fun invokeMediaPicked(payloadJson: String) {
+        try {
+            onMediaPicked(payloadJson)
+        } catch (ex: UnsatisfiedLinkError) {
+            Logger.error("onMediaPicked native binding missing", ex)
+        }
+    }
+
+    private fun invokeMediaPickedError(reason: String) {
+        try {
+            onMediaPickFailed(reason)
+        } catch (ex: UnsatisfiedLinkError) {
+            Logger.error("onMediaPickFailed native binding missing", ex)
+        }
+    }
+
     private fun invokeGoogleLoginCookies(cookies: String) {
         try {
             onGoogleLoginCookies(cookies)
@@ -507,6 +656,8 @@ class MainActivity : WryActivity() {
     private external fun onGoogleLoginCancelled(reason: String)
     private external fun onPipModeChanged(isInPip: Boolean)
     private external fun onMediaAction(action: String)
+    private external fun onMediaPicked(payloadJson: String)
+    private external fun onMediaPickFailed(reason: String)
 
     companion object {
         @Volatile

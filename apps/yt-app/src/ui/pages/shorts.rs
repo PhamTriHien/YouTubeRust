@@ -205,7 +205,7 @@ pub fn ShortsPage(initial_id: Option<String>) -> Element {
     let mut started_short_id = use_signal(|| None::<String>);
     let mut watch_wait_done = use_signal(|| None::<String>);
     let last_wheel_at = use_signal(|| None::<Instant>);
-    let mut touch_start_y = use_signal(|| None::<f64>);
+    let mut touch_start_pos = use_signal(|| None::<(f64, f64)>);
     let alive = use_hook(|| Arc::new(AtomicBool::new(true)));
 
     use_hook(move || {
@@ -660,16 +660,19 @@ pub fn ShortsPage(initial_id: Option<String>) -> Element {
                 onwheel: move |e| handle_shorts_wheel(e, last_wheel_at, list, idx, action_msg, action_msg_seq),
                 ontouchstart: move |e: TouchEvent| {
                     if let Some(t) = e.touches().first() {
-                        touch_start_y.set(Some(t.client_coordinates().y));
+                        let c = t.client_coordinates();
+                        touch_start_pos.set(Some((c.x, c.y)));
                     }
                 },
                 ontouchend: move |e: TouchEvent| {
-                    let Some(start_y) = touch_start_y.take() else {
+                    let Some((start_x, start_y)) = touch_start_pos.take() else {
                         return;
                     };
                     if let Some(t) = e.touches_changed().first() {
-                        let dy = start_y - t.client_coordinates().y;
-                        if dy.abs() >= 45.0 {
+                        let c = t.client_coordinates();
+                        let dx = c.x - start_x;
+                        let dy = start_y - c.y;
+                        if dy.abs() >= 45.0 && dy.abs() > dx.abs() * 1.25 {
                             step_short_by(
                                 list,
                                 idx,
@@ -737,7 +740,12 @@ pub fn ShortsPage(initial_id: Option<String>) -> Element {
                     }
                 }
                 if !cur_short_id.is_empty() {
-                    div { class: "shorts-overlay-meta",
+                    div {
+                        class: "shorts-overlay-meta",
+                        onclick: move |e| e.stop_propagation(),
+                        ondoubleclick: move |e| e.stop_propagation(),
+                        ontouchstart: move |e| e.stop_propagation(),
+                        ontouchend: move |e| e.stop_propagation(),
                         div { class: "row-gap", style: "margin-bottom: 6px; flex-wrap: nowrap;",
                             if let Some(av) = &channel_avatar {
                                 img {
@@ -816,11 +824,13 @@ pub fn ShortsPage(initial_id: Option<String>) -> Element {
                         div { style: "font-weight: 600; font-size: 14px;", "{display_title}" }
                     }
                 }
-            }
 
-            div {
-                class: "shorts-rail",
-                onwheel: move |e| handle_shorts_wheel(e, last_wheel_at, list, idx, action_msg, action_msg_seq),
+                div {
+                    class: "shorts-rail",
+                    onclick: move |e| e.stop_propagation(),
+                    ondoubleclick: move |e| e.stop_propagation(),
+                    ontouchstart: move |e| e.stop_propagation(),
+                    ontouchend: move |e| e.stop_propagation(),
                 button {
                     class: "shorts-rail-btn",
                     r#type: "button",
@@ -1065,12 +1075,9 @@ pub fn ShortsPage(initial_id: Option<String>) -> Element {
                     div { class: "shorts-rail-circle", IconPlay { size: 20 } }
                     span { {tr(&ui_lang, "Watch")} }
                 }
+                }
                 if let Some(msg) = action_msg() {
-                    div {
-                        class: "card-sub",
-                        style: "max-width: 96px; text-align: center; background: var(--bg-card); color: var(--text); padding: 4px 10px; border-radius: 999px; font-size: 11.5px; font-weight: 600; border: 1px solid var(--border);",
-                        "{msg}"
-                    }
+                    div { class: "shorts-action-toast", "{msg}" }
                 }
             }
 

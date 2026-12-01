@@ -20,8 +20,18 @@ static PANIC_HOOK_ONCE: Once = Once::new();
 static CAN_HANDLE_BACK: AtomicBool = AtomicBool::new(false);
 static BACK_TX: Mutex<Option<mpsc::UnboundedSender<()>>> = Mutex::new(None);
 static GOOGLE_LOGIN_TX: Mutex<Option<oneshot::Sender<Result<String, String>>>> = Mutex::new(None);
+static MEDIA_PICK_TX: Mutex<Option<oneshot::Sender<Result<PickedMediaFile, String>>>> =
+    Mutex::new(None);
 static PIP_TX: OnceLock<Mutex<Option<mpsc::UnboundedSender<bool>>>> = OnceLock::new();
 static MEDIA_ACTION_TX: OnceLock<Mutex<Option<mpsc::UnboundedSender<String>>>> = OnceLock::new();
+
+#[derive(Clone, Debug, serde::Deserialize)]
+pub struct PickedMediaFile {
+    pub path: String,
+    pub name: String,
+    pub mime: String,
+    pub size: u64,
+}
 
 pub fn install_panic_hook() {
     PANIC_HOOK_ONCE.call_once(|| {
@@ -202,6 +212,32 @@ pub fn cancel_google_login() {
     }
 }
 
+pub fn pick_media_file(mime_type: &str) -> oneshot::Receiver<Result<PickedMediaFile, String>> {
+    let (tx, rx) = oneshot::channel();
+    if let Ok(mut guard) = MEDIA_PICK_TX.lock()
+        && let Some(prev) = guard.replace(tx)
+    {
+        let _ = prev.send(Err("cancelled".into()));
+    }
+    let launched = with_activity(|env, activity| {
+        let jmime = env.new_string(mime_type)?;
+        env.call_method(
+            activity,
+            "pickMediaFile",
+            "(Ljava/lang/String;)V",
+            &[JValue::Object(&jmime)],
+        )?;
+        Ok(())
+    });
+    if launched.is_none()
+        && let Ok(mut guard) = MEDIA_PICK_TX.lock()
+        && let Some(pending) = guard.take()
+    {
+        let _ = pending.send(Err("Failed to open file picker".into()));
+    }
+    rx
+}
+
 pub fn set_can_handle_back(can: bool) {
     CAN_HANDLE_BACK.store(can, Ordering::SeqCst);
 }
@@ -306,5 +342,50 @@ pub extern "system" fn Java_dev_dioxus_main_MainActivity_onMediaAction(
         && let Some(tx) = guard.as_ref()
     {
         let _ = tx.send(action_str);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_dioxus_main_MainActivity_onMediaPicked(
+    mut env: JNIEnv<'_>,
+    _obj: JObject<'_>,
+    payload_json: JString<'_>,
+) {
+    let parsed = match env.get_string(&payload_json) {
+        Ok(jstr) => {
+            let json_str = String::from(jstr);
+            match serde_json::from_str::<PickedMediaFile>(&json_str) {
+                Ok(file) if file.path.trim().is_empty() => Err("Picked media path is empty".into()),
+                Ok(file) => Ok(file),
+                Err(err) => Err(format!("Invalid picked media payload: {err}")),
+            }
+        }
+        Err(err) => Err(format!("Failed to read picked media payload: {err}")),
+    };
+    if let Ok(mut guard) = MEDIA_PICK_TX.lock()
+        && let Some(tx) = guard.take()
+    {
+        let _ = tx.send(parsed);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_dioxus_main_MainActivity_onMediaPickFailed(
+    mut env: JNIEnv<'_>,
+    _obj: JObject<'_>,
+    reason: JString<'_>,
+) {
+    let reason_str = env
+        .get_string(&reason)
+        .map(String::from)
+        .unwrap_or_else(|_| "cancelled".into());
+    if let Ok(mut guard) = MEDIA_PICK_TX.lock()
+        && let Some(tx) = guard.take()
+    {
+        let _ = tx.send(Err(if reason_str.trim().is_empty() {
+            "cancelled".into()
+        } else {
+            reason_str
+        }));
     }
 }

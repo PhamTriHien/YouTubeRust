@@ -319,6 +319,7 @@ pub fn TopBar() -> Element {
     let suggest_items = suggests.read().clone();
     let active_suggest_idx = highlighted_idx();
     let queue_len = player.queue.read().len();
+    let active_uploads = (auth.active_uploads)();
     let unseen_count = (auth.unseen_notifs)();
     let signed_in = (auth.signed_in)();
     let has_web = (auth.has_web)();
@@ -686,6 +687,26 @@ pub fn TopBar() -> Element {
                             show_notifs.set(false);
                             show_account_menu.set(false);
                         },
+                    }
+                }
+
+                button {
+                    class: "icon-btn",
+                    r#type: "button",
+                    title: crate::i18n::tr(&ui_lang, "Create"),
+                    aria_label: crate::i18n::tr(&ui_lang, "Create"),
+                    onclick: move |_| {
+                        let next_seq = *seq.peek() + 1;
+                        seq.set(next_seq);
+                        highlighted_idx.set(None);
+                        show_suggest.set(false);
+                        show_notifs.set(false);
+                        show_account_menu.set(false);
+                        nav.navigate(Route::studio("upload"));
+                    },
+                    IconVideoUpload {}
+                    if active_uploads > 0 {
+                        span { class: "badge-count", "{active_uploads}" }
                     }
                 }
 
@@ -1283,6 +1304,16 @@ pub fn TopBar() -> Element {
                                 r#type: "button",
                                 onclick: move |_| {
                                     show_account_menu.set(false);
+                                    nav.navigate(Route::studio("videos"));
+                                },
+                                span { {crate::i18n::tr(&ui_lang, "Studio")} }
+                            }
+
+                            button {
+                                class: "popover-item",
+                                r#type: "button",
+                                onclick: move |_| {
+                                    show_account_menu.set(false);
                                     nav.navigate(Route::Settings);
                                 },
                                 span { {crate::i18n::tr(&ui_lang, "Settings")} }
@@ -1555,6 +1586,13 @@ pub fn Sidebar() -> Element {
                         }
                     }
                 }
+            }
+            button {
+                class: if matches!(cur, Route::Studio { .. }) { "nav-item active" } else { "nav-item" },
+                title: crate::i18n::tr(&ui_lang, "Studio"),
+                onclick: move |_| nav.navigate(Route::studio("videos")),
+                IconStudio {}
+                span { {crate::i18n::tr(&ui_lang, "Studio")} }
             }
             button {
                 class: if matches!(cur, Route::Downloads) { "nav-item active" } else { "nav-item" },

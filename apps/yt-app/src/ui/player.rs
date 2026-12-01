@@ -736,7 +736,7 @@ fn sync_docking(selector: Option<&str>) {
 
                     const appShell = document.querySelector('.app-shell');
                     const isFsOrPip = !!(appShell && (appShell.classList.contains('native-fullscreen') || appShell.classList.contains('pip-window')));
-                    if (isFsOrPip) {{
+                    if (isFsOrPip || selector === '#yt-shorts-player-slot') {{
                         if (host.style.clipPath !== 'none') host.style.clipPath = 'none';
                     }} else {{
                         const ms = document.getElementById('yt-main-scroll');
@@ -2066,7 +2066,7 @@ pub fn PersistentPlayer() -> Element {
                 }
                 const host = document.getElementById('yt-player-host');
                 if (host && host.classList.contains('mode-mini')) return;
-                if (e.target.closest('.player-overlay-controls, .player-settings-pop, .player-status-overlay, .upnext-overlay, .shorts-progress-bar, .sb-manual-skip, button, input, select, a')) return;
+                if (e.target.closest('.player-overlay-controls, .player-settings-pop, .player-status-overlay, .upnext-overlay, .shorts-progress-bar, .shorts-rail, .shorts-overlay-meta, .shorts-comments-drawer, .sb-manual-skip, button, input, select, a')) return;
                 const v = document.getElementById('yt-video');
                 if (!v || !isFinite(v.duration) || v.duration <= 0) return;
                 const t = e.touches[0];

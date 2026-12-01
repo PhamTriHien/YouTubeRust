@@ -6,6 +6,7 @@ pub mod playlist;
 pub mod search;
 pub mod settings;
 pub mod shorts;
+pub mod studio;
 pub mod subs_manager;
 pub mod subscriptions;
 pub mod watch;
@@ -114,6 +115,17 @@ pub fn RouteView() -> Element {
             }
         }
         Route::Downloads => rsx! { downloads::DownloadsPage {} },
+        Route::Studio { tab } => {
+            let route_key = format!("studio-{tab}");
+            rsx! {
+                for k in std::iter::once(route_key) {
+                    studio::StudioPage {
+                        key: "{k}",
+                        initial_tab: tab.clone(),
+                    }
+                }
+            }
+        }
         Route::Settings => rsx! { settings::SettingsPage {} },
     }
 }

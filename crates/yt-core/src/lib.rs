@@ -5,6 +5,7 @@ pub mod innertube;
 pub mod json;
 pub mod potoken;
 pub mod streams;
+pub mod studio;
 pub mod transcript;
 pub mod types;
 
@@ -18,6 +19,11 @@ pub use potoken::{ColdStartPoTokenProvider, PoToken, PoTokenProvider, create_col
 pub use streams::{
     ANDROID_VR_UA, FormatPreferences, fmt_class, hls_audio_choice, hls_media_name, is_hdr_codecs,
     normalize_codec_pref, parse_hls_master, pick_formats, quality_class, stream_user_agent,
+};
+pub use studio::{
+    StudioBackend, StudioChunkResult, StudioOAuthConfig, StudioOAuthPending, StudioOAuthTokens,
+    StudioPrivacy, StudioUploadInit, StudioVideoCategory, StudioVideoItem, StudioVideoListPage,
+    StudioVideoMetadataUpdate,
 };
 pub use transcript::{build_timedtext_url, parse_transcript};
 pub use types::*;
@@ -40,6 +46,10 @@ pub(crate) struct YtClientInner {
     pub(crate) history_removal_tokens: Mutex<HashMap<String, String>>,
     pub(crate) tv_refresh_lock: tokio::sync::Mutex<()>,
     pub(crate) auth_dirty: std::sync::atomic::AtomicBool,
+    pub(crate) studio_oauth: RwLock<Option<studio::StudioOAuthTokens>>,
+    pub(crate) studio_refresh_lock: tokio::sync::Mutex<()>,
+    pub(crate) studio_oauth_dirty: std::sync::atomic::AtomicBool,
+    pub(crate) studio_bootstrap: RwLock<Option<(Instant, studio::StudioWebBootstrap)>>,
 }
 
 #[derive(Clone)]
@@ -71,6 +81,10 @@ impl YtClient {
                 history_removal_tokens: Mutex::new(HashMap::new()),
                 tv_refresh_lock: tokio::sync::Mutex::new(()),
                 auth_dirty: std::sync::atomic::AtomicBool::new(false),
+                studio_oauth: RwLock::new(None),
+                studio_refresh_lock: tokio::sync::Mutex::new(()),
+                studio_oauth_dirty: std::sync::atomic::AtomicBool::new(false),
+                studio_bootstrap: RwLock::new(None),
             }),
         })
     }
@@ -84,6 +98,18 @@ impl YtClient {
     pub(crate) fn set_auth_dirty(&self, dirty: bool) {
         self.inner
             .auth_dirty
+            .store(dirty, std::sync::atomic::Ordering::Release);
+    }
+
+    pub fn take_studio_oauth_dirty(&self) -> bool {
+        self.inner
+            .studio_oauth_dirty
+            .swap(false, std::sync::atomic::Ordering::AcqRel)
+    }
+
+    pub(crate) fn set_studio_oauth_dirty(&self, dirty: bool) {
+        self.inner
+            .studio_oauth_dirty
             .store(dirty, std::sync::atomic::Ordering::Release);
     }
 

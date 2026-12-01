@@ -5,6 +5,9 @@ pub mod portability;
 pub mod qr;
 pub mod recommend;
 pub mod sync;
+pub mod uploads;
+
+pub use uploads::{UploadJobSnapshot, UploadManager, UploadRequest, UploadStatus};
 
 use parking_lot::{Mutex, RwLock};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -284,6 +287,30 @@ const TABLES: &str = "
     CREATE TABLE IF NOT EXISTS feed_cache (channel_id TEXT PRIMARY KEY, json TEXT NOT NULL, fetched_at INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS saved_playlists (playlist_id TEXT PRIMARY KEY, json TEXT NOT NULL, added_at INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS downloads (id TEXT PRIMARY KEY, video_json TEXT NOT NULL, mode TEXT NOT NULL, quality_label TEXT NOT NULL, path TEXT NOT NULL, is_hls_bundle INTEGER NOT NULL DEFAULT 0, size_bytes INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL, error TEXT, created_at INTEGER NOT NULL, subtitle_path TEXT, subtitle_lang TEXT, audio_lang TEXT);
+    CREATE TABLE IF NOT EXISTS uploads (
+        id TEXT PRIMARY KEY,
+        file_path TEXT NOT NULL,
+        staged_file INTEGER NOT NULL DEFAULT 0,
+        file_name TEXT NOT NULL,
+        file_size INTEGER NOT NULL DEFAULT 0,
+        mime_type TEXT NOT NULL,
+        thumbnail_path TEXT,
+        thumbnail_staged INTEGER NOT NULL DEFAULT 0,
+        title TEXT NOT NULL,
+        description TEXT NOT NULL,
+        tags_json TEXT NOT NULL,
+        category_id TEXT NOT NULL,
+        privacy TEXT NOT NULL,
+        made_for_kids INTEGER NOT NULL DEFAULT 0,
+        publish_at TEXT,
+        session_uri TEXT,
+        uploaded_bytes INTEGER NOT NULL DEFAULT 0,
+        status TEXT NOT NULL,
+        video_id TEXT,
+        error TEXT,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+    );
 ";
 
 fn open_checked(path: &Path) -> Result<Connection> {
@@ -445,6 +472,7 @@ impl Store {
             "ALTER TABLE downloads ADD COLUMN subtitle_path TEXT",
             "ALTER TABLE downloads ADD COLUMN subtitle_lang TEXT",
             "ALTER TABLE downloads ADD COLUMN audio_lang TEXT",
+            "ALTER TABLE uploads ADD COLUMN thumbnail_staged INTEGER NOT NULL DEFAULT 0",
         ] {
             if let Err(err) = conn.execute(alter, []) {
                 let msg = err.to_string();
@@ -513,6 +541,10 @@ impl Store {
 
     pub fn downloads_dir(&self) -> PathBuf {
         self.data_dir().join("downloads")
+    }
+
+    pub fn upload_staging_dir(&self) -> PathBuf {
+        self.data_dir.join("upload_staging")
     }
 
     pub fn export_to_file(
@@ -1309,6 +1341,27 @@ impl Store {
         }
     }
 
+    pub fn studio_oauth_load(&self) -> Option<yt_core::StudioOAuthTokens> {
+        let conn = self.db.lock();
+        load_kv_json(&conn, "studio_oauth")
+    }
+
+    pub fn studio_oauth_save(&self, tokens: Option<&yt_core::StudioOAuthTokens>) {
+        let conn = self.db.lock();
+        match tokens {
+            Some(t) => {
+                if let Err(err) = save_kv_json(&conn, "studio_oauth", t) {
+                    tracing::warn!(error = %err, "failed to save studio oauth tokens");
+                }
+            }
+            None => {
+                if let Err(err) = conn.execute("DELETE FROM kv WHERE key='studio_oauth'", []) {
+                    tracing::warn!(error = %err, "failed to clear studio oauth tokens");
+                }
+            }
+        }
+    }
+
     pub fn import_history_entry(&self, v: &VideoItem, watched_at: i64, progress: f64, duration: f64) {
         let conn = self.db.lock();
         if let Err(err) = import_history_with_conn(&conn, v, watched_at, progress, duration) {
@@ -1640,6 +1693,187 @@ impl Store {
             }
         }
     }
+
+    pub fn uploads_list(&self) -> Vec<UploadRecord> {
+        let conn = self.db.lock();
+        let Ok(mut st) = conn.prepare(
+            "SELECT id, file_path, staged_file, file_name, file_size, mime_type,
+                    thumbnail_path, thumbnail_staged, title, description, tags_json,
+                    category_id, privacy, made_for_kids, publish_at, session_uri,
+                    uploaded_bytes, status, video_id, error, created_at, updated_at
+             FROM uploads
+             ORDER BY created_at DESC",
+        ) else {
+            return Vec::new();
+        };
+        let Ok(rows) = st.query_map([], |r| {
+            Ok(UploadRecord {
+                id: r.get(0)?,
+                file_path: r.get(1)?,
+                staged_file: r.get::<_, i64>(2)? != 0,
+                file_name: r.get(3)?,
+                file_size: r.get::<_, i64>(4)?.max(0) as u64,
+                mime_type: r.get(5)?,
+                thumbnail_path: r.get(6)?,
+                thumbnail_staged: r.get::<_, i64>(7)? != 0,
+                title: r.get(8)?,
+                description: r.get(9)?,
+                tags_json: r.get(10)?,
+                category_id: r.get(11)?,
+                privacy: r.get(12)?,
+                made_for_kids: r.get::<_, i64>(13)? != 0,
+                publish_at: r.get(14)?,
+                session_uri: r.get(15)?,
+                uploaded_bytes: r.get::<_, i64>(16)?.max(0) as u64,
+                status: r.get(17)?,
+                video_id: r.get(18)?,
+                error: r.get(19)?,
+                created_at: r.get(20)?,
+                updated_at: r.get(21)?,
+            })
+        }) else {
+            return Vec::new();
+        };
+        rows.filter_map(std::result::Result::ok).collect()
+    }
+
+    pub fn upload_upsert(&self, rec: &UploadRecord) {
+        if let Err(err) = self.db.lock().execute(
+            "INSERT INTO uploads(
+                 id, file_path, staged_file, file_name, file_size, mime_type,
+                 thumbnail_path, thumbnail_staged, title, description, tags_json,
+                 category_id, privacy, made_for_kids, publish_at, session_uri,
+                 uploaded_bytes, status, video_id, error, created_at, updated_at
+             )
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)
+             ON CONFLICT(id) DO UPDATE SET
+                 file_path=excluded.file_path,
+                 staged_file=excluded.staged_file,
+                 file_name=excluded.file_name,
+                 file_size=excluded.file_size,
+                 mime_type=excluded.mime_type,
+                 thumbnail_path=excluded.thumbnail_path,
+                 thumbnail_staged=excluded.thumbnail_staged,
+                 title=excluded.title,
+                 description=excluded.description,
+                 tags_json=excluded.tags_json,
+                 category_id=excluded.category_id,
+                 privacy=excluded.privacy,
+                 made_for_kids=excluded.made_for_kids,
+                 publish_at=excluded.publish_at,
+                 session_uri=excluded.session_uri,
+                 uploaded_bytes=excluded.uploaded_bytes,
+                 status=excluded.status,
+                 video_id=excluded.video_id,
+                 error=excluded.error,
+                 created_at=excluded.created_at,
+                 updated_at=excluded.updated_at",
+            params![
+                rec.id,
+                rec.file_path,
+                i64::from(rec.staged_file),
+                rec.file_name,
+                rec.file_size.min(i64::MAX as u64) as i64,
+                rec.mime_type,
+                rec.thumbnail_path,
+                i64::from(rec.thumbnail_staged),
+                rec.title,
+                rec.description,
+                rec.tags_json,
+                rec.category_id,
+                rec.privacy,
+                i64::from(rec.made_for_kids),
+                rec.publish_at,
+                rec.session_uri,
+                rec.uploaded_bytes.min(i64::MAX as u64) as i64,
+                rec.status,
+                rec.video_id,
+                rec.error,
+                rec.created_at,
+                rec.updated_at,
+            ],
+        ) {
+            tracing::warn!(upload_id = %rec.id, error = %err, "failed to upsert upload record");
+        }
+    }
+
+    pub fn upload_remove(&self, id: &str) {
+        let existing: Option<(String, bool, Option<String>, bool, bool, bool)> = {
+            let conn = self.db.lock();
+            let row = conn
+                .query_row(
+                    "SELECT file_path, staged_file, thumbnail_path, thumbnail_staged FROM uploads WHERE id=?1",
+                    [id],
+                    |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, i64>(1)? != 0,
+                            r.get::<_, Option<String>>(2)?,
+                            r.get::<_, i64>(3)? != 0,
+                        ))
+                    },
+                )
+                .optional()
+                .ok()
+                .flatten();
+            if let Err(err) = conn.execute("DELETE FROM uploads WHERE id=?1", [id]) {
+                tracing::warn!(upload_id = id, error = %err, "failed to delete upload record");
+            }
+            row.map(|(fp, f_staged, tp, t_staged)| {
+                let file_still_ref = f_staged
+                    && !fp.trim().is_empty()
+                    && conn
+                        .query_row(
+                            "SELECT EXISTS(SELECT 1 FROM uploads WHERE file_path=?1)",
+                            [&fp],
+                            |r| r.get::<_, bool>(0),
+                        )
+                        .unwrap_or(false);
+                let thumb_still_ref = t_staged
+                    && tp
+                        .as_deref()
+                        .filter(|s| !s.trim().is_empty())
+                        .is_some_and(|s| {
+                            conn.query_row(
+                                "SELECT EXISTS(SELECT 1 FROM uploads WHERE thumbnail_path=?1)",
+                                [s],
+                                |r| r.get::<_, bool>(0),
+                            )
+                            .unwrap_or(false)
+                        });
+                (fp, f_staged, tp, t_staged, file_still_ref, thumb_still_ref)
+            })
+        };
+
+        let Some((file_path, staged_file, thumb_path, thumb_staged, file_still_ref, thumb_still_ref)) =
+            existing
+        else {
+            return;
+        };
+
+        let staging_dir = self.upload_staging_dir();
+        if staged_file && !file_still_ref && !file_path.trim().is_empty() {
+            let target = Path::new(&file_path);
+            if is_inside_dir(target, &staging_dir)
+                && target.is_file()
+                && let Err(err) = std::fs::remove_file(target)
+            {
+                tracing::warn!(path = %target.display(), error = %err, "failed to remove staged upload file");
+            }
+        }
+        if thumb_staged
+            && !thumb_still_ref
+            && let Some(tp) = thumb_path.filter(|p| !p.trim().is_empty())
+        {
+            let thumb_target = Path::new(&tp);
+            if is_inside_dir(thumb_target, &staging_dir)
+                && thumb_target.is_file()
+                && let Err(err) = std::fs::remove_file(thumb_target)
+            {
+                tracing::warn!(path = %thumb_target.display(), error = %err, "failed to remove staged upload thumbnail");
+            }
+        }
+    }
 }
 
 pub(crate) fn upsert_subscription_tx(
@@ -1729,7 +1963,7 @@ pub(crate) fn import_history_with_conn(
     Ok(())
 }
 
-fn is_inside_dir(target: &Path, base: &Path) -> bool {
+pub(crate) fn is_inside_dir(target: &Path, base: &Path) -> bool {
     if target
         .components()
         .any(|c| matches!(c, std::path::Component::ParentDir))
@@ -1765,6 +1999,40 @@ pub struct DownloadRecord {
 }
 
 impl Eq for DownloadRecord {}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct UploadRecord {
+    pub id: String,
+    pub file_path: String,
+    pub staged_file: bool,
+    pub file_name: String,
+    pub file_size: u64,
+    pub mime_type: String,
+    #[serde(default)]
+    pub thumbnail_path: Option<String>,
+    #[serde(default)]
+    pub thumbnail_staged: bool,
+    pub title: String,
+    pub description: String,
+    pub tags_json: String,
+    pub category_id: String,
+    pub privacy: String,
+    pub made_for_kids: bool,
+    #[serde(default)]
+    pub publish_at: Option<String>,
+    #[serde(default)]
+    pub session_uri: Option<String>,
+    pub uploaded_bytes: u64,
+    pub status: String,
+    #[serde(default)]
+    pub video_id: Option<String>,
+    #[serde(default)]
+    pub error: Option<String>,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+impl Eq for UploadRecord {}
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct Subscription {
@@ -2630,5 +2898,232 @@ pub(crate) mod tests {
         assert_eq!(pmap.get("keep1"), Some(&(80.0, 100.0)));
         assert_eq!(pmap.get("short1"), Some(&(0.0, 10.0)));
         assert_eq!(pmap.get("done1"), Some(&(0.0, 200.0)));
+    }
+
+    #[test]
+    fn studio_oauth_db_only_and_excluded_from_settings_and_portability_backup() {
+        let dir = TempDir::new("studio_oauth_db");
+        let store = Store::open(dir.path().to_path_buf()).unwrap();
+        assert!(store.studio_oauth_load().is_none());
+
+        let tokens = yt_core::StudioOAuthTokens {
+            client_id: "client_id_public".into(),
+            client_secret: "STUDIO_SECRET_CLIENT".into(),
+            access_token: "STUDIO_SECRET_ACCESS".into(),
+            refresh_token: "STUDIO_SECRET_REFRESH".into(),
+            expires_at: 9_999_999_999,
+            channel_id: Some("UC_STUDIO".into()),
+            channel_title: Some("Studio Channel".into()),
+            uploads_playlist_id: Some("UU_STUDIO".into()),
+        };
+        store.studio_oauth_save(Some(&tokens));
+        assert_eq!(store.studio_oauth_load(), Some(tokens));
+
+        let settings_file = std::fs::read_to_string(dir.path().join("settings.json")).unwrap();
+        assert!(!settings_file.contains("STUDIO_SECRET_CLIENT"));
+        assert!(!settings_file.contains("STUDIO_SECRET_ACCESS"));
+        assert!(!settings_file.contains("STUDIO_SECRET_REFRESH"));
+        assert!(!settings_file.contains("studio_oauth"));
+
+        let backup = crate::portability::export_backup_json(&store).unwrap();
+        assert!(!backup.contains("STUDIO_SECRET_CLIENT"));
+        assert!(!backup.contains("STUDIO_SECRET_ACCESS"));
+        assert!(!backup.contains("STUDIO_SECRET_REFRESH"));
+        assert!(!backup.contains("studio_oauth"));
+
+        drop(store);
+        let reopened = Store::open(dir.path().to_path_buf()).unwrap();
+        assert!(reopened.studio_oauth_load().is_some());
+
+        reopened.studio_oauth_save(None);
+        assert!(reopened.studio_oauth_load().is_none());
+    }
+
+    #[test]
+    fn uploads_crud_and_remove_staged_safety() {
+        let dir = TempDir::new("uploads_crud");
+        let store = Store::open(dir.path().to_path_buf()).unwrap();
+        let staging = store.upload_staging_dir();
+        std::fs::create_dir_all(&staging).unwrap();
+
+        let desktop = dir.path().join("desktop");
+        std::fs::create_dir_all(&desktop).unwrap();
+        let desktop_video = desktop.join("my_original.mp4");
+        let desktop_thumb = desktop.join("my_thumb.png");
+        std::fs::write(&desktop_video, b"original-video").unwrap();
+        std::fs::write(&desktop_thumb, b"original-thumb").unwrap();
+
+        let staged_video = staging.join("staged_up1.mp4");
+        let staged_thumb = staging.join("staged_up1.jpg");
+        std::fs::write(&staged_video, b"staged-video").unwrap();
+        std::fs::write(&staged_thumb, b"staged-thumb").unwrap();
+
+        let rec_non_staged = UploadRecord {
+            id: "up_desktop".into(),
+            file_path: desktop_video.to_string_lossy().into_owned(),
+            staged_file: false,
+            file_name: "my_original.mp4".into(),
+            file_size: 14,
+            mime_type: "video/mp4".into(),
+            thumbnail_path: Some(desktop_thumb.to_string_lossy().into_owned()),
+            thumbnail_staged: false,
+            title: "Desktop Video".into(),
+            description: "Kept safe".into(),
+            tags_json: r#"["tag1"]"#.into(),
+            category_id: "22".into(),
+            privacy: "private".into(),
+            made_for_kids: false,
+            publish_at: None,
+            session_uri: None,
+            uploaded_bytes: 0,
+            status: "queued".into(),
+            video_id: None,
+            error: None,
+            created_at: 100,
+            updated_at: 100,
+        };
+        let mut rec_staged = UploadRecord {
+            id: "up_staged".into(),
+            file_path: staged_video.to_string_lossy().into_owned(),
+            staged_file: true,
+            file_name: "staged_up1.mp4".into(),
+            file_size: 12,
+            mime_type: "video/mp4".into(),
+            thumbnail_path: Some(staged_thumb.to_string_lossy().into_owned()),
+            thumbnail_staged: true,
+            title: "Staged Video".into(),
+            description: "Staged copy".into(),
+            tags_json: "[]".into(),
+            category_id: "24".into(),
+            privacy: "unlisted".into(),
+            made_for_kids: true,
+            publish_at: Some("2027-02-01T12:00:00Z".into()),
+            session_uri: Some("https://upload.example/1".into()),
+            uploaded_bytes: 6,
+            status: "uploading".into(),
+            video_id: None,
+            error: None,
+            created_at: 200,
+            updated_at: 205,
+        };
+        let rec_spoofed_staged = UploadRecord {
+            id: "up_spoofed".into(),
+            file_path: desktop_video.to_string_lossy().into_owned(),
+            staged_file: true,
+            file_name: "my_original.mp4".into(),
+            file_size: 14,
+            mime_type: "video/mp4".into(),
+            thumbnail_path: Some(
+                staging
+                    .join("..")
+                    .join("desktop")
+                    .join("my_thumb.png")
+                    .to_string_lossy()
+                    .into_owned(),
+            ),
+            thumbnail_staged: true,
+            title: "External Path".into(),
+            description: String::new(),
+            tags_json: "[]".into(),
+            category_id: "22".into(),
+            privacy: "private".into(),
+            made_for_kids: false,
+            publish_at: None,
+            session_uri: None,
+            uploaded_bytes: 0,
+            status: "failed".into(),
+            video_id: None,
+            error: Some("err".into()),
+            created_at: 50,
+            updated_at: 50,
+        };
+
+        store.upload_upsert(&rec_non_staged);
+        store.upload_upsert(&rec_staged);
+        store.upload_upsert(&rec_spoofed_staged);
+
+        let listed = store.uploads_list();
+        assert_eq!(listed.len(), 3);
+        assert_eq!(listed[0].id, "up_staged");
+        assert_eq!(listed[1].id, "up_desktop");
+        assert_eq!(listed[2].id, "up_spoofed");
+        assert_eq!(listed[0], rec_staged);
+        assert_eq!(listed[1], rec_non_staged);
+
+        rec_staged.status = "completed".into();
+        rec_staged.video_id = Some("vid_xyz".into());
+        rec_staged.uploaded_bytes = 12;
+        rec_staged.updated_at = 210;
+        store.upload_upsert(&rec_staged);
+        let updated = store
+            .uploads_list()
+            .into_iter()
+            .find(|r| r.id == "up_staged")
+            .unwrap();
+        assert_eq!(updated.status, "completed");
+        assert_eq!(updated.video_id.as_deref(), Some("vid_xyz"));
+
+        store.upload_remove("up_desktop");
+        assert!(desktop_video.exists());
+        assert!(desktop_thumb.exists());
+
+        store.upload_remove("up_spoofed");
+        assert!(desktop_video.exists());
+        assert!(desktop_thumb.exists());
+
+        store.upload_remove("up_staged");
+        assert!(!staged_video.exists());
+        assert!(!staged_thumb.exists());
+        assert!(store.uploads_list().is_empty());
+    }
+
+    #[test]
+    fn uploads_table_migrates_thumbnail_staged_column() {
+        let dir = TempDir::new("uploads_migrate");
+        let db_path = dir.path().join("app.db");
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE uploads (
+                    id TEXT PRIMARY KEY,
+                    file_path TEXT NOT NULL,
+                    staged_file INTEGER NOT NULL DEFAULT 0,
+                    file_name TEXT NOT NULL,
+                    file_size INTEGER NOT NULL DEFAULT 0,
+                    mime_type TEXT NOT NULL,
+                    thumbnail_path TEXT,
+                    title TEXT NOT NULL,
+                    description TEXT NOT NULL,
+                    tags_json TEXT NOT NULL,
+                    category_id TEXT NOT NULL,
+                    privacy TEXT NOT NULL,
+                    made_for_kids INTEGER NOT NULL DEFAULT 0,
+                    publish_at TEXT,
+                    session_uri TEXT,
+                    uploaded_bytes INTEGER NOT NULL DEFAULT 0,
+                    status TEXT NOT NULL,
+                    video_id TEXT,
+                    error TEXT,
+                    created_at INTEGER NOT NULL,
+                    updated_at INTEGER NOT NULL
+                );
+                INSERT INTO uploads(
+                    id, file_path, staged_file, file_name, file_size, mime_type,
+                    thumbnail_path, title, description, tags_json, category_id,
+                    privacy, made_for_kids, publish_at, session_uri, uploaded_bytes,
+                    status, video_id, error, created_at, updated_at
+                ) VALUES (
+                    'legacy1', 'C:/video.mp4', 0, 'video.mp4', 100, 'video/mp4',
+                    NULL, 'Legacy', '', '[]', '22', 'private', 0, NULL, NULL, 0,
+                    'paused', NULL, NULL, 10, 10
+                );",
+            )
+            .unwrap();
+        }
+        let store = Store::open(dir.path().to_path_buf()).unwrap();
+        let rows = store.uploads_list();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, "legacy1");
+        assert!(!rows[0].thumbnail_staged);
     }
 }

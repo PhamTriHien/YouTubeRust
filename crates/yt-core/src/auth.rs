@@ -226,7 +226,7 @@ pub fn extract_bootstrap_meta(html: &str) -> (Option<String>, Option<String>, u3
     (channel_syncid, user_session_id, session_index.unwrap_or(0))
 }
 
-fn find_matching_brace(s: &str, start: usize) -> Option<usize> {
+pub(crate) fn find_matching_brace(s: &str, start: usize) -> Option<usize> {
     let mut depth = 0usize;
     let mut in_str = false;
     let mut escaped = false;
@@ -256,7 +256,7 @@ fn find_matching_brace(s: &str, start: usize) -> Option<usize> {
     None
 }
 
-fn extract_json_str_prop(html: &str, key: &str) -> Option<String> {
+pub(crate) fn extract_json_str_prop(html: &str, key: &str) -> Option<String> {
     let needle = format!("\"{key}\"");
     let mut from = 0;
     while let Some(rel) = html[from..].find(&needle) {
@@ -1063,6 +1063,7 @@ impl YtClient {
             }
         }
         self.inner.history_removal_tokens.lock().clear();
+        self.inner.studio_bootstrap.write().take();
         self.clear_stream_cache();
         self.set_auth_dirty(true);
         Ok(acc)
@@ -1079,6 +1080,7 @@ impl YtClient {
             }
         }
         self.inner.history_removal_tokens.lock().clear();
+        self.inner.studio_bootstrap.write().take();
         self.clear_stream_cache();
         self.set_auth_dirty(true);
     }
@@ -1134,6 +1136,7 @@ impl YtClient {
     }
 
     pub async fn disconnect_web(&self) -> Result<()> {
+        self.inner.studio_bootstrap.write().take();
         self.clear_stale_web_session();
         self.refresh_account_from_tv_if_present().await;
         Ok(())
@@ -1164,6 +1167,7 @@ impl YtClient {
             tv
         };
         self.inner.history_removal_tokens.lock().clear();
+        self.inner.studio_bootstrap.write().take();
         self.clear_stream_cache();
         self.set_auth_dirty(true);
 
@@ -2345,7 +2349,7 @@ impl YtClient {
     }
 }
 
-fn format_cookie_header(cookies: &BTreeMap<String, String>) -> String {
+pub(crate) fn format_cookie_header(cookies: &BTreeMap<String, String>) -> String {
     cookies
         .iter()
         .map(|(k, v)| format!("{k}={v}"))
@@ -2361,7 +2365,7 @@ fn generate_cpn() -> String {
         .collect()
 }
 
-fn check_innertube_error(r: &Value) -> Result<()> {
+pub(crate) fn check_innertube_error(r: &Value) -> Result<()> {
     if let Some(err) = r.get("error") {
         let code = err.get("code").and_then(Value::as_u64).unwrap_or(0);
         let msg = err
