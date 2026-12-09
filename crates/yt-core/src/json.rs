@@ -56,6 +56,48 @@ pub fn find_all<'a>(v: &'a Value, key: &str, out: &mut Vec<&'a Value>) {
     }
 }
 
+pub fn is_valid_video_id(id: &str) -> bool {
+    id.len() == 11
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+pub fn is_promo_or_non_watch_command(val: &Value) -> bool {
+    if find(val, "watchEndpoint").is_some() || find(val, "reelWatchEndpoint").is_some() {
+        return false;
+    }
+    contains_promo_command(val)
+}
+
+fn contains_promo_command(val: &Value) -> bool {
+    const PROMO_KEYS: &[&str] = &[
+        "urlEndpoint",
+        "ypcGetOffersEndpoint",
+        "ypcGetCartEndpoint",
+        "showDialogCommand",
+        "openPopupAction",
+    ];
+    const PROMO_BROWSE_PREFIXES: &[&str] = &[
+        "SPunlimited",
+        "FEunlimited",
+        "SPmembership",
+        "FEstorefront",
+    ];
+    match val {
+        Value::Object(m) => m.iter().any(|(k, c)| {
+            PROMO_KEYS.contains(&k.as_str())
+                || (k == "browseEndpoint"
+                    && c.get("browseId")
+                        .and_then(Value::as_str)
+                        .is_some_and(|id| PROMO_BROWSE_PREFIXES.iter().any(|p| id.starts_with(p))))
+                || contains_promo_command(c)
+        }),
+        Value::Array(a) => a.iter().any(contains_promo_command),
+        _ => false,
+    }
+}
+
 pub const AD_RENDERERS: &[&str] = &[
     "adSlotRenderer",
     "inFeedAdLayoutRenderer",
@@ -64,19 +106,40 @@ pub const AD_RENDERERS: &[&str] = &[
     "compactPromotedVideoRenderer",
     "promotedSparklesWebRenderer",
     "promotedSparklesTextSearchRenderer",
+    "promotedSparklesTextCtRenderer",
     "searchPyvRenderer",
     "bannerPromoRenderer",
     "statementBannerRenderer",
+    "mealbarPromoRenderer",
+    "compactPromotedItemRenderer",
+    "backgroundPromoRenderer",
+    "defaultPromoPanelRenderer",
+    "upsellDialogRenderer",
+    "feedNudgeRenderer",
+    "guideSigninPromoRenderer",
+    "adsEngagementPanelContentRenderer",
     "brandVideoShelfRenderer",
     "brandVideoSingletonRenderer",
     "videoMastheadAdV3Renderer",
     "mastheadAdV4Renderer",
     "primetimePromoRenderer",
     "playerLegacyDesktopWatchAdsRenderer",
+    "playerLegacyDesktopYpcOfferRenderer",
+    "playerLegacyDesktopYpcTrailerRenderer",
+    "ypcTrailerRenderer",
+    "offerModuleRenderer",
+    "inlineSurveyRenderer",
+    "checkboxSurveyRenderer",
+    "singleOptionSurveyRenderer",
+    "merchandiseShelfRenderer",
+    "productListRenderer",
+    "ticketShelfRenderer",
     "adBreakServiceRenderer",
     "displayAdRenderer",
     "actionCompanionAdRenderer",
     "feedAdMetadataViewModel",
+    "miniGameCardViewModel",
+    "genAiFeedbackFormViewModel",
 ];
 
 pub const AD_MARKERS: &[&str] = &[
@@ -85,6 +148,11 @@ pub const AD_MARKERS: &[&str] = &[
     "adClientParams",
     "adVideoId",
     "promotedVideoRenderer",
+    "promoConfig",
+    "promoId",
+    "ypcGetOffersEndpoint",
+    "ypcGetCartEndpoint",
+    "adInfoRenderer",
 ];
 
 pub fn is_ad(v: &Value) -> bool {

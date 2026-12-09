@@ -596,7 +596,7 @@ pub fn App() -> Element {
         } else {
             let factor = (scale as f64) / 100.0;
             format!(
-                "document.documentElement.style.setProperty('--base-font-size', '14px'); document.documentElement.style.setProperty('--ui-scale', '{factor:.2}');"
+                "document.documentElement.style.removeProperty('--base-font-size'); document.documentElement.style.setProperty('--ui-scale', '{factor:.2}');"
             )
         };
         let _ = document::eval(&js);

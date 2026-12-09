@@ -1,7 +1,7 @@
 :root {
     color-scheme: dark;
     --ui-scale: 1;
-    --base-font-size: clamp(13px, calc(12.6px + 0.14vw), 16.5px);
+    --base-font-size: clamp(12.5px, calc(11.6px + 0.19vw), 16px);
     --bg: #060a12;
     --bg-canvas:
         radial-gradient(ellipse 68% 52% at 12% 4%, rgba(56, 189, 248, 0.17), transparent 62%),
@@ -139,6 +139,8 @@
 
 html {
     font-size: calc(var(--base-font-size) * var(--ui-scale));
+    -webkit-text-size-adjust: 100%;
+    text-size-adjust: 100%;
 }
 
 html, body {
@@ -147,10 +149,13 @@ html, body {
     background: var(--bg);
     color: var(--text);
     font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-    font-size: 1rem;
     line-height: 1.45;
     -webkit-font-smoothing: antialiased;
     overflow: hidden;
+}
+
+body {
+    font-size: 1rem;
 }
 
 a, button, input, select, textarea {
@@ -288,6 +293,7 @@ html:has(.app-shell.native-glass) body {
 .search-wrap {
     position: relative;
     flex: 1;
+    min-width: 0;
     max-width: 44.2857rem;
     margin: 0 auto;
 }
@@ -295,6 +301,7 @@ html:has(.app-shell.native-glass) body {
 .search-form {
     display: flex;
     align-items: center;
+    min-width: 0;
     background-color: var(--glass-pill);
     background-image: var(--droplet-sheen);
     border: 1px solid var(--glass-border);
@@ -1114,13 +1121,35 @@ html:has(.app-shell.native-glass) body {
     align-items: center;
     justify-content: center;
     gap: 0.7143rem;
-    background: rgba(6, 12, 22, 0.72);
+    background: rgba(6, 12, 22, 0.78);
     backdrop-filter: blur(8px);
     -webkit-backdrop-filter: blur(8px);
     color: #fff;
-    padding: 1.1429rem;
+    padding: 0.85rem 1rem;
     text-align: center;
-    z-index: 4;
+    overflow-y: auto;
+    max-height: 100%;
+    overflow-wrap: anywhere;
+    word-break: break-word;
+    z-index: 12;
+}
+
+.player-status-msg {
+    max-width: 34rem;
+    font-size: 0.9286rem;
+    line-height: 1.4;
+    display: -webkit-box;
+    -webkit-line-clamp: 4;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
+}
+
+.player-status-actions {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: center;
+    gap: 0.5rem;
 }
 
 .player-overlay-controls {
@@ -2814,6 +2843,8 @@ input[type="checkbox"] {
     box-shadow: var(--glass-inset), var(--shadow-soft);
     color: var(--text-muted);
     margin: 0.8571rem 0;
+    overflow-wrap: anywhere;
+    word-break: break-word;
 }
 
 .status-err {
@@ -3254,6 +3285,12 @@ input[type="checkbox"] {
 }
 
 @media (max-width: 767px) {
+    :root {
+        --base-font-size: clamp(10.5px, 3.2vw, 13.5px);
+        --header-h: 3.65rem;
+        --mobile-nav-h: 3.85rem;
+    }
+
     .sidebar {
         display: none;
     }
@@ -3315,9 +3352,19 @@ input[type="checkbox"] {
         flex-direction: column;
         align-items: center;
         justify-content: center;
+        min-width: 0;
+        overflow: hidden;
+        padding: 0 0.15rem;
         font-size: 0.7857rem;
         gap: 2px;
         color: var(--text-muted);
+    }
+
+    .mobile-nav-btn span {
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        max-width: 100%;
     }
 
     .mobile-nav-btn.active {
@@ -3504,30 +3551,86 @@ input[type="checkbox"] {
 
 @media (max-width: 640px) {
     .top-bar {
-        padding: env(safe-area-inset-top, 0px) 0.5714rem 0;
-        gap: 0.4286rem;
+        padding: env(safe-area-inset-top, 0px) 0.45rem 0;
+        gap: 0.35rem;
     }
 
+    .nav-arrows,
     .desktop-nav-btn {
         display: none;
     }
 
+    .brand-btn {
+        padding: 0.25rem;
+        flex-shrink: 0;
+    }
+
+    .top-bar .icon-btn,
+    .top-bar .avatar-btn {
+        width: 2.15rem;
+        height: 2.15rem;
+        flex-shrink: 0;
+    }
+
+    .search-input {
+        padding: 0.45rem 0.65rem;
+        font-size: 0.92rem;
+    }
+
     .search-submit {
-        padding: 0.5714rem 0.8571rem;
+        padding: 0.45rem 0.7rem;
+        flex-shrink: 0;
     }
 
     .top-bar-actions {
-        gap: 0.2857rem;
+        gap: 0.22rem;
+        flex-shrink: 0;
+    }
+
+    .top-bar-actions .btn-primary {
+        padding: 0.38rem 0.65rem;
+        font-size: 0.85rem;
+        white-space: nowrap;
+    }
+
+    .dropdown-panel {
+        max-width: calc(100vw - 0.9rem);
+    }
+
+    .player-overlay-controls {
+        padding: 0.75rem 0.55rem 0.45rem;
+        gap: 0.25rem;
     }
 
     .ctrl-row {
-        flex-wrap: wrap;
-        gap: 2px;
+        flex-wrap: nowrap;
+        overflow: hidden;
+        gap: 0.12rem;
+    }
+
+    .ctrl-btn {
+        min-width: 1.9rem;
+        height: 1.9rem;
+        padding: 0 0.25rem;
+    }
+
+    .time-label {
+        font-size: 0.7857rem;
+        margin-left: 0.2rem;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
     }
 
     .ctrl-row .vol-slider,
     .ctrl-row .chapter-pill,
     .ctrl-row .desktop-theater-btn {
+        display: none;
+    }
+}
+
+@media (max-width: 480px) {
+    .ctrl-row .mobile-hide-ctrl {
         display: none;
     }
 }
@@ -3791,9 +3894,20 @@ video::cue {
         gap: 0.25rem;
     }
 
-    .top-bar .icon-btn {
+    .top-bar .icon-btn,
+    .top-bar .avatar-btn {
         width: 2.05rem;
         height: 2.05rem;
+    }
+
+    .top-bar-actions {
+        gap: 0.16rem;
+    }
+
+    .ctrl-btn {
+        min-width: 1.75rem;
+        height: 1.75rem;
+        padding: 0 0.18rem;
     }
 
     .search-wrap {

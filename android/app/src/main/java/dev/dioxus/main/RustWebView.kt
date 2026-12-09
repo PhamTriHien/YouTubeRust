@@ -96,7 +96,13 @@ class RustWebView(context: Context, val initScripts: Array<String>, val id: Stri
     }
 
     fun applySystemFontScale(config: Configuration = context.resources.configuration) {
-        val zoom = (config.fontScale * 100f).roundToInt().coerceIn(85, 145)
+        val widthDp = config.screenWidthDp
+        val maxZoom = when {
+            widthDp in 1..360 -> 100
+            widthDp in 361..410 -> 108
+            else -> 120
+        }
+        val zoom = (config.fontScale * 100f).roundToInt().coerceIn(85, maxZoom)
         if (settings.textZoom != zoom) {
             settings.textZoom = zoom
         }

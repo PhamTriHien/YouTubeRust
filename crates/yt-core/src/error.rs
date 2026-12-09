@@ -36,7 +36,7 @@ pub enum YtError {
     #[error("playability error ({client}): {reason}")]
     Playability { client: &'static str, reason: String },
 
-    #[error("no playable streams found for `{video_id}`: {details}")]
+    #[error("{details}")]
     StreamUnavailable { video_id: String, details: String },
 
     #[error("unexpected API response: {0}")]

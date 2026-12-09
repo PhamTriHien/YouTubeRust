@@ -784,21 +784,23 @@ pub fn TopBar() -> Element {
                     }
                 }
 
-                button {
-                    class: "icon-btn mobile-only-btn",
-                    r#type: "button",
-                    title: crate::i18n::tr(&ui_lang, "Settings"),
-                    aria_label: crate::i18n::tr(&ui_lang, "Settings"),
-                    onclick: move |_| {
-                        let next_seq = *seq.peek() + 1;
-                        seq.set(next_seq);
-                        highlighted_idx.set(None);
-                        show_suggest.set(false);
-                        show_notifs.set(false);
-                        show_account_menu.set(false);
-                        nav.navigate(Route::Settings);
-                    },
-                    IconSettings {}
+                if !signed_in {
+                    button {
+                        class: "icon-btn mobile-only-btn",
+                        r#type: "button",
+                        title: crate::i18n::tr(&ui_lang, "Settings"),
+                        aria_label: crate::i18n::tr(&ui_lang, "Settings"),
+                        onclick: move |_| {
+                            let next_seq = *seq.peek() + 1;
+                            seq.set(next_seq);
+                            highlighted_idx.set(None);
+                            show_suggest.set(false);
+                            show_notifs.set(false);
+                            show_account_menu.set(false);
+                            nav.navigate(Route::Settings);
+                        },
+                        IconSettings {}
+                    }
                 }
 
                 if show_notifs() {

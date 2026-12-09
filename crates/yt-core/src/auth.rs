@@ -2627,6 +2627,9 @@ fn collect_playlists(r: &Value) -> Vec<PlaylistItem> {
 }
 
 fn parse_playlist_tile(t: &Value) -> Option<PlaylistItem> {
+    if crate::json::is_ad(t) {
+        return None;
+    }
     let id = t.get("contentId").and_then(Value::as_str)?.to_string();
     let md = t.pointer("/metadata/tileMetadataRenderer");
     let title = md
@@ -3025,12 +3028,17 @@ fn browse_id_to_notification_target(id: &str) -> NotificationTarget {
 
 fn parse_notification_target(ep: &Value) -> Option<NotificationTarget> {
     let from_single = |cmd: &Value| -> Option<NotificationTarget> {
-        if let Some(id) = cmd.pointer("/watchEndpoint/videoId").and_then(Value::as_str) {
+        if let Some(id) = cmd
+            .pointer("/watchEndpoint/videoId")
+            .and_then(Value::as_str)
+            .filter(|id| crate::json::is_valid_video_id(id))
+        {
             return Some(NotificationTarget::Video(id.to_string()));
         }
         if let Some(id) = cmd
             .pointer("/reelWatchEndpoint/videoId")
             .and_then(Value::as_str)
+            .filter(|id| crate::json::is_valid_video_id(id))
         {
             return Some(NotificationTarget::Short(id.to_string()));
         }
@@ -3059,12 +3067,14 @@ fn parse_notification_target(ep: &Value) -> Option<NotificationTarget> {
     if let Some(id) = find(ep, "watchEndpoint")
         .and_then(|we| we.get("videoId"))
         .and_then(Value::as_str)
+        .filter(|id| crate::json::is_valid_video_id(id))
     {
         return Some(NotificationTarget::Video(id.to_string()));
     }
     if let Some(id) = find(ep, "reelWatchEndpoint")
         .and_then(|re| re.get("videoId"))
         .and_then(Value::as_str)
+        .filter(|id| crate::json::is_valid_video_id(id))
     {
         return Some(NotificationTarget::Short(id.to_string()));
     }
@@ -4646,7 +4656,7 @@ youtube.com\tFALSE\t/\tTRUE\t1800000000\tSID\tsid_val
                                         "itemSectionRenderer": {
                                             "contents": [{
                                                 "videoRenderer": {
-                                                    "videoId": "vid1",
+                                                    "videoId": "vid00000001",
                                                     "menu": {
                                                         "menuRenderer": {
                                                             "items": [{
@@ -5034,5 +5044,29 @@ youtube.com\tFALSE\t/\tTRUE\t1800000000\tSID\tsid_val
     fn signin_url_uses_account_chooser_without_passive_auto_redirect() {
         assert!(GOOGLE_SIGNIN_URL.starts_with("https://accounts.google.com/AccountChooser?"));
         assert!(!GOOGLE_SIGNIN_URL.contains("passive=true"));
+    }
+
+    #[test]
+    fn notification_target_validates_video_ids_and_playlist_tile_skips_ads() {
+        assert_eq!(
+            parse_notification_target(&json!({ "watchEndpoint": { "videoId": "short_id" } })),
+            None
+        );
+        assert_eq!(
+            parse_notification_target(&json!({ "reelWatchEndpoint": { "videoId": "sb-acq-c-projectemu-wn-NNDc" } })),
+            None
+        );
+        assert_eq!(
+            parse_notification_target(&json!({ "watchEndpoint": { "videoId": "dQw4w9WgXcQ" } })),
+            Some(NotificationTarget::Video("dQw4w9WgXcQ".into()))
+        );
+
+        let ad_tile = json!({
+            "contentId": "PL12345",
+            "contentType": "TILE_CONTENT_TYPE_PLAYLIST",
+            "onSelectCommand": { "ypcGetOffersEndpoint": {} },
+            "metadata": { "tileMetadataRenderer": { "title": { "simpleText": "Promo" } } }
+        });
+        assert!(parse_playlist_tile(&ad_tile).is_none());
     }
 }

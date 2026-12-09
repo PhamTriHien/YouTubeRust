@@ -1167,8 +1167,9 @@ pub fn WatchPage(
                 .map(|(p, is_hls, sub)| (current_video_item.clone(), p, is_hls, sub))
         });
 
+    let player_undocked = *player.force_mini.read();
     let meta_panel = rsx! {
-        if let Some(err) = active_error.filter(|_| stream.is_none() && !is_offline) {
+        if player_undocked && let Some(err) = active_error.filter(|_| stream.is_none() && !is_offline) {
             div { class: "status-box status-err",
                 p { "{err}" }
                 div { class: "row-gap", style: "margin-top: 10px;",
@@ -1208,7 +1209,7 @@ pub fn WatchPage(
                     }
                 }
             }
-        } else if active_loading && watch.is_none() && stream.is_none() && !is_offline {
+        } else if player_undocked && active_loading && watch.is_none() && stream.is_none() && !is_offline {
             div { class: "status-box", {tr(&ui_lang, "Loading...")} }
         }
 

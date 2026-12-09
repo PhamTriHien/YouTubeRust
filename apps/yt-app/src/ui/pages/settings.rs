@@ -367,7 +367,7 @@ pub fn SettingsPage() -> Element {
                         }
                     },
                     option { value: "0", selected: s.ui_scale == 0, {crate::i18n::tr(&ui_lang, "Auto (Responsive)")} }
-                    for pct in [85u16, 90, 100, 110, 125, 140, 150] {
+                    for pct in [75u16, 85, 90, 100, 110, 125, 140, 150] {
                         option {
                             value: "{pct}",
                             selected: s.ui_scale == pct,

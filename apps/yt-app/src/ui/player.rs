@@ -2822,7 +2822,8 @@ pub fn PersistentPlayer() -> Element {
                     return;
                 }
                 if let Ok(w) = watch_res {
-                    let (enriched_opt, hm) = {
+                    let w_has_title = !w.title.trim().is_empty();
+                    let (enriched_opt, has_stream, hm) = {
                         let mut guard = player.active.write();
                         if let Some(a) = guard.as_mut() {
                             let enriched = enrich_video_item(
@@ -2838,16 +2839,19 @@ pub fn PersistentPlayer() -> Element {
                                 .filter(|d| *d > 0.0)
                                 .unwrap_or_else(|| enriched.duration_secs.unwrap_or(0) as f64);
                             let hm = build_heatmap_path(&w.heatmap, hm_dur);
+                            let has_stream = a.stream.is_some();
                             a.video = enriched.clone();
                             a.watch = Some(w);
-                            (Some(enriched), hm)
+                            (Some(enriched), has_stream, hm)
                         } else {
-                            (None, None)
+                            (None, false, None)
                         }
                     };
                     heatmap_path.set(hm);
                     if let Some(enriched) = enriched_opt {
-                        store.history_add(&enriched);
+                        if yt_core::json::is_valid_video_id(&vid_w) && (has_stream || w_has_title) {
+                            store.history_add(&enriched);
+                        }
                         let mut q_guard = player.queue.write();
                         if let Some(slot) = q_guard.iter_mut().find(|x| x.id == vid_w) {
                             *slot = enriched;
@@ -3626,6 +3630,24 @@ pub fn PersistentPlayer() -> Element {
 
     let is_mini = mode == PlayerMode::Mini;
     let is_shorts = mode == PlayerMode::DockedShorts;
+    let has_active_err = active_err.is_some();
+    let status_offline_fallback = if has_active_err && !is_offline && !active_vid_id.is_empty() {
+        player
+            .offline_map
+            .read()
+            .get(&active_vid_id)
+            .filter(|(p, _, _)| std::path::Path::new(p).exists())
+            .cloned()
+            .and_then(|(p, hls, sub)| {
+                player
+                    .active
+                    .peek()
+                    .as_ref()
+                    .map(|a| (a.video.clone(), p, hls, sub))
+            })
+    } else {
+        None
+    };
     let is_pip = (player.pip_window)();
     let ui_lang = settings_snap.ui_language.clone();
     let has_next = player.next_candidate(true, settings_snap.hide_shorts).is_some();
@@ -3969,11 +3991,39 @@ pub fn PersistentPlayer() -> Element {
                     }
                 } else if let Some(err) = active_err {
                     div { class: "player-status-overlay",
-                        span { {format!("{}: {err}", tr(&ui_lang, "Playback Error"))} }
-                        button {
-                            class: "btn btn-primary",
-                            onclick: move |_| player.reload_current(),
-                            {tr(&ui_lang, "Retry")}
+                        span { class: "player-status-msg", "{err}" }
+                        div { class: "player-status-actions",
+                            button {
+                                class: "btn btn-primary",
+                                r#type: "button",
+                                onclick: {
+                                    let yt = ctx.yt.clone();
+                                    let vid = active_vid_id.clone();
+                                    move |_| {
+                                        if !vid.is_empty() {
+                                            yt.invalidate_stream(&vid);
+                                        }
+                                        player.reload_current();
+                                    }
+                                },
+                                {tr(&ui_lang, "Retry")}
+                            }
+                            if let Some((ov, opath, ohls, osub)) = status_offline_fallback.clone() {
+                                button {
+                                    class: "btn",
+                                    r#type: "button",
+                                    onclick: move |_| {
+                                        player.open_offline(
+                                            ov.clone(),
+                                            opath.clone(),
+                                            ohls,
+                                            osub.clone(),
+                                        );
+                                    },
+                                    IconPlay { size: 15 }
+                                    span { {tr(&ui_lang, "Play Offline")} }
+                                }
+                            }
                         }
                     }
                 } else if buffering() {
@@ -4732,7 +4782,7 @@ pub fn PersistentPlayer() -> Element {
                         },
                         div { class: "shorts-progress-fill", style: "width: {pct:.2}%;" }
                     }
-                } else if !is_mini {
+                } else if !is_mini && !is_loading && !has_active_err {
                     div {
                         class: "player-overlay-controls",
                         onclick: move |e: MouseEvent| e.stop_propagation(),
@@ -5001,7 +5051,7 @@ pub fn PersistentPlayer() -> Element {
                             }
 
                             button {
-                                class: "ctrl-btn",
+                                class: "ctrl-btn mobile-hide-ctrl",
                                 r#type: "button",
                                 title: tr(&ui_lang, "Miniplayer (i)"),
                                 onclick: move |_| {

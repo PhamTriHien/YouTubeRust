@@ -1,5 +1,6 @@
 use crate::error::{Result, YtError};
 use crate::json::*;
+use crate::json::{is_promo_or_non_watch_command, is_valid_video_id};
 use crate::types::*;
 use crate::YtClient;
 use base64::Engine;
@@ -738,6 +739,7 @@ impl YtClient {
                 if let Some(id) = r
                     .pointer("/replacementEndpoint/reelWatchEndpoint/videoId")
                     .and_then(Value::as_str)
+                    .filter(|id| is_valid_video_id(id))
                 {
                     ids.push(id.to_string());
                 }
@@ -756,9 +758,11 @@ impl YtClient {
             .into_iter()
             .flatten()
         {
-            if let Some(id) = e
-                .pointer("/command/reelWatchEndpoint/videoId")
-                .and_then(Value::as_str)
+            if !is_ad(e)
+                && let Some(id) = e
+                    .pointer("/command/reelWatchEndpoint/videoId")
+                    .and_then(Value::as_str)
+                    .filter(|id| is_valid_video_id(id))
                 && !ids.iter().any(|x| x == id)
             {
                 ids.push(id.to_string());
@@ -1241,13 +1245,6 @@ pub fn default_thumb(id: &str) -> String {
     format!("https://i.ytimg.com/vi/{id}/hqdefault.jpg")
 }
 
-fn is_valid_video_id(id: &str) -> bool {
-    id.len() == 11
-        && id
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
-}
-
 fn parse_json_secs(v: &Value) -> Option<u64> {
     if let Some(n) = v.as_u64() {
         return Some(n);
@@ -1282,7 +1279,7 @@ pub(crate) fn extract_resolved_endpoint(ep: &Value) -> Option<ResolvedUrl> {
     if let Some(id) = ep
         .pointer("/reelWatchEndpoint/videoId")
         .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
+        .filter(|s| is_valid_video_id(s))
     {
         return Some(ResolvedUrl::Short(id.to_string()));
     }
@@ -1290,7 +1287,7 @@ pub(crate) fn extract_resolved_endpoint(ep: &Value) -> Option<ResolvedUrl> {
         && let Some(video_id) = watch
             .get("videoId")
             .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
+            .filter(|s| is_valid_video_id(s))
     {
         let playlist_id = watch
             .get("playlistId")
@@ -1660,8 +1657,16 @@ pub(crate) fn parse_tile(t: &Value) -> Option<VideoItem> {
     if is_ad(t) {
         return None;
     }
+    if let Some(cmd) = t.get("onSelectCommand")
+        && is_promo_or_non_watch_command(cmd)
+    {
+        return None;
+    }
     let ctype = t.get("contentType").and_then(Value::as_str).unwrap_or("");
     if !ctype.is_empty() && ctype != "TILE_CONTENT_TYPE_VIDEO" {
+        return None;
+    }
+    if ctype.is_empty() && t.pointer("/onSelectCommand/watchEndpoint/videoId").is_none() {
         return None;
     }
     let id = t
@@ -1672,6 +1677,9 @@ pub(crate) fn parse_tile(t: &Value) -> Option<VideoItem> {
                 .and_then(Value::as_str)
         })?
         .to_string();
+    if !is_valid_video_id(&id) {
+        return None;
+    }
     let meta = t.pointer("/metadata/tileMetadataRenderer")?;
     let title = meta.get("title").map(text).unwrap_or_default();
     let thumbnail = t
@@ -1878,6 +1886,9 @@ fn parse_video_renderer(r: &Value) -> Option<VideoItem> {
         return None;
     }
     let id = r.get("videoId")?.as_str()?.to_string();
+    if !is_valid_video_id(&id) {
+        return None;
+    }
     let title = opt_text(r.get("title"))
         .or_else(|| opt_text(r.get("headline")))
         .unwrap_or_default();
@@ -1959,6 +1970,9 @@ fn parse_video_card(r: &Value) -> Option<VideoItem> {
                 .and_then(Value::as_str)
         })?
         .to_string();
+    if !is_valid_video_id(&id) {
+        return None;
+    }
     let title = opt_text(r.get("title"))
         .or_else(|| opt_text(r.get("headline")))
         .unwrap_or_default();
@@ -2248,7 +2262,13 @@ fn parse_post_renderer(r: &Value) -> Option<PostItem> {
 }
 
 fn parse_reel_item(r: &Value) -> Option<VideoItem> {
+    if is_ad(r) {
+        return None;
+    }
     let id = r.get("videoId")?.as_str()?.to_string();
+    if !is_valid_video_id(&id) {
+        return None;
+    }
     Some(VideoItem {
         title: opt_text(r.get("headline")).unwrap_or_default(),
         thumbnail: format!("https://i.ytimg.com/vi/{id}/oar2.jpg"),
@@ -2260,6 +2280,9 @@ fn parse_reel_item(r: &Value) -> Option<VideoItem> {
 }
 
 fn parse_shorts_lockup(r: &Value) -> Option<VideoItem> {
+    if is_ad(r) {
+        return None;
+    }
     let id = r
         .pointer("/onTap/innertubeCommand/reelWatchEndpoint/videoId")
         .and_then(Value::as_str)
@@ -2269,6 +2292,9 @@ fn parse_shorts_lockup(r: &Value) -> Option<VideoItem> {
                 .and_then(Value::as_str)
                 .map(|e| e.trim_start_matches("shorts-shelf-item-").to_string())
         })?;
+    if !is_valid_video_id(&id) {
+        return None;
+    }
     let title = r
         .pointer("/overlayMetadata/primaryText/content")
         .and_then(Value::as_str)
@@ -2290,6 +2316,13 @@ fn parse_shorts_lockup(r: &Value) -> Option<VideoItem> {
 
 fn parse_lockup(l: &Value) -> Option<Item> {
     if is_ad(l) {
+        return None;
+    }
+    if let Some(tap) = l
+        .pointer("/rendererContext/commandContext/onTap")
+        .or_else(|| l.get("onTap"))
+        && is_promo_or_non_watch_command(tap)
+    {
         return None;
     }
     let id = l.get("contentId")?.as_str()?.to_string();
@@ -2388,6 +2421,9 @@ fn parse_lockup(l: &Value) -> Option<Item> {
         "LOCKUP_CONTENT_TYPE_VIDEO"
         | "LOCKUP_CONTENT_TYPE_MUSIC"
         | "LOCKUP_CONTENT_TYPE_SHORT" => {
+            if !is_valid_video_id(&id) {
+                return None;
+            }
             let is_short = ctype == "LOCKUP_CONTENT_TYPE_SHORT";
             let is_live = badge_texts.iter().any(|b| b.eq_ignore_ascii_case("live"));
             let is_upcoming = badge_texts
@@ -2497,6 +2533,9 @@ fn parse_lockup(l: &Value) -> Option<Item> {
 }
 
 fn parse_channel_renderer(r: &Value) -> Option<ChannelItem> {
+    if is_ad(r) {
+        return None;
+    }
     let id = r.get("channelId")?.as_str()?.to_string();
     let a = opt_text(r.get("subscriberCountText"));
     let b = opt_text(r.get("videoCountText"));
@@ -2521,6 +2560,9 @@ fn parse_channel_renderer(r: &Value) -> Option<ChannelItem> {
 }
 
 fn parse_playlist_renderer(r: &Value) -> Option<PlaylistItem> {
+    if is_ad(r) {
+        return None;
+    }
     let id = r.get("playlistId")?.as_str()?.to_string();
     let thumbnail = r
         .pointer("/thumbnails/0")
@@ -4463,7 +4505,7 @@ mod tests {
     #[test]
     fn parses_verified_badges_across_renderers() {
         let vr = json!({
-            "videoId": "v_ver_1",
+            "videoId": "v_ver_00001",
             "title": { "simpleText": "Verified Video" },
             "ownerText": { "runs": [{ "text": "Creator" }] },
             "ownerBadges": [{
@@ -4477,7 +4519,7 @@ mod tests {
         assert!(parse_video_renderer(&vr).unwrap().is_verified);
 
         let vr_plain = json!({
-            "videoId": "v_plain_1",
+            "videoId": "v_plain_001",
             "title": { "simpleText": "Plain Video" },
             "ownerText": { "runs": [{ "text": "Normal" }] },
             "badges": [{
@@ -4490,7 +4532,7 @@ mod tests {
         assert!(!parse_video_renderer(&vr_plain).unwrap().is_verified);
 
         let vc = json!({
-            "videoId": "v_card_1",
+            "videoId": "v_card_0001",
             "title": { "simpleText": "Artist Card" },
             "ownerBadges": [{
                 "metadataBadgeRenderer": {
@@ -4502,7 +4544,7 @@ mod tests {
         assert!(parse_video_card(&vc).unwrap().is_verified);
 
         let lk = json!({
-            "contentId": "v_lockup_1",
+            "contentId": "v_lockup_01",
             "contentType": "LOCKUP_CONTENT_TYPE_VIDEO",
             "metadata": {
                 "lockupMetadataViewModel": {
@@ -4668,45 +4710,45 @@ mod tests {
     #[test]
     fn extracts_moving_thumbnail_preview_thumb() {
         let vr = json!({
-            "videoId": "vid_mov_1",
+            "videoId": "vid_mov_001",
             "title": { "simpleText": "Moving" },
             "richThumbnail": {
                 "movingThumbnailRenderer": {
                     "movingThumbnailDetails": {
-                        "thumbnails": [{ "url": "//i.ytimg.com/an_webp/vid_mov_1/mqdefault_6s.webp" }]
+                        "thumbnails": [{ "url": "//i.ytimg.com/an_webp/vid_mov_001/mqdefault_6s.webp" }]
                     }
                 }
             }
         });
         assert_eq!(
             parse_video_renderer(&vr).unwrap().preview_thumb.as_deref(),
-            Some("https://i.ytimg.com/an_webp/vid_mov_1/mqdefault_6s.webp")
+            Some("https://i.ytimg.com/an_webp/vid_mov_001/mqdefault_6s.webp")
         );
 
         let vc = json!({
-            "videoId": "vid_mov_2",
+            "videoId": "vid_mov_002",
             "title": { "simpleText": "Card Moving" },
             "richThumbnail": {
                 "movingThumbnailRenderer": {
                     "movingThumbnailDetails": {
-                        "thumbnails": [{ "url": "https://i.ytimg.com/an_webp/vid_mov_2/mqdefault_6s.webp" }]
+                        "thumbnails": [{ "url": "https://i.ytimg.com/an_webp/vid_mov_002/mqdefault_6s.webp" }]
                     }
                 }
             }
         });
         assert_eq!(
             parse_video_card(&vc).unwrap().preview_thumb.as_deref(),
-            Some("https://i.ytimg.com/an_webp/vid_mov_2/mqdefault_6s.webp")
+            Some("https://i.ytimg.com/an_webp/vid_mov_002/mqdefault_6s.webp")
         );
 
         let lk = json!({
-            "contentId": "vid_mov_3",
+            "contentId": "vid_mov_003",
             "contentType": "LOCKUP_CONTENT_TYPE_VIDEO",
             "contentImage": {
                 "thumbnailViewModel": {
                     "movingThumbnailRenderer": {
                         "movingThumbnailDetails": {
-                            "thumbnails": [{ "url": "https://i.ytimg.com/an_webp/vid_mov_3/mqdefault_6s.webp" }]
+                            "thumbnails": [{ "url": "https://i.ytimg.com/an_webp/vid_mov_003/mqdefault_6s.webp" }]
                         }
                     }
                 }
@@ -4722,7 +4764,7 @@ mod tests {
         };
         assert_eq!(
             lk_v.preview_thumb.as_deref(),
-            Some("https://i.ytimg.com/an_webp/vid_mov_3/mqdefault_6s.webp")
+            Some("https://i.ytimg.com/an_webp/vid_mov_003/mqdefault_6s.webp")
         );
     }
 
@@ -4771,7 +4813,7 @@ mod tests {
                                         "horizontalListRenderer": {
                                             "items": [{
                                                 "gridVideoRenderer": {
-                                                    "videoId": "v_shelf_1",
+                                                    "videoId": "v_shelf_001",
                                                     "title": { "simpleText": "Upload 1" }
                                                 }
                                             }]
@@ -4790,7 +4832,7 @@ mod tests {
                                         "richItemRenderer": {
                                             "content": {
                                                 "videoRenderer": {
-                                                    "videoId": "v_shelf_2",
+                                                    "videoId": "v_shelf_002",
                                                     "title": { "simpleText": "Hit 1" }
                                                 }
                                             }
@@ -4806,9 +4848,9 @@ mod tests {
         let shelves = parse_channel_shelves(&content);
         assert_eq!(shelves.len(), 2);
         assert_eq!(shelves[0].title, "Uploads");
-        assert_eq!(shelves[0].items[0].as_video().unwrap().id, "v_shelf_1");
+        assert_eq!(shelves[0].items[0].as_video().unwrap().id, "v_shelf_001");
         assert_eq!(shelves[1].title, "Popular");
-        assert_eq!(shelves[1].items[0].as_video().unwrap().id, "v_shelf_2");
+        assert_eq!(shelves[1].items[0].as_video().unwrap().id, "v_shelf_002");
     }
 
     #[test]
@@ -5446,7 +5488,7 @@ mod tests {
                                             "richItemRenderer": {
                                                 "content": {
                                                     "videoRenderer": {
-                                                        "videoId": "vid_old_11",
+                                                        "videoId": "vid_old_011",
                                                         "title": { "simpleText": "Older" },
                                                         "publishedTimeText": { "simpleText": "2 years ago" }
                                                     }
@@ -5457,7 +5499,7 @@ mod tests {
                                             "richItemRenderer": {
                                                 "content": {
                                                     "videoRenderer": {
-                                                        "videoId": "vid_new_11",
+                                                        "videoId": "vid_new_011",
                                                         "title": { "simpleText": "Newer" },
                                                         "publishedTimeText": { "simpleText": "3 days ago" }
                                                     }
@@ -5514,7 +5556,7 @@ mod tests {
     #[test]
     fn parses_watched_percent_and_legacy_video_item_json() {
         let vr = json!({
-            "videoId": "vid_resume_42",
+            "videoId": "vid_res_042",
             "title": { "simpleText": "Resumed Video" },
             "thumbnailOverlays": [
                 { "thumbnailOverlayTimeStatusRenderer": { "text": { "simpleText": "10:00" } } },
@@ -5524,7 +5566,7 @@ mod tests {
         assert_eq!(parse_video_renderer(&vr).unwrap().watched_percent, Some(42));
 
         let vr_clamped = json!({
-            "videoId": "vid_resume_150",
+            "videoId": "vid_res_150",
             "title": { "simpleText": "Clamped" },
             "thumbnailOverlays": [
                 { "thumbnailOverlayResumePlaybackRenderer": { "percentDurationWatched": 150 } }
@@ -5536,7 +5578,7 @@ mod tests {
         );
 
         let vr_negative = json!({
-            "videoId": "vid_resume_neg",
+            "videoId": "vid_res_neg",
             "title": { "simpleText": "Negative" },
             "thumbnailOverlays": [
                 { "thumbnailOverlayResumePlaybackRenderer": { "percentDurationWatched": -5 } }
@@ -5548,7 +5590,7 @@ mod tests {
         );
 
         let lk = json!({
-            "contentId": "vid_lockup_resume",
+            "contentId": "vid_lk_res1",
             "contentType": "LOCKUP_CONTENT_TYPE_VIDEO",
             "contentImage": {
                 "thumbnailViewModel": {
@@ -5815,5 +5857,143 @@ mod tests {
             vec![(None, None)],
         );
         assert_eq!(no_cont.continuation, None);
+    }
+
+    #[test]
+    fn rejects_youtube_premium_promo_lockup_and_tile() {
+        let promo_lockup = json!({
+            "contentId": "sb-acq-c-projectemu-wn-NNDc",
+            "contentType": "LOCKUP_CONTENT_TYPE_VIDEO",
+            "metadata": {
+                "lockupMetadataViewModel": {
+                    "title": { "content": "Upgrade to YouTube Premium for free" },
+                    "metadata": {
+                        "contentMetadataViewModel": {
+                            "metadataRows": [{
+                                "metadataParts": [{
+                                    "text": { "content": "YouTube and YouTube Music ad-free, offline, and in the background" }
+                                }]
+                            }]
+                        }
+                    }
+                }
+            }
+        });
+        assert!(parse_lockup(&promo_lockup).is_none());
+
+        let promo_tile = json!({
+            "contentId": "sb-acq-c-projectemu-wn-NNDc",
+            "contentType": "TILE_CONTENT_TYPE_VIDEO",
+            "metadata": {
+                "tileMetadataRenderer": {
+                    "title": { "simpleText": "Upgrade to YouTube Premium for free" },
+                    "lines": [{
+                        "lineRenderer": {
+                            "items": [{
+                                "lineItemRenderer": {
+                                    "text": { "simpleText": "YouTube and YouTube Music ad-free, offline, and in the background" }
+                                }
+                            }]
+                        }
+                    }]
+                }
+            }
+        });
+        assert!(parse_tile(&promo_tile).is_none());
+
+        let empty_type_tile = json!({
+            "contentId": "dQw4w9WgXcQ",
+            "metadata": {
+                "tileMetadataRenderer": {
+                    "title": { "simpleText": "Missing watch endpoint" }
+                }
+            }
+        });
+        assert!(parse_tile(&empty_type_tile).is_none());
+    }
+
+    #[test]
+    fn rejects_lockup_with_valid_id_but_promo_ontap() {
+        let base_meta = json!({
+            "lockupMetadataViewModel": {
+                "title": { "content": "Promo disguised as video" }
+            }
+        });
+
+        let url_tap = json!({
+            "contentId": "dQw4w9WgXcQ",
+            "contentType": "LOCKUP_CONTENT_TYPE_VIDEO",
+            "rendererContext": {
+                "commandContext": {
+                    "onTap": {
+                        "innertubeCommand": {
+                            "urlEndpoint": { "url": "https://www.youtube.com/premium" }
+                        }
+                    }
+                }
+            },
+            "metadata": base_meta
+        });
+        assert!(parse_lockup(&url_tap).is_none());
+
+        let ypc_tap = json!({
+            "contentId": "dQw4w9WgXcQ",
+            "contentType": "LOCKUP_CONTENT_TYPE_VIDEO",
+            "onTap": {
+                "innertubeCommand": {
+                    "ypcGetOffersEndpoint": { "params": "offer_params" }
+                }
+            },
+            "metadata": base_meta
+        });
+        assert!(parse_lockup(&ypc_tap).is_none());
+
+        let browse_promo_tap = json!({
+            "contentId": "dQw4w9WgXcQ",
+            "contentType": "LOCKUP_CONTENT_TYPE_VIDEO",
+            "rendererContext": {
+                "commandContext": {
+                    "onTap": {
+                        "innertubeCommand": {
+                            "browseEndpoint": { "browseId": "SPunlimited_promo" }
+                        }
+                    }
+                }
+            },
+            "metadata": base_meta
+        });
+        assert!(parse_lockup(&browse_promo_tap).is_none());
+    }
+
+    #[test]
+    fn is_ad_and_renderers_catch_promos_and_invalid_ids() {
+        assert!(is_ad(&json!({ "mealbarPromoRenderer": {} })));
+        assert!(is_ad(&json!({ "compactPromotedItemRenderer": {} })));
+        assert!(is_ad(&json!({ "feedNudgeRenderer": {} })));
+        assert!(is_ad(&json!({ "onTap": { "ypcGetOffersEndpoint": {} } })));
+        assert!(is_ad(&json!({ "loggingContext": { "promoId": "promo_123" } })));
+
+        assert!(parse_reel_item(&json!({ "videoId": "bad_id" })).is_none());
+        assert!(parse_shorts_lockup(&json!({ "entityId": "shorts-shelf-item-bad" })).is_none());
+        assert!(
+            extract_resolved_endpoint(&json!({
+                "watchEndpoint": { "videoId": "sb-acq-c-projectemu-wn-NNDc" }
+            }))
+            .is_none()
+        );
+        assert!(
+            parse_channel_renderer(&json!({
+                "channelId": "UC123",
+                "mealbarPromoRenderer": {}
+            }))
+            .is_none()
+        );
+        assert!(
+            parse_playlist_renderer(&json!({
+                "playlistId": "PL123",
+                "promoId": "p1"
+            }))
+            .is_none()
+        );
     }
 }

@@ -143,6 +143,12 @@ impl YtClient {
     }
 
     pub async fn get_streams(&self, video_id: &str) -> Result<StreamInfo> {
+        if !crate::json::is_valid_video_id(video_id) {
+            return Err(YtError::StreamUnavailable {
+                video_id: video_id.to_string(),
+                details: "This video is unavailable".to_string(),
+            });
+        }
         if let Some(cached) = self.cache_get_stream(video_id) {
             return Ok(cached);
         }
@@ -157,14 +163,21 @@ impl YtClient {
     }
 
     async fn resolve_streams_cascade(&self, video_id: &str) -> Result<StreamInfo> {
-        let mut errs = Vec::new();
+        let mut debug_errs = Vec::new();
+        let mut raw_errs = Vec::new();
         match self.visionos_streams(video_id).await {
             Ok(info) => return Ok(info),
-            Err(e) => errs.push(format!("visionOS: {e}")),
+            Err(e) => {
+                debug_errs.push(format!("visionOS: {e}"));
+                raw_errs.push(e);
+            }
         }
         match self.ios_streams(video_id).await {
             Ok(info) => return Ok(info),
-            Err(e) => errs.push(format!("iOS: {e}")),
+            Err(e) => {
+                debug_errs.push(format!("iOS: {e}"));
+                raw_errs.push(e);
+            }
         }
         match self.android_vr_streams(video_id).await {
             Ok(info)
@@ -174,18 +187,37 @@ impl YtClient {
             {
                 return Ok(info);
             }
-            Ok(_) => errs.push("AndroidVR: no playable formats".into()),
-            Err(e) => errs.push(format!("AndroidVR: {e}")),
+            Ok(_) => {
+                debug_errs.push("AndroidVR: no playable formats".into());
+                raw_errs.push(YtError::Playability {
+                    client: "AndroidVR",
+                    reason: "no playable HLS or direct formats in response".into(),
+                });
+            }
+            Err(e) => {
+                debug_errs.push(format!("AndroidVR: {e}"));
+                raw_errs.push(e);
+            }
         }
         if self.has_tv_auth() || self.has_web_auth() {
             match self.authed_player_streams(video_id).await {
                 Ok(info) => return Ok(info),
-                Err(e) => errs.push(format!("Authed: {e}")),
+                Err(e) => {
+                    debug_errs.push(format!("Authed: {e}"));
+                    raw_errs.push(e);
+                }
             }
         }
+        let user_msg = select_user_stream_error(&raw_errs);
+        tracing::warn!(
+            video_id,
+            clients = %debug_errs.join(" | "),
+            user_msg = %user_msg,
+            "stream resolution failed"
+        );
         Err(YtError::StreamUnavailable {
             video_id: video_id.to_string(),
-            details: errs.join(" | "),
+            details: user_msg,
         })
     }
 
@@ -329,7 +361,11 @@ impl YtClient {
                         if !kept.is_empty() && vd == kept {
                             self.inner.ios_visitor.lock().clear();
                         }
+                        let terminal = is_terminal_playability_error(&e);
                         last_err = Some(e);
+                        if terminal {
+                            break;
+                        }
                     }
                 }
             }
@@ -453,7 +489,8 @@ impl YtClient {
             .await
             .map(|tok| tok.to_websafe_base64());
         let sts = self.signature_timestamp().await;
-        let mut errs = Vec::new();
+        let mut debug_errs = Vec::new();
+        let mut raw_errs = Vec::new();
 
         if self.has_tv_auth() {
             let body = build_player_payload(video_id, None, po_token.as_deref(), sts);
@@ -468,9 +505,15 @@ impl YtClient {
                     .await
                 {
                     Ok(info) => return Ok(info),
-                    Err(e) => errs.push(format!("TVHTML5: {e}")),
+                    Err(e) => {
+                        debug_errs.push(format!("TVHTML5: {e}"));
+                        raw_errs.push(e);
+                    }
                 },
-                Err(e) => errs.push(format!("TVHTML5: {e}")),
+                Err(e) => {
+                    debug_errs.push(format!("TVHTML5: {e}"));
+                    raw_errs.push(e);
+                }
             }
         }
 
@@ -487,15 +530,28 @@ impl YtClient {
                     .await
                 {
                     Ok(info) => return Ok(info),
-                    Err(e) => errs.push(format!("WEB: {e}")),
+                    Err(e) => {
+                        debug_errs.push(format!("WEB: {e}"));
+                        raw_errs.push(e);
+                    }
                 },
-                Err(e) => errs.push(format!("WEB: {e}")),
+                Err(e) => {
+                    debug_errs.push(format!("WEB: {e}"));
+                    raw_errs.push(e);
+                }
             }
         }
 
+        let user_msg = select_user_stream_error(&raw_errs);
+        tracing::warn!(
+            video_id,
+            clients = %debug_errs.join(" | "),
+            user_msg = %user_msg,
+            "authed stream fallback failed"
+        );
         Err(YtError::StreamUnavailable {
             video_id: video_id.to_string(),
-            details: errs.join(" | "),
+            details: user_msg,
         })
     }
 
@@ -528,6 +584,82 @@ impl YtClient {
     }
 }
 
+fn is_terminal_playability_error(err: &YtError) -> bool {
+    let YtError::Playability { reason, .. } = err else {
+        return false;
+    };
+    let trimmed = reason.trim();
+    if trimmed.eq_ignore_ascii_case("ERROR") || trimmed.eq_ignore_ascii_case("UNPLAYABLE") {
+        return true;
+    }
+    let low = trimmed.to_ascii_lowercase();
+    low.contains("video is unavailable")
+        || low.contains("video unavailable")
+        || low.contains("private video")
+        || low.contains("has been removed")
+}
+
+fn classify_stream_reason(raw: &str) -> Option<(u8, String)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed == "no playable HLS or direct formats in response"
+        || trimmed == "no playable formats"
+    {
+        return None;
+    }
+    if trimmed.eq_ignore_ascii_case("LOGIN_REQUIRED") {
+        return Some((2, "Sign in required to watch this video".to_string()));
+    }
+    if trimmed.eq_ignore_ascii_case("ERROR") || trimmed.eq_ignore_ascii_case("UNPLAYABLE") {
+        return Some((1, "This video is unavailable".to_string()));
+    }
+    Some((3, trimmed.to_string()))
+}
+
+fn select_user_stream_error(errs: &[YtError]) -> String {
+    let mut best: Option<(u8, String)> = None;
+    let mut saw_network = false;
+
+    let mut consider = |tier: u8, msg: String| {
+        if best.as_ref().is_none_or(|(b_tier, _)| tier >= *b_tier) {
+            best = Some((tier, msg));
+        }
+    };
+
+    for err in errs {
+        match err {
+            YtError::Playability { reason, .. } => {
+                if let Some((tier, msg)) = classify_stream_reason(reason) {
+                    consider(tier, msg);
+                }
+            }
+            YtError::StreamUnavailable { details, .. } => {
+                if let Some((tier, msg)) = classify_stream_reason(details) {
+                    consider(tier, msg);
+                }
+            }
+            YtError::AuthRequired(msg) | YtError::AuthFailed(msg) => {
+                let m = msg.trim();
+                if !m.is_empty() {
+                    consider(2, m.to_string());
+                }
+            }
+            YtError::Http(_) | YtError::Timeout => {
+                saw_network = true;
+            }
+            _ => {}
+        }
+    }
+
+    if let Some((_, msg)) = best {
+        msg
+    } else if saw_network {
+        "Network error while loading video stream".to_string()
+    } else {
+        "Unable to load video stream".to_string()
+    }
+}
+
 fn check_playability(r: &Value, client: &'static str) -> Result<()> {
     let status = r
         .pointer("/playabilityStatus/status")
@@ -537,8 +669,43 @@ fn check_playability(r: &Value, client: &'static str) -> Result<()> {
         let reason = r
             .pointer("/playabilityStatus/reason")
             .and_then(Value::as_str)
-            .unwrap_or(status)
-            .to_string();
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| {
+                let renderer =
+                    r.pointer("/playabilityStatus/errorScreen/playerErrorMessageRenderer")?;
+                let main_reason = renderer
+                    .get("reason")
+                    .map(crate::json::text)
+                    .unwrap_or_default();
+                let main_trimmed = main_reason.trim();
+                if main_trimmed.is_empty() {
+                    return None;
+                }
+                let sub_reason = renderer
+                    .get("subreason")
+                    .map(crate::json::text)
+                    .unwrap_or_default();
+                let sub_trimmed = sub_reason.trim();
+                if !sub_trimmed.is_empty() && !sub_trimmed.eq_ignore_ascii_case(main_trimmed) {
+                    Some(format!("{main_trimmed} — {sub_trimmed}"))
+                } else {
+                    Some(main_trimmed.to_string())
+                }
+            })
+            .or_else(|| {
+                r.pointer("/playabilityStatus/messages")
+                    .and_then(Value::as_array)
+                    .and_then(|arr| {
+                        arr.iter()
+                            .filter_map(Value::as_str)
+                            .map(str::trim)
+                            .find(|s| !s.is_empty())
+                            .map(str::to_string)
+                    })
+            })
+            .unwrap_or_else(|| status.to_string());
         return Err(YtError::Playability { client, reason });
     }
     Ok(())
@@ -1165,7 +1332,7 @@ mod tests {
         let ok_resp = json!({
             "playabilityStatus": { "status": "OK" },
             "videoDetails": {
-                "videoId": "vid123",
+                "videoId": "vid12345678",
                 "title": "Age Restricted Demo",
                 "author": "Channel",
                 "channelId": "UC123",
@@ -1185,7 +1352,7 @@ mod tests {
         });
         check_playability(&ok_resp, "WEB").unwrap();
         let info = parse_player(&ok_resp);
-        assert_eq!(info.id, "vid123");
+        assert_eq!(info.id, "vid12345678");
         assert_eq!(info.muxed.len(), 1);
 
         let err_resp = json!({
@@ -1206,7 +1373,7 @@ mod tests {
         let ok_resp = json!({
             "playabilityStatus": { "status": "OK" },
             "videoDetails": {
-                "videoId": "vid123",
+                "videoId": "vid12345678",
                 "title": "Age Restricted Demo",
                 "author": "Channel",
                 "channelId": "UC123",
@@ -1350,5 +1517,55 @@ v60.m3u8
         };
         let (picked_avc, _) = pick_formats(&info, &avc_prefs);
         assert_eq!(picked_avc.unwrap().itag, 1);
+    }
+
+    #[tokio::test]
+    async fn get_streams_rejects_invalid_video_id_immediately() {
+        let client = YtClient::new(Default::default()).unwrap();
+        let err = client
+            .get_streams("sb-acq-c-projectemu-wn-NNDc")
+            .await
+            .unwrap_err();
+        assert_eq!(err.to_string(), "This video is unavailable");
+        assert!(!err.to_string().contains("visionOS"));
+        assert!(!err.to_string().contains("sb-acq-c-projectemu"));
+    }
+
+    #[test]
+    fn check_playability_extracts_error_screen_and_user_error_is_clean() {
+        let screen_resp = json!({
+            "playabilityStatus": {
+                "status": "ERROR",
+                "errorScreen": {
+                    "playerErrorMessageRenderer": {
+                        "reason": { "simpleText": "Video unavailable" },
+                        "subreason": { "simpleText": "This video is not available" }
+                    }
+                }
+            }
+        });
+        let err = check_playability(&screen_resp, "WEB").unwrap_err();
+        match &err {
+            YtError::Playability { reason, .. } => {
+                assert_eq!(reason, "Video unavailable — This video is not available");
+            }
+            other => panic!("unexpected error variant: {other:?}"),
+        }
+
+        let errs = vec![
+            YtError::Playability {
+                client: "visionOS",
+                reason: "This video is unavailable".into(),
+            },
+            YtError::Playability {
+                client: "iOS",
+                reason: "This video is unavailable".into(),
+            },
+            YtError::Playability {
+                client: "AndroidVR",
+                reason: "ERROR".into(),
+            },
+        ];
+        assert_eq!(select_user_stream_error(&errs), "This video is unavailable");
     }
 }
