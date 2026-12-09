@@ -280,6 +280,12 @@ pub struct PlaylistPage {
     pub is_editable: bool,
 }
 
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct RemotePlaylistsSnapshot {
+    pub owned: Vec<PlaylistItem>,
+    pub saved: Vec<PlaylistItem>,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum StreamSource {
     #[default]

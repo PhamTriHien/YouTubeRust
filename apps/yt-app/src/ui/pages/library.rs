@@ -48,9 +48,11 @@ pub fn LibraryPage(initial_tab: String) -> Element {
     let mut confirm_clear = use_signal(|| false);
 
     let mut new_playlist_name = use_signal(String::new);
-    let mut sync_new_playlist = use_signal(|| false);
+    let mut sync_new_playlist = use_signal(|| *auth.has_web.peek());
+    let mut prev_has_web = use_signal(|| *auth.has_web.peek());
     let mut new_pl_privacy = use_signal(|| PlaylistPrivacy::Private);
     let mut creating_pl = use_signal(|| false);
+    let mut syncing_playlists = use_signal(|| false);
 
     let mut confirm_delete_pl = use_signal(|| None::<i64>);
     let mut renaming_local_id = use_signal(|| None::<i64>);
@@ -140,6 +142,7 @@ pub fn LibraryPage(initial_tab: String) -> Element {
     });
 
     let ctx_pl = ctx.clone();
+    let mut nav_pl_fx = nav;
     use_effect(move || {
         let signed = *auth.signed_in.read();
         let ver = *auth.version.read();
@@ -157,16 +160,33 @@ pub fn LibraryPage(initial_tab: String) -> Element {
         remote_pl_loading.set(true);
         remote_pl_err.set(None);
         let yt = ctx_pl.yt.clone();
+        let store = ctx_pl.store.clone();
         spawn(async move {
-            match yt.remote_playlists().await {
-                Ok(pls) => {
+            match crate::playlist_sync::sync_playlists_with_cloud(
+                &yt,
+                &store,
+                yt.has_web_auth(),
+            )
+            .await
+            {
+                Ok(report) => {
                     if *remote_pl_seq.peek() == seq {
-                        remote_playlists.set(pls);
+                        let combined: Vec<PlaylistItem> = report
+                            .snapshot
+                            .owned
+                            .into_iter()
+                            .chain(report.snapshot.saved)
+                            .collect();
+                        remote_playlists.set(combined);
+                        if !report.errors.is_empty() {
+                            remote_pl_err.set(Some(report.errors.join("; ")));
+                        }
+                        nav_pl_fx.bump_playlists();
                     }
                 }
                 Err(e) => {
                     if *remote_pl_seq.peek() == seq {
-                        remote_pl_err.set(Some(e.to_string()));
+                        remote_pl_err.set(Some(e));
                     }
                 }
             }
@@ -266,8 +286,13 @@ pub fn LibraryPage(initial_tab: String) -> Element {
     });
 
     let _ = refresh_ver();
+    let _pl_ver = (nav.playlists_ver)();
     let signed_in = *auth.signed_in.read();
     let has_web = *auth.has_web.read();
+    if has_web != *prev_has_web.peek() {
+        prev_has_web.set(has_web);
+        sync_new_playlist.set(has_web);
+    }
     let cur_hist_source = if signed_in { history_source() } else { "local" };
     let settings = nav.settings.read().clone();
     let ui_lang = settings.ui_language.clone();
@@ -281,6 +306,17 @@ pub fn LibraryPage(initial_tab: String) -> Element {
     }
 
     let playlists = ctx.store.playlists();
+    let mirrored_yt_ids: HashSet<String> = playlists
+        .iter()
+        .filter_map(|p| p.yt_id.clone())
+        .filter(|id| !id.trim().is_empty())
+        .collect();
+    let unmirrored_remote: Vec<PlaylistItem> = remote_playlists
+        .read()
+        .iter()
+        .filter(|rpl| !mirrored_yt_ids.contains(&rpl.id))
+        .cloned()
+        .collect();
     let saved_playlists = ctx.store.saved_playlists();
     let progress_map = ctx.store.progress_map();
 
@@ -897,39 +933,57 @@ pub fn LibraryPage(initial_tab: String) -> Element {
                 onsubmit: {
                     let store = ctx.store.clone();
                     let yt = ctx.yt.clone();
+                    let created_synced_lbl =
+                        crate::i18n::tr(&ui_lang, "Created and synced playlist").to_string();
+                    let partial_lbl =
+                        crate::i18n::tr(&ui_lang, "Created locally; sync failed").to_string();
                     move |e| {
                         e.prevent_default();
                         let name = new_playlist_name().trim().to_string();
                         if name.is_empty() || *creating_pl.peek() {
                             return;
                         }
-                        let lid = store.playlist_create(&name);
-                        new_playlist_name.set(String::new());
-                        let n = *refresh_ver.peek() + 1;
-                        refresh_ver.set(n);
-
-                        if *sync_new_playlist.peek() && *auth.has_web.peek() && lid > 0 {
+                        if *sync_new_playlist.peek() && *auth.has_web.peek() {
                             creating_pl.set(true);
                             let privacy = *new_pl_privacy.peek();
                             let yt = yt.clone();
                             let store = store.clone();
+                            let created_synced_lbl = created_synced_lbl.clone();
+                            let partial_lbl = partial_lbl.clone();
+                            let mut nav_c = nav;
                             spawn(async move {
-                                match yt.playlist_create(&name, privacy, &[]).await {
-                                    Ok(yt_id) => {
-                                        store.playlist_set_yt_id(lid, Some(&yt_id));
-                                        let n = *refresh_ver.peek() + 1;
-                                        refresh_ver.set(n);
-                                        last_pl_key.set(None);
-                                        let rn = *remote_pl_reload.peek() + 1;
-                                        remote_pl_reload.set(rn);
-                                        status_msg.set(Some((false, "Created and synced playlist".into())));
-                                    }
-                                    Err(e) => {
-                                        status_msg.set(Some((true, format!("Created locally; sync failed: {e}"))));
-                                    }
+                                let (lid, _yt_id, err) =
+                                    crate::playlist_sync::create_playlist_synced(
+                                        &yt,
+                                        &store,
+                                        &name,
+                                        privacy,
+                                        &[],
+                                        true,
+                                    )
+                                    .await;
+                                if lid > 0 {
+                                    new_playlist_name.set(String::new());
+                                }
+                                let n = *refresh_ver.peek() + 1;
+                                refresh_ver.set(n);
+                                nav_c.bump_playlists();
+                                last_pl_key.set(None);
+                                let rn = *remote_pl_reload.peek() + 1;
+                                remote_pl_reload.set(rn);
+                                if let Some(err) = err {
+                                    status_msg.set(Some((true, format!("{partial_lbl}: {err}"))));
+                                } else {
+                                    status_msg.set(Some((false, created_synced_lbl)));
                                 }
                                 creating_pl.set(false);
                             });
+                        } else {
+                            let _ = store.playlist_create(&name);
+                            new_playlist_name.set(String::new());
+                            let n = *refresh_ver.peek() + 1;
+                            refresh_ver.set(n);
+                            nav.bump_playlists();
                         }
                     }
                 },
@@ -979,13 +1033,74 @@ pub fn LibraryPage(initial_tab: String) -> Element {
                 }
             }
 
-            h2 { style: "font-size: 16px; font-weight: 700; margin-bottom: 10px;", {crate::i18n::tr(&ui_lang, "Local Playlists")} }
+            div { class: "row-gap", style: "justify-content: space-between; margin-bottom: 10px;",
+                h2 { style: "font-size: 16px; font-weight: 700;", {crate::i18n::tr(&ui_lang, "Local Playlists")} }
+                if signed_in {
+                    button {
+                        class: "btn",
+                        disabled: syncing_playlists(),
+                        onclick: {
+                            let yt = ctx.yt.clone();
+                            let store = ctx.store.clone();
+                            let synced_lbl = crate::i18n::tr(&ui_lang, "Playlists synced").to_string();
+                            let failed_lbl = crate::i18n::tr(&ui_lang, "Sync failed").to_string();
+                            let mut nav_s = nav;
+                            move |_| {
+                                syncing_playlists.set(true);
+                                status_msg.set(None);
+                                let yt = yt.clone();
+                                let store = store.clone();
+                                let synced_lbl = synced_lbl.clone();
+                                let failed_lbl = failed_lbl.clone();
+                                spawn(async move {
+                                    match crate::playlist_sync::sync_playlists_with_cloud(
+                                        &yt,
+                                        &store,
+                                        yt.has_web_auth(),
+                                    )
+                                    .await
+                                    {
+                                        Ok(report) => {
+                                            let combined: Vec<PlaylistItem> = report
+                                                .snapshot
+                                                .owned
+                                                .into_iter()
+                                                .chain(report.snapshot.saved)
+                                                .collect();
+                                            remote_playlists.set(combined);
+                                            remote_pl_err.set(None);
+                                            let n = *refresh_ver.peek() + 1;
+                                            refresh_ver.set(n);
+                                            nav_s.bump_playlists();
+                                            if report.errors.is_empty() {
+                                                status_msg.set(Some((false, synced_lbl)));
+                                            } else {
+                                                status_msg.set(Some((
+                                                    true,
+                                                    format!("{failed_lbl}: {}", report.errors.join("; ")),
+                                                )));
+                                            }
+                                        }
+                                        Err(e) => {
+                                            status_msg.set(Some((true, format!("{failed_lbl}: {e}"))));
+                                        }
+                                    }
+                                    syncing_playlists.set(false);
+                                });
+                            }
+                        },
+                        IconRefresh { size: 15 }
+                        span { {if syncing_playlists() { crate::i18n::tr(&ui_lang, "Syncing...") } else { crate::i18n::tr(&ui_lang, "Sync Playlists") }} }
+                    }
+                }
+            }
             div { class: "video-grid", style: "margin-bottom: 24px;",
                 for pl in playlists.into_iter() {
                     {
                         let pid = pl.id;
                         let pl_yt_id = pl.yt_id.clone();
                         let pl_yt_id_del = pl.yt_id.clone();
+                        let pl_is_synced = pl_yt_id.as_deref().is_some_and(|s| !s.trim().is_empty());
                         let pl_name = display_local_playlist_name(&pl.name, pl.protected);
                         let is_renaming = renaming_local_id() == Some(pid);
                         let is_confirming_del = confirm_delete_pl() == Some(pid);
@@ -1016,7 +1131,16 @@ pub fn LibraryPage(initial_tab: String) -> Element {
                                             span { "{count_label}" }
                                         }
                                     }
-                                    div { style: "font-weight: 700;", "{pl_name}" }
+                                    div { style: "font-weight: 700; display: flex; align-items: center; gap: 6px;",
+                                        span { style: "overflow: hidden; text-overflow: ellipsis;", "{pl_name}" }
+                                        if pl_is_synced {
+                                            span {
+                                                style: "color: var(--info); display: inline-flex; align-items: center; flex-shrink: 0;",
+                                                title: crate::i18n::tr(&ui_lang, "Synced with YouTube"),
+                                                IconCheck { size: 14 }
+                                            }
+                                        }
+                                    }
                                 }
                                 if !pl.protected {
                                     if is_renaming {
@@ -1088,6 +1212,52 @@ pub fn LibraryPage(initial_tab: String) -> Element {
                                                 IconEdit { size: 14 }
                                                 span { {crate::i18n::tr(&ui_lang, "Rename")} }
                                             }
+                                            if !pl_is_synced && has_web {
+                                                button {
+                                                    class: "btn",
+                                                    style: "padding: 4px 10px; font-size: 12px;",
+                                                    disabled: syncing_playlists(),
+                                                    onclick: {
+                                                        let yt = ctx.yt.clone();
+                                                        let store = ctx.store.clone();
+                                                        let ok_lbl = crate::i18n::tr(&ui_lang, "Playlist synced").to_string();
+                                                        let mut nav_s = nav;
+                                                        move |_| {
+                                                            syncing_playlists.set(true);
+                                                            status_msg.set(None);
+                                                            let yt = yt.clone();
+                                                            let store = store.clone();
+                                                            let ok_lbl = ok_lbl.clone();
+                                                            spawn(async move {
+                                                                match crate::playlist_sync::sync_single_local_playlist(
+                                                                    &yt,
+                                                                    &store,
+                                                                    pid,
+                                                                    PlaylistPrivacy::Private,
+                                                                )
+                                                                .await
+                                                                {
+                                                                    Ok(_) => {
+                                                                        let n = *refresh_ver.peek() + 1;
+                                                                        refresh_ver.set(n);
+                                                                        nav_s.bump_playlists();
+                                                                        last_pl_key.set(None);
+                                                                        let rn = *remote_pl_reload.peek() + 1;
+                                                                        remote_pl_reload.set(rn);
+                                                                        status_msg.set(Some((false, ok_lbl)));
+                                                                    }
+                                                                    Err(e) => {
+                                                                        status_msg.set(Some((true, e)));
+                                                                    }
+                                                                }
+                                                                syncing_playlists.set(false);
+                                                            });
+                                                        }
+                                                    },
+                                                    IconRefresh { size: 13 }
+                                                    span { {crate::i18n::tr(&ui_lang, "Sync to YouTube")} }
+                                                }
+                                            }
                                             if is_confirming_del {
                                                 div { class: "confirm-inline",
                                                     button {
@@ -1150,7 +1320,7 @@ pub fn LibraryPage(initial_tab: String) -> Element {
                 }
             }
 
-            if signed_in {
+            if signed_in && (remote_pl_loading() || remote_pl_err().is_some() || !unmirrored_remote.is_empty() || mirrored_yt_ids.is_empty()) {
                 div { class: "row-gap", style: "justify-content: space-between; margin-bottom: 10px;",
                     h2 { style: "font-size: 16px; font-weight: 700;", {crate::i18n::tr(&ui_lang, "YouTube Playlists")} }
                     button {
@@ -1182,11 +1352,11 @@ pub fn LibraryPage(initial_tab: String) -> Element {
                     }
                 } else if remote_pl_loading() {
                     div { class: "status-box", {crate::i18n::tr(&ui_lang, "Loading...")} }
-                } else if remote_playlists.read().is_empty() {
+                } else if unmirrored_remote.is_empty() {
                     div { class: "status-box", {crate::i18n::tr(&ui_lang, "No YouTube playlists found.")} }
                 } else {
                     div { class: "video-grid",
-                        for rpl in remote_playlists.read().iter().cloned() {
+                        for rpl in unmirrored_remote.into_iter() {
                             PlaylistCard {
                                 key: "ytpl-{rpl.id}",
                                 playlist: rpl,

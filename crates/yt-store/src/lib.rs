@@ -1075,6 +1075,188 @@ impl Store {
             .flatten()
     }
 
+    pub fn playlist_find_by_name_unlinked(&self, name: &str) -> Option<i64> {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        self.db
+            .lock()
+            .query_row(
+                "SELECT id FROM playlists
+                 WHERE protected=0 AND (yt_id IS NULL OR trim(yt_id)='') AND lower(trim(name))=lower(trim(?1))
+                 ORDER BY id ASC
+                 LIMIT 1",
+                [trimmed],
+                |r| r.get(0),
+            )
+            .optional()
+            .ok()
+            .flatten()
+    }
+
+    pub fn playlist_upsert_remote(&self, yt_id: &str, title: &str) -> (i64, bool) {
+        let clean_yt_id = yt_id.trim();
+        if clean_yt_id.is_empty() {
+            return (0, false);
+        }
+        let raw_title = title.trim();
+        let effective_title = if raw_title.is_empty() {
+            "Playlist"
+        } else {
+            raw_title
+        };
+        let conn = self.db.lock();
+
+        if let Ok(Some((id, cur_name, prot))) = conn
+            .query_row(
+                "SELECT id, name, protected FROM playlists WHERE yt_id=?1 LIMIT 1",
+                [clean_yt_id],
+                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?)),
+            )
+            .optional()
+        {
+            if prot == 0
+                && !raw_title.is_empty()
+                && cur_name != raw_title
+                && let Err(err) = conn.execute(
+                    "UPDATE playlists SET name=?2 WHERE id=?1",
+                    params![id, raw_title],
+                )
+            {
+                tracing::warn!(playlist_id = id, error = %err, "failed to sync playlist title");
+            }
+            return (id, false);
+        }
+
+        if !raw_title.is_empty()
+            && let Ok(Some(id)) = conn
+                .query_row(
+                    "SELECT id FROM playlists
+                     WHERE protected=0 AND (yt_id IS NULL OR trim(yt_id)='') AND lower(trim(name))=lower(trim(?1))
+                     ORDER BY id ASC
+                     LIMIT 1",
+                    [raw_title],
+                    |r| r.get::<_, i64>(0),
+                )
+                .optional()
+        {
+            if let Err(err) = conn.execute(
+                "UPDATE playlists SET yt_id=?2 WHERE id=?1",
+                params![id, clean_yt_id],
+            ) {
+                tracing::warn!(playlist_id = id, yt_id = clean_yt_id, error = %err, "failed to link playlist yt_id");
+            }
+            return (id, false);
+        }
+
+        if let Err(err) = conn.execute(
+            "INSERT INTO playlists(name, created_at, protected, yt_id) VALUES (?1, ?2, 0, ?3)",
+            params![effective_title, yt_core::json::now_unix(), clean_yt_id],
+        ) {
+            tracing::warn!(yt_id = clean_yt_id, error = %err, "failed to insert remote playlist");
+            return (0, false);
+        }
+        (conn.last_insert_rowid(), true)
+    }
+
+    pub fn playlist_sync_items(&self, playlist_id: i64, videos: &[VideoItem]) -> usize {
+        if playlist_id <= 0 {
+            return 0;
+        }
+        let mut conn = self.db.lock();
+        let Ok(tx) = conn.transaction() else {
+            return 0;
+        };
+
+        let existing_added: HashMap<String, i64> = {
+            let Ok(mut st) = tx.prepare(
+                "SELECT video_id, added_at FROM playlist_items WHERE playlist_id=?1",
+            ) else {
+                return 0;
+            };
+            let Ok(rows) = st.query_map([playlist_id], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+            }) else {
+                return 0;
+            };
+            rows.filter_map(std::result::Result::ok).collect()
+        };
+
+        let mut deduped = Vec::with_capacity(videos.len());
+        let mut seen = HashSet::with_capacity(videos.len());
+        for v in videos {
+            let vid = v.id.trim();
+            if vid.is_empty() || !seen.insert(vid.to_string()) {
+                continue;
+            }
+            let Ok(json) = serde_json::to_string(v) else {
+                continue;
+            };
+            deduped.push((vid.to_string(), json));
+        }
+
+        let newly_added = deduped
+            .iter()
+            .filter(|(vid, _)| !existing_added.contains_key(vid))
+            .count();
+
+        if let Err(err) = tx.execute(
+            "DELETE FROM playlist_items WHERE playlist_id=?1",
+            [playlist_id],
+        ) {
+            tracing::warn!(playlist_id, error = %err, "failed to clear playlist items during sync");
+            return 0;
+        }
+
+        let now = yt_core::json::now_unix();
+        for (pos, (vid, json)) in deduped.into_iter().enumerate() {
+            let added_at = existing_added.get(&vid).copied().unwrap_or(now);
+            if let Err(err) = tx.execute(
+                "INSERT INTO playlist_items(playlist_id, video_id, json, added_at, position) VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![playlist_id, vid, json, added_at, pos as i64],
+            ) {
+                tracing::warn!(playlist_id, video_id = vid, error = %err, "failed to insert synced playlist item");
+                return 0;
+            }
+        }
+
+        if let Err(err) = tx.commit() {
+            tracing::warn!(playlist_id, error = %err, "failed to commit playlist items sync");
+            return 0;
+        }
+        newly_added
+    }
+
+    pub fn playlist_delete_by_yt_id(&self, yt_id: &str) {
+        let clean = yt_id.trim();
+        if clean.is_empty() {
+            return;
+        }
+        let mut conn = self.db.lock();
+        let Ok(tx) = conn.transaction() else {
+            return;
+        };
+        let ids: Vec<i64> = {
+            let Ok(mut st) = tx.prepare(
+                "SELECT id FROM playlists WHERE yt_id=?1 AND protected=0",
+            ) else {
+                return;
+            };
+            let Ok(rows) = st.query_map([clean], |r| r.get::<_, i64>(0)) else {
+                return;
+            };
+            rows.filter_map(std::result::Result::ok).collect()
+        };
+        for id in ids {
+            let _ = tx.execute("DELETE FROM playlist_items WHERE playlist_id=?1", [id]);
+            let _ = tx.execute("DELETE FROM playlists WHERE id=?1 AND protected=0", [id]);
+        }
+        if let Err(err) = tx.commit() {
+            tracing::warn!(yt_id = clean, error = %err, "failed to delete playlist by yt_id");
+        }
+    }
+
     pub fn playlist_create(&self, name: &str) -> i64 {
         let conn = self.db.lock();
         if let Err(err) = conn.execute(
@@ -1257,6 +1439,51 @@ impl Store {
             .ok()
             .flatten()
             .is_some()
+    }
+
+    pub fn merge_remote_saved_playlists(&self, playlists: &[PlaylistItem]) -> usize {
+        if playlists.is_empty() {
+            return 0;
+        }
+        let mut conn = self.db.lock();
+        let Ok(tx) = conn.transaction() else {
+            return 0;
+        };
+        let mut existing: HashSet<String> = {
+            let Ok(mut st) = tx.prepare("SELECT playlist_id FROM saved_playlists") else {
+                return 0;
+            };
+            let Ok(rows) = st.query_map([], |r| r.get::<_, String>(0)) else {
+                return 0;
+            };
+            rows.filter_map(std::result::Result::ok).collect()
+        };
+        let now = yt_core::json::now_unix();
+        let mut added = 0usize;
+        for pl in playlists {
+            let pid = pl.id.trim();
+            if pid.is_empty() || pid == "WL" || pid == "LL" {
+                continue;
+            }
+            let Ok(json) = serde_json::to_string(pl) else {
+                continue;
+            };
+            if existing.insert(pid.to_string()) {
+                added += 1;
+            }
+            if let Err(err) = tx.execute(
+                "INSERT OR REPLACE INTO saved_playlists(playlist_id, json, added_at) VALUES (?1, ?2, ?3)",
+                params![pid, json, now],
+            ) {
+                tracing::warn!(playlist_id = pid, error = %err, "failed to merge saved playlist");
+                return 0;
+            }
+        }
+        if let Err(err) = tx.commit() {
+            tracing::warn!(error = %err, "failed to commit saved playlists merge");
+            return 0;
+        }
+        added
     }
 
     pub fn rating(&self, video_id: &str) -> i8 {
@@ -3125,5 +3352,77 @@ pub(crate) mod tests {
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].id, "legacy1");
         assert!(!rows[0].thumbnail_staged);
+    }
+
+    #[test]
+    fn cloud_playlist_upsert_sync_items_delete_and_saved_merge() {
+        let dir = TempDir::new("cloud_pl_sync");
+        let store = Store::open(dir.path().to_path_buf()).unwrap();
+
+        let local_unlinked = store.playlist_create("Nhac Chill");
+        assert_eq!(
+            store.playlist_find_by_name_unlinked("  nhac chill "),
+            Some(local_unlinked)
+        );
+
+        let (linked_id, created_first) = store.playlist_upsert_remote("PL_CHILL_1", "Nhac Chill");
+        assert!(!created_first);
+        assert_eq!(linked_id, local_unlinked);
+        assert_eq!(store.playlist_by_yt_id("PL_CHILL_1"), Some(local_unlinked));
+        assert_eq!(store.playlist_find_by_name_unlinked("Nhac Chill"), None);
+
+        let (renamed_id, created_rename) =
+            store.playlist_upsert_remote("PL_CHILL_1", "Nhac Chill Renamed");
+        assert!(!created_rename);
+        assert_eq!(renamed_id, local_unlinked);
+        assert!(
+            store
+                .playlists()
+                .iter()
+                .any(|p| p.id == local_unlinked && p.name == "Nhac Chill Renamed")
+        );
+
+        let (fresh_id, created_fresh) = store.playlist_upsert_remote("PL_NEW_2", "Workout");
+        assert!(created_fresh);
+        assert_ne!(fresh_id, local_unlinked);
+
+        let v1 = VideoItem {
+            id: "dQw4w9WgXcQ".into(),
+            title: "Track 1".into(),
+            ..Default::default()
+        };
+        let v2 = VideoItem {
+            id: "jNQXAC9IVRw".into(),
+            title: "Track 2".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            store.playlist_sync_items(fresh_id, &[v1.clone(), v1.clone(), v2.clone()]),
+            2
+        );
+        let items = store.playlist_items(fresh_id);
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].id, "dQw4w9WgXcQ");
+        assert_eq!(items[1].id, "jNQXAC9IVRw");
+
+        let added_saved = store.merge_remote_saved_playlists(&[
+            PlaylistItem {
+                id: "WL".into(),
+                title: "Watch Later".into(),
+                ..Default::default()
+            },
+            PlaylistItem {
+                id: "OLAK5uy_123".into(),
+                title: "Saved Album".into(),
+                ..Default::default()
+            },
+        ]);
+        assert_eq!(added_saved, 1);
+        assert!(store.is_playlist_saved("OLAK5uy_123"));
+        assert!(!store.is_playlist_saved("WL"));
+
+        store.playlist_delete_by_yt_id("PL_NEW_2");
+        assert_eq!(store.playlist_by_yt_id("PL_NEW_2"), None);
+        assert!(store.playlist_items(fresh_id).is_empty());
     }
 }

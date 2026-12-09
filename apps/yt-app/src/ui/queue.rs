@@ -26,7 +26,7 @@ fn QueueDrawerPanel() -> Element {
 
     let mut saving_pl = use_signal(|| false);
     let mut pl_name = use_signal(String::new);
-    let mut save_to_yt = use_signal(|| false);
+    let mut save_to_yt = use_signal(|| *auth.has_web.peek());
     let mut saved_msg = use_signal(|| None::<(u64, String)>);
     let mut msg_seq = use_signal(|| 0u64);
     let mut drag_src = use_signal(|| None::<usize>);
@@ -284,58 +284,40 @@ fn QueueDrawerPanel() -> Element {
                                     let also_yt = *save_to_yt.peek() && *auth.has_web.peek();
                                     let q_items = player.queue.peek().clone();
                                     if !q_items.is_empty() {
-                                        let pid = store.playlist_create(&name);
-                                        if pid > 0 {
-                                            for v in &q_items {
-                                                store.playlist_add(pid, v);
-                                            }
-                                        }
                                         if also_yt {
                                             let yt = yt.clone();
                                             let store = store.clone();
                                             let title = name.clone();
-                                            let vids: Vec<String> =
-                                                q_items.iter().map(|v| v.id.clone()).collect();
-                                            let local_ok = pid > 0;
+                                            let item_count = q_items.len();
                                             let lang_yt = lang_submit.clone();
+                                            let mut nav_q = nav;
                                             spawn(async move {
-                                                let text = match yt
-                                                    .playlist_create(&title, PlaylistPrivacy::Private, &[])
-                                                    .await
-                                                {
-                                                    Ok(yt_pid) => {
-                                                        if pid > 0 {
-                                                            store.playlist_set_yt_id(pid, Some(&yt_pid));
-                                                        }
-                                                        let vid_refs: Vec<&str> =
-                                                            vids.iter().map(String::as_str).collect();
-                                                        match yt.playlist_add_videos(&yt_pid, &vid_refs).await {
-                                                            Ok(()) => {
-                                                                if local_ok {
-                                                                    format!(
-                                                                        "{} & {} ({}) — \"{title}\"",
-                                                                        tr(&lang_yt, "Saved locally"),
-                                                                        tr(&lang_yt, "Saved to YouTube"),
-                                                                        vids.len()
-                                                                    )
-                                                                } else {
-                                                                    format!(
-                                                                        "{} ({}) — \"{title}\"",
-                                                                        tr(&lang_yt, "Saved to YouTube"),
-                                                                        vids.len()
-                                                                    )
-                                                                }
-                                                            }
-                                                            Err(err) => format!(
-                                                                "{}: {err}",
-                                                                tr(&lang_yt, "Saved locally")
-                                                            ),
-                                                        }
-                                                    }
-                                                    Err(err) => format!(
+                                                let (pid, yt_pid_opt, err_opt) =
+                                                    crate::playlist_sync::create_playlist_synced(
+                                                        &yt,
+                                                        &store,
+                                                        &title,
+                                                        PlaylistPrivacy::Private,
+                                                        &q_items,
+                                                        true,
+                                                    )
+                                                    .await;
+                                                nav_q.bump_playlists();
+                                                let text = match (pid > 0, yt_pid_opt.is_some(), err_opt) {
+                                                    (true, true, None) => format!(
+                                                        "{} & {} ({item_count}) — \"{title}\"",
+                                                        tr(&lang_yt, "Saved locally"),
+                                                        tr(&lang_yt, "Saved to YouTube"),
+                                                    ),
+                                                    (true, _, Some(err)) => format!(
                                                         "{}: {err}",
                                                         tr(&lang_yt, "Saved locally")
                                                     ),
+                                                    (_, _, Some(err)) => format!(
+                                                        "{}: {err}",
+                                                        tr(&lang_yt, "Failed to save playlist")
+                                                    ),
+                                                    _ => tr(&lang_yt, "Saved").to_string(),
                                                 };
                                                 let seq = *msg_seq.peek() + 1;
                                                 msg_seq.set(seq);
@@ -346,6 +328,13 @@ fn QueueDrawerPanel() -> Element {
                                                 }
                                             });
                                         } else {
+                                            let pid = store.playlist_create(&name);
+                                            if pid > 0 {
+                                                for v in &q_items {
+                                                    store.playlist_add(pid, v);
+                                                }
+                                            }
+                                            nav.bump_playlists();
                                             let text = if pid > 0 {
                                                 format!("{} ({}) — \"{name}\"", tr(&lang_submit, "Saved"), q_items.len())
                                             } else {
@@ -363,7 +352,7 @@ fn QueueDrawerPanel() -> Element {
                                         }
                                     }
                                     pl_name.set(String::new());
-                                    save_to_yt.set(false);
+                                    save_to_yt.set(*auth.has_web.peek());
                                     saving_pl.set(false);
                                 }
                             },
@@ -388,7 +377,7 @@ fn QueueDrawerPanel() -> Element {
                                     onclick: move |_| {
                                         saving_pl.set(false);
                                         pl_name.set(String::new());
-                                        save_to_yt.set(false);
+                                        save_to_yt.set(*auth.has_web.peek());
                                     },
                                     {tr(&ui_lang, "Cancel")}
                                 }

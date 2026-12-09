@@ -554,6 +554,13 @@ pub fn tr(lang: &str, key: &'static str) -> &'static str {
         "Confirm delete" => "Xác nhận xóa",
         "No videos uploaded yet" => "Chưa có video nào được tải lên",
         "Search your videos..." => "Tìm trong video của bạn...",
+        "Sync Playlists" => "Đồng bộ danh sách phát",
+        "Synced with YouTube" => "Đã đồng bộ với YouTube",
+        "Sync now" => "Đồng bộ ngay",
+        "Playlist synced" => "Đã đồng bộ danh sách phát",
+        "Created and synced playlist" => "Đã tạo và đồng bộ danh sách phát",
+        "Created locally; sync failed" => "Đã tạo cục bộ; đồng bộ thất bại",
+        "Playlists synced" => "Đã đồng bộ danh sách phát",
 
         _ => key,
     }

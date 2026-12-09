@@ -642,6 +642,51 @@ impl YtClient {
         })
     }
 
+    pub async fn playlist_all_videos(
+        &self,
+        playlist_id: &str,
+        max_pages: usize,
+    ) -> Result<(PlaylistPage, Vec<VideoItem>)> {
+        let page = self.playlist(playlist_id).await?;
+        let mut videos = Vec::with_capacity(page.videos.len());
+        let mut seen = HashSet::with_capacity(page.videos.len());
+        for v in &page.videos {
+            let key = v.set_video_id.clone().unwrap_or_else(|| v.id.clone());
+            if !v.id.is_empty() && seen.insert(key) {
+                videos.push(v.clone());
+            }
+        }
+        let limit = max_pages.clamp(1, 25);
+        let mut cont = page.continuation.clone();
+        let mut seen_tokens = HashSet::new();
+        for _ in 1..limit {
+            let Some(token) = cont.take() else {
+                break;
+            };
+            if token.is_empty() || !seen_tokens.insert(token.clone()) {
+                break;
+            }
+            let Ok(next) = self.browse_continue(&token).await else {
+                break;
+            };
+            let mut added = 0usize;
+            for item in next.items {
+                if let Item::Video(v) = item {
+                    let key = v.set_video_id.clone().unwrap_or_else(|| v.id.clone());
+                    if !v.id.is_empty() && seen.insert(key) {
+                        videos.push(v);
+                        added += 1;
+                    }
+                }
+            }
+            if added == 0 {
+                break;
+            }
+            cont = next.continuation;
+        }
+        Ok((page, videos))
+    }
+
     pub async fn watch_next(&self, video_id: &str, playlist_id: Option<&str>) -> Result<WatchInfo> {
         let mut body = json!({
             "videoId": video_id,
@@ -2500,7 +2545,22 @@ fn parse_lockup(l: &Value) -> Option<Item> {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_string);
-            let resolved_id = ep_playlist_id.unwrap_or_else(|| id.clone());
+            let browse_pl_id = find(l, "browseEndpoint")
+                .and_then(|b| b.get("browseId"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .and_then(|bid| bid.strip_prefix("VL"))
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let normalized_content_id = id
+                .trim()
+                .strip_prefix("VL")
+                .filter(|s| !s.is_empty())
+                .unwrap_or(id.trim())
+                .to_string();
+            let resolved_id = ep_playlist_id
+                .or(browse_pl_id)
+                .unwrap_or(normalized_content_id);
             let first_video_id = watch_ep
                 .and_then(|w| w.get("videoId"))
                 .and_then(Value::as_str)
@@ -5995,5 +6055,48 @@ mod tests {
             }))
             .is_none()
         );
+    }
+
+    #[test]
+    fn parse_lockup_playlist_strips_vl_prefix_from_browse_and_content_id() {
+        let from_browse = json!({
+            "contentId": "VLPLMusicEmpty1",
+            "contentType": "LOCKUP_CONTENT_TYPE_PLAYLIST",
+            "rendererContext": {
+                "commandContext": {
+                    "onTap": {
+                        "innertubeCommand": {
+                            "browseEndpoint": { "browseId": "VLPLMusicBrowse1" }
+                        }
+                    }
+                }
+            },
+            "metadata": {
+                "lockupMetadataViewModel": {
+                    "title": { "content": "Empty Cloud Playlist" }
+                }
+            }
+        });
+        match parse_lockup(&from_browse) {
+            Some(Item::Playlist(pl)) => {
+                assert_eq!(pl.id, "PLMusicBrowse1");
+                assert_eq!(pl.title, "Empty Cloud Playlist");
+            }
+            other => panic!("expected playlist, got {other:?}"),
+        }
+
+        let from_content = json!({
+            "contentId": "VLPLMusicContent2",
+            "contentType": "LOCKUP_CONTENT_TYPE_PLAYLIST",
+            "metadata": {
+                "lockupMetadataViewModel": {
+                    "title": { "content": "Content VL Stripped" }
+                }
+            }
+        });
+        match parse_lockup(&from_content) {
+            Some(Item::Playlist(pl)) => assert_eq!(pl.id, "PLMusicContent2"),
+            other => panic!("expected playlist, got {other:?}"),
+        }
     }
 }

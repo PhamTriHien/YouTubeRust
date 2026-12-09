@@ -1,6 +1,7 @@
 #[cfg(target_os = "android")]
 pub mod android;
 pub mod i18n;
+pub mod playlist_sync;
 pub mod state;
 pub mod ui;
 
@@ -284,6 +285,7 @@ pub fn App() -> Element {
     let settings = use_signal(|| initial_settings);
     let sidebar_collapsed = use_signal(|| false);
     let subs_ver = use_signal(|| 0u64);
+    let playlists_ver = use_signal(|| 0u64);
     let home_refresh_tick = use_signal(|| 0u64);
     let escape_tick = use_signal(|| 0u64);
     let nav = NavState {
@@ -292,6 +294,7 @@ pub fn App() -> Element {
         settings,
         sidebar_collapsed,
         subs_ver,
+        playlists_ver,
         home_refresh_tick,
         escape_tick,
     };
@@ -404,18 +407,32 @@ pub fn App() -> Element {
             let icon = trayicon::Icon::from_rgba(build_app_icon_rgba(), 32, 32).ok();
             let _tray = trayicon::init_tray_icon(tray_menu, icon);
         }
-        if ctx_boot.yt.has_web_auth() {
+        if ctx_boot.yt.is_signed_in() {
             let yt = ctx_boot.yt.clone();
             let store = ctx_boot.store.clone();
+            let mut nav_boot = nav;
             spawn(async move {
-                let _ = yt.verify_web_session().await;
-                if yt.take_auth_dirty() {
-                    auth.refresh_from_client(&yt, &store);
+                if yt.has_web_auth() {
+                    let _ = yt.verify_web_session().await;
+                    if yt.take_auth_dirty() {
+                        auth.refresh_from_client(&yt, &store);
+                    }
+                    if yt.has_web_auth()
+                        && let Ok(count) = yt.unseen_notification_count().await
+                    {
+                        auth.unseen_notifs.set(count);
+                    }
                 }
-                if yt.has_web_auth()
-                    && let Ok(count) = yt.unseen_notification_count().await
+                if yt.is_signed_in()
+                    && crate::playlist_sync::sync_playlists_with_cloud(
+                        &yt,
+                        &store,
+                        yt.has_web_auth(),
+                    )
+                    .await
+                    .is_ok()
                 {
-                    auth.unseen_notifs.set(count);
+                    nav_boot.bump_playlists();
                 }
             });
         }

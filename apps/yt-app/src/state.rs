@@ -101,6 +101,7 @@ pub struct NavState {
     pub settings: Signal<Settings>,
     pub sidebar_collapsed: Signal<bool>,
     pub subs_ver: Signal<u64>,
+    pub playlists_ver: Signal<u64>,
     pub home_refresh_tick: Signal<u64>,
     pub escape_tick: Signal<u64>,
 }
@@ -109,6 +110,11 @@ impl NavState {
     pub fn bump_subs(&mut self) {
         let next = *self.subs_ver.peek() + 1;
         self.subs_ver.set(next);
+    }
+
+    pub fn bump_playlists(&mut self) {
+        let next = *self.playlists_ver.peek() + 1;
+        self.playlists_ver.set(next);
     }
 
     pub fn bump_home_refresh(&mut self) {

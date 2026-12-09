@@ -109,6 +109,10 @@ pub fn PlaylistPage(playlist_id: String, is_local: bool) -> Element {
     });
 
     let mut is_saved = use_signal(|| !is_local && ctx.store.is_playlist_saved(&playlist_id));
+    let mut synced_yt_id = use_signal(|| local_yt_id);
+    let mut syncing_pl = use_signal(|| false);
+    let mut local_sync_key = use_signal(|| None::<String>);
+    let mut last_pl_ver = use_signal(|| *nav.playlists_ver.peek());
     let mut renaming = use_signal(|| false);
     let mut rename_draft = use_signal(String::new);
     let mut confirm_delete = use_signal(|| false);
@@ -169,6 +173,68 @@ pub fn PlaylistPage(playlist_id: String, is_local: bool) -> Element {
                     }
                 }
             }
+        });
+    });
+
+    let ctx_local_sync = ctx.clone();
+    let mut nav_local_sync = nav;
+    use_effect(move || {
+        let Some(lid) = local_id else {
+            return;
+        };
+        let pl_ver = *nav.playlists_ver.read();
+        if pl_ver != *last_pl_ver.peek() {
+            last_pl_ver.set(pl_ver);
+            if let Some(entry) = ctx_local_sync
+                .store
+                .playlists()
+                .into_iter()
+                .find(|p| p.id == lid)
+            {
+                let norm = normalize_playlist_title(&entry.name, entry.protected);
+                title.set(norm);
+                synced_yt_id.set(entry.yt_id);
+                videos.set(ctx_local_sync.store.playlist_items(lid));
+            }
+        }
+        let has_web_now = *auth.has_web.read();
+        let auth_ver = *auth.version.read();
+        if !has_web_now {
+            return;
+        }
+        let Some(yt_pid) = synced_yt_id.peek().clone() else {
+            return;
+        };
+        let sync_key = format!("{lid}:{yt_pid}:{auth_ver}");
+        if local_sync_key.peek().as_deref() == Some(sync_key.as_str()) {
+            return;
+        }
+        local_sync_key.set(Some(sync_key));
+        let yt = ctx_local_sync.yt.clone();
+        let store = ctx_local_sync.store.clone();
+        spawn(async move {
+            syncing_pl.set(true);
+            if crate::playlist_sync::sync_single_local_playlist(
+                &yt,
+                &store,
+                lid,
+                PlaylistPrivacy::Private,
+            )
+            .await
+            .is_ok()
+            {
+                let updated = store.playlist_items(lid);
+                let changed = {
+                    let cur = videos.peek();
+                    updated.len() != cur.len()
+                        || updated.iter().zip(cur.iter()).any(|(a, b)| a.id != b.id)
+                };
+                if changed {
+                    videos.set(updated);
+                    nav_local_sync.bump_playlists();
+                }
+            }
+            syncing_pl.set(false);
         });
     });
 
@@ -377,6 +443,9 @@ pub fn PlaylistPage(playlist_id: String, is_local: bool) -> Element {
                                                 match yt.playlist_delete(&pid).await {
                                                     Ok(()) => {
                                                         store.save_playlist(&pl_item, false);
+                                                        store.playlist_delete_by_yt_id(&pid);
+                                                        let mut nav = nav;
+                                                        nav.bump_playlists();
                                                         nav.back();
                                                     }
                                                     Err(e) => {
@@ -407,6 +476,70 @@ pub fn PlaylistPage(playlist_id: String, is_local: bool) -> Element {
                         }
                     }
                 } else if can_rename_local {
+                    if has_web {
+                        button {
+                            class: if synced_yt_id().is_some() { "btn btn-active" } else { "btn" },
+                            disabled: syncing_pl(),
+                            title: if synced_yt_id().is_some() {
+                                crate::i18n::tr(&ui_lang, "Synced with YouTube")
+                            } else {
+                                crate::i18n::tr(&ui_lang, "Sync now")
+                            },
+                            onclick: {
+                                let yt = ctx.yt.clone();
+                                let store = ctx.store.clone();
+                                let lid = local_id.unwrap_or_default();
+                                let ok_msg = crate::i18n::tr(&ui_lang, "Playlist synced").to_string();
+                                move |_| {
+                                    if *syncing_pl.peek() {
+                                        return;
+                                    }
+                                    syncing_pl.set(true);
+                                    action_msg.set(None);
+                                    let yt = yt.clone();
+                                    let store = store.clone();
+                                    let ok_msg = ok_msg.clone();
+                                    spawn(async move {
+                                        match crate::playlist_sync::sync_single_local_playlist(
+                                            &yt,
+                                            &store,
+                                            lid,
+                                            PlaylistPrivacy::Private,
+                                        )
+                                        .await
+                                        {
+                                            Ok((yt_pid, added)) => {
+                                                synced_yt_id.set(Some(yt_pid));
+                                                videos.set(store.playlist_items(lid));
+                                                let mut nav = nav;
+                                                nav.bump_playlists();
+                                                let msg = if added > 0 {
+                                                    format!("{ok_msg} (+{added})")
+                                                } else {
+                                                    ok_msg
+                                                };
+                                                action_msg.set(Some((false, msg)));
+                                            }
+                                            Err(e) => {
+                                                action_msg.set(Some((true, e)));
+                                            }
+                                        }
+                                        syncing_pl.set(false);
+                                    });
+                                }
+                            },
+                            if synced_yt_id().is_some() {
+                                IconCheck { size: 15 }
+                            }
+                            span {
+                                {if syncing_pl() {
+                                    crate::i18n::tr(&ui_lang, "Loading...")
+                                } else {
+                                    crate::i18n::tr(&ui_lang, "Sync now")
+                                }}
+                            }
+                        }
+                    }
                     if confirm_delete() {
                         div { class: "confirm-inline",
                             span { style: "font-size: 13px;", {crate::i18n::tr(&ui_lang, "Delete?")} }
@@ -417,11 +550,13 @@ pub fn PlaylistPage(playlist_id: String, is_local: bool) -> Element {
                                     let yt = ctx.yt.clone();
                                     let store = ctx.store.clone();
                                     let lid = local_id.unwrap_or_default();
-                                    let yt_id_opt = local_yt_id.clone();
+                                    let yt_id_opt = synced_yt_id.read().clone();
                                     move |_| {
                                         deleting.set(true);
                                         action_msg.set(None);
                                         store.playlist_delete(lid);
+                                        let mut nav_cb = nav;
+                                        nav_cb.bump_playlists();
                                         if let Some(yt_pid) = yt_id_opt.clone()
                                             && *auth.has_web.peek()
                                         {
@@ -532,7 +667,7 @@ pub fn PlaylistPage(playlist_id: String, is_local: bool) -> Element {
                         let yt = ctx.yt.clone();
                         let store = ctx.store.clone();
                         let pid = playlist_id.clone();
-                        let yt_id_opt = local_yt_id.clone();
+                        let yt_id_opt = synced_yt_id.read().clone();
                         let renamed_msg = crate::i18n::tr(&ui_lang, "Playlist renamed").to_string();
                         move |e| {
                             e.prevent_default();
@@ -543,6 +678,8 @@ pub fn PlaylistPage(playlist_id: String, is_local: bool) -> Element {
                             action_msg.set(None);
                             if let Some(lid) = local_id {
                                 store.playlist_rename(lid, &new_name);
+                                let mut nav_cb = nav;
+                                nav_cb.bump_playlists();
                                 title.set(new_name.clone());
                                 renaming.set(false);
                                 if let Some(yt_pid) = yt_id_opt.clone()
@@ -562,11 +699,17 @@ pub fn PlaylistPage(playlist_id: String, is_local: bool) -> Element {
                                 return;
                             }
                             let yt = yt.clone();
+                            let store = store.clone();
                             let pid = pid.clone();
                             let msg = renamed_msg.clone();
                             spawn(async move {
                                 match yt.playlist_rename(&pid, &new_name).await {
                                     Ok(()) => {
+                                        if let Some(lid) = store.playlist_by_yt_id(&pid) {
+                                            store.playlist_rename(lid, &new_name);
+                                            let mut nav = nav;
+                                            nav.bump_playlists();
+                                        }
                                         title.set(new_name);
                                         renaming.set(false);
                                         action_msg.set(Some((false, msg)));
@@ -752,12 +895,14 @@ pub fn PlaylistPage(playlist_id: String, is_local: bool) -> Element {
                                                 let store = ctx.store.clone();
                                                 let yt = ctx.yt.clone();
                                                 let mv_id = vid_id.clone();
-                                                let yt_id_opt = local_yt_id.clone();
+                                                let yt_id_opt = synced_yt_id.read().clone();
                                                 move |_| {
                                                     store.playlist_move(lid, &mv_id, -1);
                                                     let new_list = store.playlist_items(lid);
                                                     let new_idx = new_list.iter().position(|x| x.id == mv_id);
                                                     videos.set(new_list.clone());
+                                                    let mut nav_cb = nav;
+                                                    nav_cb.bump_playlists();
                                                     if let Some(yt_pid) = yt_id_opt.clone()
                                                         && *auth.has_web.peek()
                                                         && let Some(idx) = new_idx
@@ -785,12 +930,14 @@ pub fn PlaylistPage(playlist_id: String, is_local: bool) -> Element {
                                                 let store = ctx.store.clone();
                                                 let yt = ctx.yt.clone();
                                                 let mv_id = vid_id.clone();
-                                                let yt_id_opt = local_yt_id.clone();
+                                                let yt_id_opt = synced_yt_id.read().clone();
                                                 move |_| {
                                                     store.playlist_move(lid, &mv_id, 1);
                                                     let new_list = store.playlist_items(lid);
                                                     let new_idx = new_list.iter().position(|x| x.id == mv_id);
                                                     videos.set(new_list.clone());
+                                                    let mut nav_cb = nav;
+                                                    nav_cb.bump_playlists();
                                                     if let Some(yt_pid) = yt_id_opt.clone()
                                                         && *auth.has_web.peek()
                                                         && let Some(idx) = new_idx
@@ -815,10 +962,12 @@ pub fn PlaylistPage(playlist_id: String, is_local: bool) -> Element {
                                                 let store = ctx.store.clone();
                                                 let yt = ctx.yt.clone();
                                                 let rm_id = vid_id.clone();
-                                                let yt_id_opt = local_yt_id.clone();
+                                                let yt_id_opt = synced_yt_id.read().clone();
                                                 move |_| {
                                                     store.playlist_remove(lid, &rm_id);
                                                     videos.set(store.playlist_items(lid));
+                                                    let mut nav_cb = nav;
+                                                    nav_cb.bump_playlists();
                                                     if let Some(yt_pid) = yt_id_opt.clone()
                                                         && *auth.has_web.peek()
                                                     {
@@ -858,7 +1007,9 @@ pub fn PlaylistPage(playlist_id: String, is_local: bool) -> Element {
                                                 let pred_down = list.get(vidx + 1).and_then(|x| x.set_video_id.clone());
                                                 let can_move_down = vidx + 1 < list_len && pred_down.is_some();
                                                 let yt_up = ctx.yt.clone();
+                                                let store_up = ctx.store.clone();
                                                 let yt_down = ctx.yt.clone();
+                                                let store_down = ctx.store.clone();
                                                 let pid_up = playlist_id.clone();
                                                 let pid_down = playlist_id.clone();
                                                 let svid_up = svid.clone();
@@ -877,19 +1028,28 @@ pub fn PlaylistPage(playlist_id: String, is_local: bool) -> Element {
                                                             reordering_remote.set(true);
                                                             action_msg.set(None);
                                                             let yt = yt_up.clone();
+                                                            let store = store_up.clone();
                                                             let pid = pid_up.clone();
                                                             let sv = svid_up.clone();
                                                             let pred = pred_up.clone();
                                                             spawn(async move {
                                                                 match yt.playlist_move_video(&pid, &sv, pred.as_deref()).await {
                                                                     Ok(()) => {
-                                                                        let mut vec = videos.write();
-                                                                        if let Some(pos) = vec
-                                                                            .iter()
-                                                                            .position(|x| x.set_video_id.as_deref() == Some(sv.as_str()))
-                                                                            && pos > 0
-                                                                        {
-                                                                            vec.swap(pos, pos - 1);
+                                                                        let snapshot = {
+                                                                            let mut vec = videos.write();
+                                                                            if let Some(pos) = vec
+                                                                                .iter()
+                                                                                .position(|x| x.set_video_id.as_deref() == Some(sv.as_str()))
+                                                                                && pos > 0
+                                                                            {
+                                                                                vec.swap(pos, pos - 1);
+                                                                            }
+                                                                            vec.clone()
+                                                                        };
+                                                                        if let Some(lid) = store.playlist_by_yt_id(&pid) {
+                                                                            store.playlist_sync_items(lid, &snapshot);
+                                                                            let mut nav = nav;
+                                                                            nav.bump_playlists();
                                                                         }
                                                                     }
                                                                     Err(e) => {
@@ -914,19 +1074,28 @@ pub fn PlaylistPage(playlist_id: String, is_local: bool) -> Element {
                                                             reordering_remote.set(true);
                                                             action_msg.set(None);
                                                             let yt = yt_down.clone();
+                                                            let store = store_down.clone();
                                                             let pid = pid_down.clone();
                                                             let sv = svid_down.clone();
                                                             let pred = pred_down.clone();
                                                             spawn(async move {
                                                                 match yt.playlist_move_video(&pid, &sv, pred.as_deref()).await {
                                                                     Ok(()) => {
-                                                                        let mut vec = videos.write();
-                                                                        if let Some(pos) = vec
-                                                                            .iter()
-                                                                            .position(|x| x.set_video_id.as_deref() == Some(sv.as_str()))
-                                                                            && pos + 1 < vec.len()
-                                                                        {
-                                                                            vec.swap(pos, pos + 1);
+                                                                        let snapshot = {
+                                                                            let mut vec = videos.write();
+                                                                            if let Some(pos) = vec
+                                                                                .iter()
+                                                                                .position(|x| x.set_video_id.as_deref() == Some(sv.as_str()))
+                                                                                && pos + 1 < vec.len()
+                                                                            {
+                                                                                vec.swap(pos, pos + 1);
+                                                                            }
+                                                                            vec.clone()
+                                                                        };
+                                                                        if let Some(lid) = store.playlist_by_yt_id(&pid) {
+                                                                            store.playlist_sync_items(lid, &snapshot);
+                                                                            let mut nav = nav;
+                                                                            nav.bump_playlists();
                                                                         }
                                                                     }
                                                                     Err(e) => {
@@ -946,16 +1115,27 @@ pub fn PlaylistPage(playlist_id: String, is_local: bool) -> Element {
                                             style: "padding: 4px 10px; font-size: 12px;",
                                             onclick: {
                                                 let yt = ctx.yt.clone();
+                                                let store = ctx.store.clone();
                                                 let pid = playlist_id.clone();
                                                 move |_| {
                                                     let yt = yt.clone();
+                                                    let store = store.clone();
                                                     let pid = pid.clone();
                                                     let svid = svid.clone();
                                                     action_msg.set(None);
                                                     spawn(async move {
                                                         match yt.playlist_remove_videos(&pid, &[&svid]).await {
                                                             Ok(()) => {
-                                                                videos.write().retain(|x| x.set_video_id.as_deref() != Some(svid.as_str()));
+                                                                let snapshot = {
+                                                                    let mut vec = videos.write();
+                                                                    vec.retain(|x| x.set_video_id.as_deref() != Some(svid.as_str()));
+                                                                    vec.clone()
+                                                                };
+                                                                if let Some(lid) = store.playlist_by_yt_id(&pid) {
+                                                                    store.playlist_sync_items(lid, &snapshot);
+                                                                    let mut nav = nav;
+                                                                    nav.bump_playlists();
+                                                                }
                                                             }
                                                             Err(e) => {
                                                                 action_msg.set(Some((true, e.to_string())));

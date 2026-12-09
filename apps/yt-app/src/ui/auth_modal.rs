@@ -97,6 +97,7 @@ impl CancelRegistry {
 pub fn AuthModal() -> Element {
     let ctx = use_context::<AppContext>();
     let mut auth = use_context::<AuthState>();
+    let nav = use_context::<NavState>();
 
     let on_success = {
         let ctx = ctx.clone();
@@ -104,14 +105,27 @@ pub fn AuthModal() -> Element {
             ctx.yt.clear_stream_cache();
             auth.refresh_from_client(&ctx.yt, &ctx.store);
             auth.show_auth_modal.set(false);
-            if ctx.yt.has_web_auth() {
-                let yt = ctx.yt.clone();
-                spawn(async move {
-                    if let Ok(cnt) = yt.unseen_notification_count().await {
-                        auth.unseen_notifs.set(cnt);
-                    }
-                });
-            }
+            let yt = ctx.yt.clone();
+            let store = ctx.store.clone();
+            let mut nav_sync = nav;
+            spawn(async move {
+                if yt.has_web_auth()
+                    && let Ok(cnt) = yt.unseen_notification_count().await
+                {
+                    auth.unseen_notifs.set(cnt);
+                }
+                if yt.is_signed_in()
+                    && crate::playlist_sync::sync_playlists_with_cloud(
+                        &yt,
+                        &store,
+                        yt.has_web_auth(),
+                    )
+                    .await
+                    .is_ok()
+                {
+                    nav_sync.bump_playlists();
+                }
+            });
         }
     };
 

@@ -5,7 +5,8 @@ use crate::innertube::{INNERTUBE_BASE, WEB_CLIENT_VERSION, collect_items, parse_
 use crate::json::{best_thumb, find, find_all, now_unix, opt_text, small_thumb, text};
 use crate::types::{
     AccountInfo, ChannelAccount, ChannelItem, DeviceCode, DevicePollResult, HomeChip, HomeFeedPage,
-    Item, NotificationItem, NotificationTarget, Page, PlaylistItem, PlaylistPrivacy, VideoItem,
+    Item, NotificationItem, NotificationTarget, Page, PlaylistItem, PlaylistPrivacy,
+    RemotePlaylistsSnapshot, VideoItem,
 };
 use base64::Engine;
 use rand::Rng;
@@ -1568,31 +1569,109 @@ impl YtClient {
         Ok(())
     }
 
-    pub async fn remote_playlists(&self) -> Result<Vec<PlaylistItem>> {
+    async fn collect_browse_playlists_paginated(&self, first_resp: &Value) -> Vec<PlaylistItem> {
+        let mut out = collect_playlists(first_resp);
+        let mut seen: HashSet<String> = out.iter().map(|p| p.id.clone()).collect();
+        let mut cont = collect_items(first_resp).continuation;
+        let mut seen_tokens = HashSet::new();
+        for _ in 0..10 {
+            let Some(token) = cont.take() else {
+                break;
+            };
+            if token.is_empty() || !seen_tokens.insert(token.clone()) {
+                break;
+            }
+            let Ok(next_resp) = self
+                .call_authed_web_or_tv("browse", json!({ "continuation": token }))
+                .await
+            else {
+                break;
+            };
+            let mut added = 0usize;
+            for pl in collect_playlists(&next_resp) {
+                if seen.insert(pl.id.clone()) {
+                    out.push(pl);
+                    added += 1;
+                }
+            }
+            if added == 0 {
+                break;
+            }
+            cont = collect_items(&next_resp).continuation;
+        }
+        out
+    }
+
+    pub async fn remote_playlists_detailed(&self) -> Result<RemotePlaylistsSnapshot> {
         if !self.is_signed_in() {
             return Err(YtError::AuthRequired(
                 "sign-in required for remote playlists".into(),
             ));
         }
-        let r = match self
-            .call_authed_web_or_tv("browse", json!({ "browseId": "FEplaylist_aggregation" }))
-            .await
-        {
-            Ok(val) => val,
-            Err(first_err) => self
-                .call_authed_web_or_tv("browse", json!({ "browseId": "FElibrary" }))
-                .await
-                .map_err(|_| first_err)?,
-        };
-        let mut playlists = collect_playlists(&r);
-        if playlists.is_empty()
-            && let Ok(lib) = self
-                .call_authed_web_or_tv("browse", json!({ "browseId": "FElibrary" }))
-                .await
-        {
-            playlists = collect_playlists(&lib);
+
+        fn merge_unique_playlists(
+            dst: &mut Vec<PlaylistItem>,
+            seen: &mut HashSet<String>,
+            items: Vec<PlaylistItem>,
+        ) {
+            for pl in items {
+                if !pl.id.is_empty() && seen.insert(pl.id.clone()) {
+                    dst.push(pl);
+                }
+            }
         }
-        Ok(playlists)
+
+        let mut browsed = Vec::new();
+        let mut seen = HashSet::new();
+
+        let agg_res = self
+            .call_authed_web_or_tv("browse", json!({ "browseId": "FEplaylist_aggregation" }))
+            .await;
+        match agg_res {
+            Ok(ref r) => {
+                let items = self.collect_browse_playlists_paginated(r).await;
+                merge_unique_playlists(&mut browsed, &mut seen, items);
+                if browsed.is_empty()
+                    && let Ok(lib) = self
+                        .call_authed_web_or_tv("browse", json!({ "browseId": "FElibrary" }))
+                        .await
+                {
+                    let items = self.collect_browse_playlists_paginated(&lib).await;
+                    merge_unique_playlists(&mut browsed, &mut seen, items);
+                }
+            }
+            Err(first_err) => {
+                let lib = self
+                    .call_authed_web_or_tv("browse", json!({ "browseId": "FElibrary" }))
+                    .await
+                    .map_err(|_| first_err)?;
+                let items = self.collect_browse_playlists_paginated(&lib).await;
+                merge_unique_playlists(&mut browsed, &mut seen, items);
+            }
+        }
+
+        let memberships = if self.has_web_auth() {
+            if let Ok(guide) = self.call_web_authed("guide", json!({})).await {
+                merge_unique_playlists(&mut browsed, &mut seen, parse_guide_playlists(&guide));
+            }
+            self.video_playlist_memberships("dQw4w9WgXcQ").await.ok()
+        } else {
+            None
+        };
+
+        Ok(partition_remote_playlists(browsed, memberships))
+    }
+
+    pub async fn remote_playlists(&self) -> Result<Vec<PlaylistItem>> {
+        let snapshot = self.remote_playlists_detailed().await?;
+        let mut combined = Vec::with_capacity(snapshot.owned.len() + snapshot.saved.len());
+        let mut seen = HashSet::new();
+        for pl in snapshot.owned.into_iter().chain(snapshot.saved) {
+            if seen.insert(pl.id.clone()) {
+                combined.push(pl);
+            }
+        }
+        Ok(combined)
     }
 
     pub async fn remote_search_history(&self) -> Result<Vec<String>> {
@@ -1972,20 +2051,23 @@ impl YtClient {
         if video_ids.is_empty() {
             return Ok(());
         }
-        let actions: Vec<Value> = video_ids
-            .iter()
-            .map(|vid| json!({ "action": "ACTION_ADD_VIDEO", "addedVideoId": vid }))
-            .collect();
-        let r = self
-            .call_web_authed(
-                "browse/edit_playlist",
-                json!({
-                    "playlistId": playlist_id,
-                    "actions": actions,
-                }),
-            )
-            .await?;
-        check_innertube_error(&r)
+        for chunk in video_ids.chunks(50) {
+            let actions: Vec<Value> = chunk
+                .iter()
+                .map(|vid| json!({ "action": "ACTION_ADD_VIDEO", "addedVideoId": vid }))
+                .collect();
+            let r = self
+                .call_web_authed(
+                    "browse/edit_playlist",
+                    json!({
+                        "playlistId": playlist_id,
+                        "actions": actions,
+                    }),
+                )
+                .await?;
+            check_innertube_error(&r)?;
+        }
+        Ok(())
     }
 
     pub async fn playlist_remove_videos(
@@ -2579,16 +2661,130 @@ fn parse_tv_subscribed_channels(r: &Value) -> Vec<ChannelItem> {
     out
 }
 
+fn normalize_playlist_id(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix("VL")
+        && !rest.is_empty()
+    {
+        return rest.to_string();
+    }
+    trimmed.to_string()
+}
+
+pub(crate) fn parse_guide_playlists(r: &Value) -> Vec<PlaylistItem> {
+    let mut entries = Vec::new();
+    find_all(r, "guideEntryRenderer", &mut entries);
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for entry in entries {
+        let Some(browse_id) = entry
+            .pointer("/navigationEndpoint/browseEndpoint/browseId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+        else {
+            continue;
+        };
+        let Some(stripped) = browse_id.strip_prefix("VL").filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        if stripped == "WL" || stripped == "LL" {
+            continue;
+        }
+        let title = opt_text(entry.get("formattedTitle"))
+            .or_else(|| {
+                entry
+                    .pointer("/accessibility/accessibilityData/label")
+                    .and_then(Value::as_str)
+                    .map(|s| s.trim().to_string())
+            })
+            .unwrap_or_default();
+        let thumbnail = entry.get("thumbnail").and_then(best_thumb);
+        let id = stripped.to_string();
+        if seen.insert(id.clone()) {
+            out.push(PlaylistItem {
+                id,
+                title,
+                thumbnail,
+                ..Default::default()
+            });
+        }
+    }
+    out
+}
+
+pub(crate) fn partition_remote_playlists(
+    browsed: Vec<PlaylistItem>,
+    memberships: Option<Vec<(String, String, bool)>>,
+) -> RemotePlaylistsSnapshot {
+    let mut out = RemotePlaylistsSnapshot::default();
+    let mut seen = HashSet::new();
+
+    match memberships {
+        Some(mems) => {
+            let mut owned_ids = HashSet::new();
+            let mut mem_entries = Vec::new();
+            for (raw_id, title, _) in mems {
+                let id = normalize_playlist_id(&raw_id);
+                if id.is_empty() || id == "WL" || id == "LL" {
+                    continue;
+                }
+                if owned_ids.insert(id.clone()) {
+                    mem_entries.push((id, title));
+                }
+            }
+
+            let mut seen_owned = HashSet::new();
+            for mut pl in browsed {
+                pl.id = normalize_playlist_id(&pl.id);
+                if pl.id.is_empty() || pl.id == "WL" || pl.id == "LL" || !seen.insert(pl.id.clone()) {
+                    continue;
+                }
+                if owned_ids.contains(&pl.id) {
+                    seen_owned.insert(pl.id.clone());
+                    out.owned.push(pl);
+                } else {
+                    out.saved.push(pl);
+                }
+            }
+
+            for (id, title) in mem_entries {
+                if seen_owned.insert(id.clone()) {
+                    out.owned.push(PlaylistItem {
+                        id,
+                        title,
+                        ..Default::default()
+                    });
+                }
+            }
+        }
+        None => {
+            for mut pl in browsed {
+                pl.id = normalize_playlist_id(&pl.id);
+                if pl.id.is_empty() || pl.id == "WL" || pl.id == "LL" || !seen.insert(pl.id.clone()) {
+                    continue;
+                }
+                if pl.id.starts_with("PL") {
+                    out.owned.push(pl);
+                } else {
+                    out.saved.push(pl);
+                }
+            }
+        }
+    }
+
+    out
+}
+
 fn collect_playlists(r: &Value) -> Vec<PlaylistItem> {
     let mut out = Vec::new();
     let mut seen = HashSet::new();
 
     for item in collect_items(r).items {
-        if let Item::Playlist(pl) = item
-            && !pl.id.is_empty()
-            && seen.insert(pl.id.clone())
-        {
-            out.push(pl);
+        if let Item::Playlist(mut pl) = item {
+            pl.id = normalize_playlist_id(&pl.id);
+            if !pl.id.is_empty() && seen.insert(pl.id.clone()) {
+                out.push(pl);
+            }
         }
     }
 
@@ -2610,10 +2806,12 @@ fn collect_playlists(r: &Value) -> Vec<PlaylistItem> {
                 .pointer("/onSelectCommand/watchPlaylistEndpoint/playlistId")
                 .or_else(|| t.pointer("/onSelectCommand/watchEndpoint/playlistId"))
                 .and_then(Value::as_str)
-            && seen.insert(pid.to_string())
+                .map(normalize_playlist_id)
+                .filter(|p| !p.is_empty())
+            && seen.insert(pid.clone())
         {
             out.push(PlaylistItem {
-                id: pid.to_string(),
+                id: pid,
                 title: video.title,
                 thumbnail: Some(video.thumbnail),
                 channel_name: (!video.channel_name.is_empty()).then_some(video.channel_name),
@@ -2630,7 +2828,10 @@ fn parse_playlist_tile(t: &Value) -> Option<PlaylistItem> {
     if crate::json::is_ad(t) {
         return None;
     }
-    let id = t.get("contentId").and_then(Value::as_str)?.to_string();
+    let id = normalize_playlist_id(t.get("contentId").and_then(Value::as_str)?);
+    if id.is_empty() {
+        return None;
+    }
     let md = t.pointer("/metadata/tileMetadataRenderer");
     let title = md
         .and_then(|m| opt_text(m.get("title")))
@@ -5068,5 +5269,73 @@ youtube.com\tFALSE\t/\tTRUE\t1800000000\tSID\tsid_val
             "metadata": { "tileMetadataRenderer": { "title": { "simpleText": "Promo" } } }
         });
         assert!(parse_playlist_tile(&ad_tile).is_none());
+    }
+
+    #[test]
+    fn parse_guide_and_partition_remote_playlists_work() {
+        assert_eq!(normalize_playlist_id(" VLPL123 "), "PL123");
+        assert_eq!(normalize_playlist_id("OLAK5uy_abc"), "OLAK5uy_abc");
+
+        let guide = json!({
+            "items": [
+                {
+                    "guideEntryRenderer": {
+                        "formattedTitle": { "simpleText": "Watch later" },
+                        "navigationEndpoint": { "browseEndpoint": { "browseId": "VLWL" } }
+                    }
+                },
+                {
+                    "guideEntryRenderer": {
+                        "formattedTitle": { "simpleText": "Liked videos" },
+                        "navigationEndpoint": { "browseEndpoint": { "browseId": "VLLL" } }
+                    }
+                },
+                {
+                    "guideEntryRenderer": {
+                        "formattedTitle": { "simpleText": "Chill Mix" },
+                        "navigationEndpoint": { "browseEndpoint": { "browseId": "VLPLChill1" } }
+                    }
+                }
+            ]
+        });
+        let guide_pls = parse_guide_playlists(&guide);
+        assert_eq!(guide_pls.len(), 1);
+        assert_eq!(guide_pls[0].id, "PLChill1");
+        assert_eq!(guide_pls[0].title, "Chill Mix");
+
+        let browsed = vec![
+            PlaylistItem {
+                id: "VLPLChill1".into(),
+                title: "Chill Mix".into(),
+                thumbnail: Some("https://img.example/1.jpg".into()),
+                ..Default::default()
+            },
+            PlaylistItem {
+                id: "PLThirdParty".into(),
+                title: "Saved Album Mix".into(),
+                ..Default::default()
+            },
+            PlaylistItem {
+                id: "WL".into(),
+                title: "Watch later".into(),
+                ..Default::default()
+            },
+        ];
+        let mems = Some(vec![
+            ("WL".to_string(), "Watch later".to_string(), false),
+            ("PLChill1".to_string(), "Chill Mix".to_string(), false),
+            ("PLNewEmpty".to_string(), "New Empty".to_string(), false),
+        ]);
+        let snap = partition_remote_playlists(browsed.clone(), mems);
+        assert_eq!(snap.owned.len(), 2);
+        assert_eq!(snap.owned[0].id, "PLChill1");
+        assert_eq!(snap.owned[0].thumbnail.as_deref(), Some("https://img.example/1.jpg"));
+        assert_eq!(snap.owned[1].id, "PLNewEmpty");
+        assert_eq!(snap.saved.len(), 1);
+        assert_eq!(snap.saved[0].id, "PLThirdParty");
+
+        let tv_only_snap = partition_remote_playlists(browsed, None);
+        assert_eq!(tv_only_snap.owned.len(), 2);
+        assert!(tv_only_snap.saved.is_empty());
     }
 }

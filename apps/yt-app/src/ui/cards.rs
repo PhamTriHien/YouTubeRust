@@ -52,7 +52,7 @@ pub fn VideoCard(
     on_channel: EventHandler<String>,
 ) -> Element {
     let ctx = use_context::<AppContext>();
-    let nav = use_context::<NavState>();
+    let mut nav = use_context::<NavState>();
     let auth = use_context::<AuthState>();
     let mut player = use_context::<PlayerState>();
     let settings = nav.settings.read().clone();
@@ -145,6 +145,7 @@ pub fn VideoCard(
     });
 
     let _ = pl_ver();
+    let _ = (nav.playlists_ver)();
     let has_web = *auth.has_web.read();
     let local_playlists = ctx.store.playlists();
     let local_wl_id = local_playlists
@@ -523,6 +524,7 @@ pub fn VideoCard(
                                                         } else {
                                                             store.playlist_add(pid, &v_add);
                                                         }
+                                                        menu_feedback.set(None);
                                                         if let Some(yt_pid) = yt_pid_opt.clone()
                                                             && *auth.has_web.peek()
                                                         {
@@ -530,16 +532,23 @@ pub fn VideoCard(
                                                             let vid_id = v_add.id.clone();
                                                             spawn(async move {
                                                                 if contains {
-                                                                    if let Ok(Some(svid)) = yt.playlist_find_set_video_id(&yt_pid, &vid_id).await {
-                                                                        let _ = yt.playlist_remove_videos(&yt_pid, &[svid.as_str()]).await;
+                                                                    match yt.playlist_find_set_video_id(&yt_pid, &vid_id).await {
+                                                                        Ok(Some(svid)) => {
+                                                                            if let Err(e) = yt.playlist_remove_videos(&yt_pid, &[svid.as_str()]).await {
+                                                                                menu_feedback.set(Some(e.to_string()));
+                                                                            }
+                                                                        }
+                                                                        Ok(None) => {}
+                                                                        Err(e) => menu_feedback.set(Some(e.to_string())),
                                                                     }
-                                                                } else {
-                                                                    let _ = yt.playlist_add_videos(&yt_pid, &[vid_id.as_str()]).await;
+                                                                } else if let Err(e) = yt.playlist_add_videos(&yt_pid, &[vid_id.as_str()]).await {
+                                                                    menu_feedback.set(Some(e.to_string()));
                                                                 }
                                                             });
                                                         }
                                                         let n = *pl_ver.peek() + 1;
                                                         pl_ver.set(n);
+                                                        nav.bump_playlists();
                                                     },
                                                     span { style: "overflow: hidden; text-overflow: ellipsis; white-space: nowrap;", "{pname}" }
                                                     if contains {

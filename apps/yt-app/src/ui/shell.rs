@@ -1169,6 +1169,23 @@ pub fn TopBar() -> Element {
                                                                     {
                                                                         auth.unseen_notifs.set(cnt);
                                                                     }
+                                                                    {
+                                                                        let yt_pl = yt.clone();
+                                                                        let store_pl = store.clone();
+                                                                        let mut nav_pl = nav;
+                                                                        spawn(async move {
+                                                                            if crate::playlist_sync::sync_playlists_with_cloud(
+                                                                                &yt_pl,
+                                                                                &store_pl,
+                                                                                false,
+                                                                            )
+                                                                            .await
+                                                                            .is_ok()
+                                                                            {
+                                                                                nav_pl.bump_playlists();
+                                                                            }
+                                                                        });
+                                                                    }
                                                                     show_account_menu.set(false);
                                                                 }
                                                                 Err(e) => {
@@ -1231,14 +1248,17 @@ pub fn TopBar() -> Element {
                                         let yt = yt.clone();
                                         let store = store.clone();
                                         spawn(async move {
-                                            let (subs_res, hist_res, search_res) = futures_util::join!(
+                                            let push_pl = yt.has_web_auth();
+                                            let (subs_res, hist_res, search_res, pl_res) = futures_util::join!(
                                                 yt.subscribed_channels(),
                                                 yt.remote_history(),
                                                 yt.remote_search_history(),
+                                                crate::playlist_sync::sync_playlists_with_cloud(&yt, &store, push_pl),
                                             );
                                             let mut added_subs = 0usize;
                                             let mut added_hist = 0usize;
                                             let mut added_search = 0usize;
+                                            let mut synced_pls = 0usize;
                                             let mut errors = Vec::new();
 
                                             match subs_res {
@@ -1269,8 +1289,15 @@ pub fn TopBar() -> Element {
                                                 }
                                                 Err(e) => errors.push(e.to_string()),
                                             }
+                                            match pl_res {
+                                                Ok(report) => {
+                                                    synced_pls = report.pulled_playlists
+                                                        + report.pushed_playlists;
+                                                }
+                                                Err(e) => errors.push(e),
+                                            }
 
-                                            if errors.len() == 3 {
+                                            if errors.len() == 4 {
                                                 auth.sync_status.set(None);
                                                 account_error.set(Some(
                                                     errors.into_iter().next().unwrap_or_else(|| "Sync failed".into()),
@@ -1282,15 +1309,20 @@ pub fn TopBar() -> Element {
                                                         errors.join("; ")
                                                     )));
                                                 }
-                                                let summary = if added_search > 0 {
-                                                    format!(
-                                                        "Synced +{added_subs} subs, +{added_hist} history, +{added_search} searches"
-                                                    )
-                                                } else {
-                                                    format!("Synced +{added_subs} subs, +{added_hist} history")
-                                                };
+                                                let mut parts = vec![
+                                                    format!("+{added_subs} subs"),
+                                                    format!("+{added_hist} history"),
+                                                ];
+                                                if added_search > 0 {
+                                                    parts.push(format!("+{added_search} searches"));
+                                                }
+                                                if synced_pls > 0 {
+                                                    parts.push(format!("+{synced_pls} playlists"));
+                                                }
+                                                let summary = format!("Synced {}", parts.join(", "));
                                                 auth.sync_status.set(Some(summary));
                                                 nav.bump_subs();
+                                                nav.bump_playlists();
                                                 let next_ver = *auth.version.peek() + 1;
                                                 auth.version.set(next_ver);
                                             }
@@ -1455,6 +1487,7 @@ pub fn Sidebar() -> Element {
     let cur = nav.current();
     let _auth_ver = (auth.version)();
     let _subs_ver = (nav.subs_ver)();
+    let _pl_ver = (nav.playlists_ver)();
     let signed_in = (auth.signed_in)();
     let has_web = (auth.has_web)();
     let collapsed = (nav.sidebar_collapsed)();
