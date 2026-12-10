@@ -6575,7 +6575,7 @@ dependencies = [
 
 [[package]]
 name = "yt-app"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "base64 0.23.1",
  "chrono",
@@ -6598,7 +6598,7 @@ dependencies = [
 
 [[package]]
 name = "yt-core"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "base64 0.23.1",
  "chrono",
@@ -6619,7 +6619,7 @@ dependencies = [
 
 [[package]]
 name = "yt-proxy"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "bytes",
  "futures-util",
@@ -6634,7 +6634,7 @@ dependencies = [
 
 [[package]]
 name = "yt-services"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "chrono",
  "parking_lot",
@@ -6651,7 +6651,7 @@ dependencies = [
 
 [[package]]
 name = "yt-store"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "chrono",
  "dirs 7.0.0",
