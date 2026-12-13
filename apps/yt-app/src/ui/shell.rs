@@ -185,10 +185,7 @@ fn navigate_resolved(nav: &mut NavState, resolved: ResolvedUrl) {
             start_secs: start_secs.map(|s| s as f64),
         }),
         ResolvedUrl::Channel(channel_id) => nav.navigate(Route::Channel { channel_id }),
-        ResolvedUrl::Playlist(playlist_id) => nav.navigate(Route::Playlist {
-            playlist_id,
-            is_local: false,
-        }),
+        ResolvedUrl::Playlist(playlist_id) => nav.navigate(Route::Playlist { playlist_id }),
     }
 }
 
@@ -917,7 +914,6 @@ pub fn TopBar() -> Element {
                                                     Some(NotificationTarget::Playlist(pid)) => {
                                                         nav.navigate(Route::Playlist {
                                                             playlist_id: pid,
-                                                            is_local: false,
                                                         });
                                                     }
                                                     Some(NotificationTarget::Url(url)) => {
@@ -1254,6 +1250,7 @@ pub fn TopBar() -> Element {
                                                                     yt.clear_stream_cache();
                                                                     store.clear_caches();
                                                                     auth.unseen_notifs.set(0);
+                                                                    auth.clear_cloud_playlists();
                                                                     auth.refresh_from_client(&yt, &store);
                                                                     nav.bump_subs();
                                                                     if yt.has_web_auth()
@@ -1263,13 +1260,11 @@ pub fn TopBar() -> Element {
                                                                     }
                                                                     {
                                                                         let yt_pl = yt.clone();
-                                                                        let store_pl = store.clone();
                                                                         let mut nav_pl = nav;
                                                                         spawn(async move {
-                                                                            if crate::playlist_sync::sync_playlists_with_cloud(
+                                                                            if crate::playlist_sync::refresh_cloud_playlists(
                                                                                 &yt_pl,
-                                                                                &store_pl,
-                                                                                false,
+                                                                                auth,
                                                                             )
                                                                             .await
                                                                             .is_ok()
@@ -1340,12 +1335,11 @@ pub fn TopBar() -> Element {
                                         let yt = yt.clone();
                                         let store = store.clone();
                                         spawn(async move {
-                                            let push_pl = yt.has_web_auth();
                                             let (subs_res, hist_res, search_res, pl_res) = futures_util::join!(
                                                 yt.subscribed_channels(),
                                                 yt.remote_history(),
                                                 yt.remote_search_history(),
-                                                crate::playlist_sync::sync_playlists_with_cloud(&yt, &store, push_pl),
+                                                crate::playlist_sync::refresh_cloud_playlists(&yt, auth),
                                             );
                                             let mut added_subs = 0usize;
                                             let mut added_hist = 0usize;
@@ -1382,9 +1376,8 @@ pub fn TopBar() -> Element {
                                                 Err(e) => errors.push(e.to_string()),
                                             }
                                             match pl_res {
-                                                Ok(report) => {
-                                                    synced_pls = report.pulled_playlists
-                                                        + report.pushed_playlists;
+                                                Ok(snap) => {
+                                                    synced_pls = snap.owned.len() + snap.saved.len();
                                                 }
                                                 Err(e) => errors.push(e),
                                             }
@@ -1627,9 +1620,6 @@ pub fn Sidebar() -> Element {
     let cur = nav.current();
     let _auth_ver = (auth.version)();
     let _subs_ver = (nav.subs_ver)();
-    let _pl_ver = (nav.playlists_ver)();
-    let signed_in = (auth.signed_in)();
-    let has_web = (auth.has_web)();
     let collapsed = (nav.sidebar_collapsed)();
     let ui_lang = nav.settings.read().ui_language.clone();
 
@@ -1641,44 +1631,8 @@ pub fn Sidebar() -> Element {
         all_subs.into_iter().take(12).collect()
     };
 
-    let local_playlists = ctx.store.playlists();
-    let local_wl_id = local_playlists
-        .iter()
-        .find(|p| p.name.eq_ignore_ascii_case("Watch later"))
-        .map(|p| p.id.to_string());
-    let local_fav_id = local_playlists
-        .iter()
-        .find(|p| p.protected && p.name == "Favorites")
-        .or_else(|| {
-            local_playlists
-                .iter()
-                .find(|p| p.name.eq_ignore_ascii_case("Favorites"))
-        })
-        .map(|p| p.id.to_string());
-
-    let (wl_target_id, wl_is_local) = if has_web {
-        (Some("WL".to_string()), false)
-    } else {
-        (local_wl_id, true)
-    };
-    let (liked_target_id, liked_is_local) = if signed_in {
-        (Some("LL".to_string()), false)
-    } else {
-        (local_fav_id, true)
-    };
-
-    let wl_active = wl_target_id.as_ref().is_some_and(|id| {
-        matches!(
-            &cur,
-            Route::Playlist { playlist_id, is_local } if playlist_id == id && *is_local == wl_is_local
-        )
-    });
-    let liked_active = liked_target_id.as_ref().is_some_and(|id| {
-        matches!(
-            &cur,
-            Route::Playlist { playlist_id, is_local } if playlist_id == id && *is_local == liked_is_local
-        )
-    });
+    let wl_active = matches!(&cur, Route::Playlist { playlist_id } if playlist_id == "WL");
+    let liked_active = matches!(&cur, Route::Playlist { playlist_id } if playlist_id == "LL");
 
     rsx! {
         aside { class: if collapsed { "sidebar collapsed" } else { "sidebar" },
@@ -1728,39 +1682,23 @@ pub fn Sidebar() -> Element {
                 IconPlaylists {}
                 span { {crate::i18n::tr(&ui_lang, "Playlists")} }
             }
-            if let Some(wl_id) = wl_target_id {
-                button {
-                    class: if wl_active { "nav-item active" } else { "nav-item" },
-                    title: crate::i18n::tr(&ui_lang, "Watch Later"),
-                    onclick: move |_| nav.navigate(Route::Playlist {
-                        playlist_id: wl_id.clone(),
-                        is_local: wl_is_local,
-                    }),
-                    IconWatchLater {}
-                    span { {crate::i18n::tr(&ui_lang, "Watch Later")} }
-                }
+            button {
+                class: if wl_active { "nav-item active" } else { "nav-item" },
+                title: crate::i18n::tr(&ui_lang, "Watch Later"),
+                onclick: move |_| nav.navigate(Route::Playlist {
+                    playlist_id: "WL".into(),
+                }),
+                IconWatchLater {}
+                span { {crate::i18n::tr(&ui_lang, "Watch Later")} }
             }
-            if let Some(liked_id) = liked_target_id {
-                button {
-                    class: if liked_active { "nav-item active" } else { "nav-item" },
-                    title: if signed_in {
-                        crate::i18n::tr(&ui_lang, "Liked Videos")
-                    } else {
-                        crate::i18n::tr(&ui_lang, "Favorites")
-                    },
-                    onclick: move |_| nav.navigate(Route::Playlist {
-                        playlist_id: liked_id.clone(),
-                        is_local: liked_is_local,
-                    }),
-                    IconLiked {}
-                    span {
-                        if signed_in {
-                            {crate::i18n::tr(&ui_lang, "Liked Videos")}
-                        } else {
-                            {crate::i18n::tr(&ui_lang, "Favorites")}
-                        }
-                    }
-                }
+            button {
+                class: if liked_active { "nav-item active" } else { "nav-item" },
+                title: crate::i18n::tr(&ui_lang, "Liked Videos"),
+                onclick: move |_| nav.navigate(Route::Playlist {
+                    playlist_id: "LL".into(),
+                }),
+                IconLiked {}
+                span { {crate::i18n::tr(&ui_lang, "Liked Videos")} }
             }
             button {
                 class: if matches!(cur, Route::Studio { .. }) { "nav-item active" } else { "nav-item" },

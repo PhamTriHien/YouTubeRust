@@ -20,19 +20,21 @@ pub fn QueueDrawer() -> Element {
 #[component]
 fn QueueDrawerPanel() -> Element {
     let ctx = use_context::<AppContext>();
-    let auth = use_context::<AuthState>();
+    let mut auth = use_context::<AuthState>();
     let mut player = use_context::<PlayerState>();
     let mut nav = use_context::<NavState>();
 
     let mut saving_pl = use_signal(|| false);
+    let mut creating = use_signal(|| false);
     let mut pl_name = use_signal(String::new);
-    let mut save_to_yt = use_signal(|| *auth.has_web.peek());
+    let mut pl_privacy = use_signal(|| PlaylistPrivacy::Private);
     let mut saved_msg = use_signal(|| None::<(u64, String)>);
     let mut msg_seq = use_signal(|| 0u64);
     let mut drag_src = use_signal(|| None::<usize>);
     let mut drag_over = use_signal(|| None::<usize>);
 
     let ui_lang = nav.settings.read().ui_language.clone();
+    let has_web = *auth.has_web.read();
     let items = player.queue.read().clone();
     let q_len = items.len();
     let active_vid = player.active_video_id();
@@ -266,132 +268,145 @@ fn QueueDrawerPanel() -> Element {
 
                 div {
                     style: "padding: 10px 14px; border-top: 1px solid var(--border); display: flex; flex-direction: column; gap: 8px;",
-                    if saving_pl() {
+                    if saving_pl() && has_web {
                         form {
                             style: "display: flex; flex-direction: column; gap: 6px;",
                             onsubmit: {
-                                let store = ctx.store.clone();
                                 let yt = ctx.yt.clone();
                                 let lang_submit = ui_lang.clone();
                                 move |e: FormEvent| {
                                     e.prevent_default();
+                                    if *creating.peek() || !*auth.has_web.peek() {
+                                        return;
+                                    }
                                     let trimmed = pl_name.peek().trim().to_string();
                                     let name = if trimmed.is_empty() {
                                         tr(&lang_submit, "Saved Queue").to_string()
                                     } else {
                                         trimmed
                                     };
-                                    let also_yt = *save_to_yt.peek() && *auth.has_web.peek();
+                                    let privacy = *pl_privacy.peek();
                                     let q_items = player.queue.peek().clone();
-                                    if !q_items.is_empty() {
-                                        if also_yt {
-                                            let yt = yt.clone();
-                                            let store = store.clone();
-                                            let title = name.clone();
-                                            let item_count = q_items.len();
-                                            let lang_yt = lang_submit.clone();
-                                            let mut nav_q = nav;
-                                            spawn(async move {
-                                                let (pid, yt_pid_opt, err_opt) =
-                                                    crate::playlist_sync::create_playlist_synced(
-                                                        &yt,
-                                                        &store,
-                                                        &title,
-                                                        PlaylistPrivacy::Private,
-                                                        &q_items,
-                                                        true,
-                                                    )
-                                                    .await;
-                                                nav_q.bump_playlists();
-                                                let text = match (pid > 0, yt_pid_opt.is_some(), err_opt) {
-                                                    (true, true, None) => format!(
-                                                        "{} & {} ({item_count}) — \"{title}\"",
-                                                        tr(&lang_yt, "Saved locally"),
-                                                        tr(&lang_yt, "Saved to YouTube"),
-                                                    ),
-                                                    (true, _, Some(err)) => format!(
-                                                        "{}: {err}",
-                                                        tr(&lang_yt, "Saved locally")
-                                                    ),
-                                                    (_, _, Some(err)) => format!(
-                                                        "{}: {err}",
-                                                        tr(&lang_yt, "Failed to save playlist")
-                                                    ),
-                                                    _ => tr(&lang_yt, "Saved").to_string(),
-                                                };
-                                                let seq = *msg_seq.peek() + 1;
-                                                msg_seq.set(seq);
-                                                saved_msg.set(Some((seq, text)));
-                                                tokio::time::sleep(Duration::from_secs(4)).await;
-                                                if saved_msg.peek().as_ref().is_some_and(|(s, _)| *s == seq) {
-                                                    saved_msg.set(None);
-                                                }
-                                            });
-                                        } else {
-                                            let pid = store.playlist_create(&name);
-                                            if pid > 0 {
-                                                for v in &q_items {
-                                                    store.playlist_add(pid, v);
-                                                }
-                                            }
-                                            nav.bump_playlists();
-                                            let text = if pid > 0 {
-                                                format!("{} ({}) — \"{name}\"", tr(&lang_submit, "Saved"), q_items.len())
-                                            } else {
-                                                tr(&lang_submit, "Failed to save playlist").to_string()
-                                            };
-                                            let seq = *msg_seq.peek() + 1;
-                                            msg_seq.set(seq);
-                                            saved_msg.set(Some((seq, text)));
-                                            spawn(async move {
-                                                tokio::time::sleep(Duration::from_secs(4)).await;
-                                                if saved_msg.peek().as_ref().is_some_and(|(s, _)| *s == seq) {
-                                                    saved_msg.set(None);
-                                                }
-                                            });
-                                        }
+                                    if q_items.is_empty() {
+                                        return;
                                     }
-                                    pl_name.set(String::new());
-                                    save_to_yt.set(*auth.has_web.peek());
-                                    saving_pl.set(false);
+                                    let vid_ids: Vec<String> = q_items
+                                        .iter()
+                                        .map(|v| v.id.clone())
+                                        .filter(|id| yt_core::json::is_valid_video_id(id))
+                                        .collect();
+                                    creating.set(true);
+                                    saved_msg.set(None);
+                                    let yt = yt.clone();
+                                    let title = name.clone();
+                                    let lang_yt = lang_submit.clone();
+                                    let mut nav_q = nav;
+                                    spawn(async move {
+                                        let count = vid_ids.len();
+                                        let res = {
+                                            let id_refs: Vec<&str> =
+                                                vid_ids.iter().map(String::as_str).collect();
+                                            yt.playlist_create(&title, privacy, &id_refs).await
+                                        };
+                                        let text = match res {
+                                            Ok(_new_pid) => {
+                                                let _ = crate::playlist_sync::refresh_cloud_playlists(
+                                                    &yt,
+                                                    auth,
+                                                )
+                                                .await;
+                                                nav_q.bump_playlists();
+                                                pl_name.set(String::new());
+                                                pl_privacy.set(PlaylistPrivacy::Private);
+                                                saving_pl.set(false);
+                                                format!(
+                                                    "{} ({}) — \"{}\"",
+                                                    tr(&lang_yt, "Saved to YouTube"),
+                                                    count,
+                                                    title
+                                                )
+                                            }
+                                            Err(e) => {
+                                                saving_pl.set(false);
+                                                format!(
+                                                    "{}: {e}",
+                                                    tr(&lang_yt, "Failed to save playlist")
+                                                )
+                                            }
+                                        };
+                                        creating.set(false);
+                                        let seq = *msg_seq.peek() + 1;
+                                        msg_seq.set(seq);
+                                        saved_msg.set(Some((seq, text)));
+                                        tokio::time::sleep(Duration::from_secs(4)).await;
+                                        if saved_msg.peek().as_ref().is_some_and(|(s, _)| *s == seq) {
+                                            saved_msg.set(None);
+                                        }
+                                    });
                                 }
                             },
-                            div { class: "row-gap", style: "gap: 6px; flex-wrap: nowrap;",
-                                input {
-                                    class: "text-input",
-                                    style: "min-width: 0; flex: 1; padding: 5px 8px; font-size: 12.5px;",
-                                    placeholder: tr(&ui_lang, "New playlist name"),
-                                    value: "{pl_name()}",
-                                    oninput: move |e| pl_name.set(e.value()),
-                                }
-                                button {
-                                    class: "btn btn-primary",
-                                    r#type: "submit",
-                                    style: "padding: 5px 10px; font-size: 12px;",
-                                    {tr(&ui_lang, "Save")}
-                                }
-                                button {
-                                    class: "btn",
-                                    r#type: "button",
-                                    style: "padding: 5px 9px; font-size: 12px;",
-                                    onclick: move |_| {
-                                        saving_pl.set(false);
-                                        pl_name.set(String::new());
-                                        save_to_yt.set(*auth.has_web.peek());
-                                    },
-                                    {tr(&ui_lang, "Cancel")}
-                                }
+                            input {
+                                class: "text-input",
+                                style: "min-width: 0; padding: 5px 8px; font-size: 12.5px;",
+                                placeholder: tr(&ui_lang, "New playlist name"),
+                                disabled: creating(),
+                                value: "{pl_name()}",
+                                oninput: move |e| pl_name.set(e.value()),
                             }
-                            if *auth.has_web.read() {
-                                label {
-                                    class: "card-sub",
-                                    style: "display: inline-flex; align-items: center; gap: 6px; font-size: 12px; cursor: pointer;",
-                                    input {
-                                        r#type: "checkbox",
-                                        checked: save_to_yt(),
-                                        onchange: move |e| save_to_yt.set(e.checked()),
+                            div { class: "row-gap", style: "gap: 6px; justify-content: space-between;",
+                                select {
+                                    class: "select-ctrl",
+                                    style: "padding: 5px 8px; font-size: 12px;",
+                                    disabled: creating(),
+                                    value: match pl_privacy() {
+                                        PlaylistPrivacy::Public => "public",
+                                        PlaylistPrivacy::Unlisted => "unlisted",
+                                        PlaylistPrivacy::Private => "private",
+                                    },
+                                    onchange: move |e| {
+                                        let p = match e.value().as_str() {
+                                            "public" => PlaylistPrivacy::Public,
+                                            "unlisted" => PlaylistPrivacy::Unlisted,
+                                            _ => PlaylistPrivacy::Private,
+                                        };
+                                        pl_privacy.set(p);
+                                    },
+                                    option {
+                                        value: "private",
+                                        selected: pl_privacy() == PlaylistPrivacy::Private,
+                                        {tr(&ui_lang, "Private")}
                                     }
-                                    {tr(&ui_lang, "Save to YouTube")}
+                                    option {
+                                        value: "unlisted",
+                                        selected: pl_privacy() == PlaylistPrivacy::Unlisted,
+                                        {tr(&ui_lang, "Unlisted")}
+                                    }
+                                    option {
+                                        value: "public",
+                                        selected: pl_privacy() == PlaylistPrivacy::Public,
+                                        {tr(&ui_lang, "Public")}
+                                    }
+                                }
+                                div { class: "row-gap", style: "gap: 6px;",
+                                    button {
+                                        class: "btn btn-primary",
+                                        r#type: "submit",
+                                        style: "padding: 5px 10px; font-size: 12px;",
+                                        disabled: creating(),
+                                        {if creating() { tr(&ui_lang, "Creating...") } else { tr(&ui_lang, "Save") }}
+                                    }
+                                    button {
+                                        class: "btn",
+                                        r#type: "button",
+                                        style: "padding: 5px 9px; font-size: 12px;",
+                                        disabled: creating(),
+                                        onclick: move |_| {
+                                            saving_pl.set(false);
+                                            pl_name.set(String::new());
+                                            pl_privacy.set(PlaylistPrivacy::Private);
+                                        },
+                                        {tr(&ui_lang, "Cancel")}
+                                    }
                                 }
                             }
                         }
@@ -401,8 +416,16 @@ fn QueueDrawerPanel() -> Element {
                                 class: "btn",
                                 r#type: "button",
                                 style: "padding: 5px 10px; font-size: 12px;",
-                                disabled: q_len == 0,
+                                disabled: q_len == 0 || creating(),
                                 onclick: move |_| {
+                                    if !*auth.has_web.peek() {
+                                        if *auth.signed_in.peek() {
+                                            auth.open_connect_method();
+                                        } else {
+                                            auth.open_add_account();
+                                        }
+                                        return;
+                                    }
                                     saved_msg.set(None);
                                     saving_pl.set(true);
                                 },
@@ -411,6 +434,7 @@ fn QueueDrawerPanel() -> Element {
                             if let Some((_, ref msg)) = saved_msg() {
                                 span {
                                     style: "font-size: 12px; color: var(--text-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap;",
+                                    title: "{msg}",
                                     "{msg}"
                                 }
                             }

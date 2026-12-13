@@ -528,9 +528,10 @@ impl YtClient {
     }
 
     pub async fn playlist(&self, playlist_id: &str) -> Result<PlaylistPage> {
-        let browse_res = self.browse(&format!("VL{playlist_id}"), None).await;
+        let clean_id = crate::auth::normalize_playlist_id(playlist_id);
+        let browse_res = self.browse(&format!("VL{clean_id}"), None).await;
         let mut info = PlaylistItem {
-            id: playlist_id.to_string(),
+            id: clean_id.clone(),
             ..Default::default()
         };
         let mut description = None;
@@ -596,7 +597,7 @@ impl YtClient {
                 description = s(r, "/metadata/playlistMetadataRenderer/description");
             }
             privacy = parse_playlist_privacy(r);
-            is_editable = is_playlist_editable(playlist_id, r, self.has_web_auth());
+            is_editable = is_playlist_editable(&clean_id, r, self.has_web_auth());
             videos = page
                 .items
                 .into_iter()
@@ -609,9 +610,9 @@ impl YtClient {
         }
 
         if videos.is_empty()
-            && playlist_id.starts_with("RD")
+            && clean_id.starts_with("RD")
             && let Ok(r_next) = self
-                .call_web_or_tv_prefer_auth("next", json!({ "playlistId": playlist_id }))
+                .call_web_or_tv_prefer_auth("next", json!({ "playlistId": clean_id }))
                 .await
             && let Some(wp) = parse_watch_next("", &r_next).playlist
             && !wp.items.is_empty()

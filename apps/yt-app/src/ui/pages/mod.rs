@@ -87,17 +87,13 @@ pub fn RouteView() -> Element {
                 }
             }
         }
-        Route::Playlist {
-            playlist_id,
-            is_local,
-        } => {
-            let route_key = format!("pl-{playlist_id}-{is_local}");
+        Route::Playlist { playlist_id } => {
+            let route_key = format!("pl-{playlist_id}");
             rsx! {
                 for k in std::iter::once(route_key) {
                     playlist::PlaylistPage {
                         key: "{k}",
                         playlist_id: playlist_id.clone(),
-                        is_local,
                     }
                 }
             }
@@ -489,10 +485,7 @@ fn navigate_resolved_url(nav: &mut NavState, resolved: ResolvedUrl) {
             nav.navigate(Route::Channel { channel_id });
         }
         ResolvedUrl::Playlist(playlist_id) => {
-            nav.navigate(Route::Playlist {
-                playlist_id,
-                is_local: false,
-            });
+            nav.navigate(Route::Playlist { playlist_id });
         }
     }
 }

@@ -13,88 +13,37 @@ fn format_video_count(n: usize) -> String {
     }
 }
 
-fn normalize_playlist_title(name: &str, is_protected: bool) -> String {
-    if is_protected && name.eq_ignore_ascii_case("Watch later") {
-        "Watch Later".to_string()
-    } else {
-        name.to_string()
-    }
-}
-
-fn sync_local_playlist_move(
-    yt: yt_core::YtClient,
-    yt_pid: String,
-    mv_id: String,
-    pred_vid: Option<String>,
-    mut action_msg: Signal<Option<(bool, String)>>,
-) {
-    action_msg.set(None);
-    spawn(async move {
-        match yt.playlist_find_set_video_id(&yt_pid, &mv_id).await {
-            Ok(Some(svid)) => {
-                let pred_svid = match pred_vid {
-                    Some(pvid) => match yt.playlist_find_set_video_id(&yt_pid, &pvid).await {
-                        Ok(Some(ps)) => Some(ps),
-                        Ok(None) => return,
-                        Err(e) => {
-                            action_msg.set(Some((true, e.to_string())));
-                            return;
-                        }
-                    },
-                    None => None,
-                };
-                if let Err(e) = yt
-                    .playlist_move_video(&yt_pid, &svid, pred_svid.as_deref())
-                    .await
-                {
-                    action_msg.set(Some((true, e.to_string())));
-                }
-            }
-            Ok(None) => {}
-            Err(e) => {
-                action_msg.set(Some((true, e.to_string())));
-            }
-        }
-    });
+fn clean_playlist_id(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    trimmed
+        .strip_prefix("VL")
+        .filter(|rest| !rest.is_empty())
+        .unwrap_or(trimmed)
 }
 
 #[component]
-pub fn PlaylistPage(playlist_id: String, is_local: bool) -> Element {
+pub fn PlaylistPage(playlist_id: String) -> Element {
     let ctx = use_context::<AppContext>();
-    let auth = use_context::<AuthState>();
+    let mut auth = use_context::<AuthState>();
     let mut nav = use_context::<NavState>();
     let mut player = use_context::<PlayerState>();
 
-    let local_id = if is_local {
-        playlist_id.parse::<i64>().ok()
-    } else {
-        None
-    };
+    let clean_pid = clean_playlist_id(&playlist_id).to_string();
 
-    let (init_title, init_videos, local_protected, local_yt_id) = if let Some(lid) = local_id {
-        let pls = ctx.store.playlists();
-        let entry = pls.iter().find(|p| p.id == lid);
-        let prot = entry.is_some_and(|p| p.protected);
-        let yt_id = entry.and_then(|p| p.yt_id.clone());
-        let name = entry
-            .map(|p| normalize_playlist_title(&p.name, prot))
-            .unwrap_or_else(|| "Playlist".into());
-        (name, ctx.store.playlist_items(lid), prot, yt_id)
-    } else {
-        (String::new(), Vec::new(), false, None)
-    };
-
-    let mut title = use_signal(|| init_title);
+    let mut title = use_signal(String::new);
     let mut subtitle = use_signal(|| None::<String>);
     let mut playlist_info = use_signal(|| None::<PlaylistItem>);
     let mut remote_editable = use_signal(|| false);
     let mut desc_draft = use_signal(String::new);
     let mut privacy_draft = use_signal(|| None::<PlaylistPrivacy>);
     let mut saving_meta = use_signal(|| false);
+    let mut saving_library = use_signal(|| false);
+    let mut saving_rename = use_signal(|| false);
     let mut reordering_remote = use_signal(|| false);
-    let mut videos = use_signal(|| init_videos);
+    let mut removing_svid = use_signal(|| None::<String>);
+    let mut videos = use_signal(Vec::<VideoItem>::new);
     let mut continuation = use_signal(|| None::<String>);
-    let mut loading = use_signal(|| !is_local);
+    let mut loading = use_signal(|| true);
     let mut loading_more = use_signal(|| false);
     let mut error = use_signal(|| None::<String>);
     let mut load_more_error = use_signal(|| None::<String>);
@@ -108,32 +57,37 @@ pub fn PlaylistPage(playlist_id: String, is_local: bool) -> Element {
         crate::ui::shell::stop_infinite_observer("yt-inf-playlist");
     });
 
-    let mut is_saved = use_signal(|| !is_local && ctx.store.is_playlist_saved(&playlist_id));
-    let mut synced_yt_id = use_signal(|| local_yt_id);
-    let mut syncing_pl = use_signal(|| false);
-    let mut local_sync_key = use_signal(|| None::<String>);
-    let mut last_pl_ver = use_signal(|| *nav.playlists_ver.peek());
     let mut renaming = use_signal(|| false);
     let mut rename_draft = use_signal(String::new);
     let mut confirm_delete = use_signal(|| false);
     let mut deleting = use_signal(|| false);
 
     let ctx_effect = ctx.clone();
-    let pid_effect = playlist_id.clone();
+    let pid_effect = clean_pid.clone();
     use_effect(move || {
-        if is_local {
-            return;
-        }
         let _tick = *reload_tick.read();
         let _auth_ver = *auth.version.read();
+        let has_web_now = *auth.has_web.read();
+        let signed_in_now = *auth.signed_in.read();
         let pid = pid_effect.clone();
-        let yt = ctx_effect.yt.clone();
         let seq = *load_seq.peek() + 1;
         load_seq.set(seq);
-        loading.set(true);
         loading_more.set(false);
         error.set(None);
         load_more_error.set(None);
+        inf_triggered.set(None);
+
+        if (pid == "WL" && !has_web_now) || (pid == "LL" && !signed_in_now) {
+            videos.write().clear();
+            continuation.set(None);
+            playlist_info.set(None);
+            remote_editable.set(false);
+            loading.set(false);
+            return;
+        }
+
+        loading.set(true);
+        let yt = ctx_effect.yt.clone();
         spawn(async move {
             match yt.playlist(&pid).await {
                 Ok(RemotePlaylist {
@@ -145,11 +99,12 @@ pub fn PlaylistPage(playlist_id: String, is_local: bool) -> Element {
                     is_editable,
                 }) => {
                     if *load_seq.peek() == seq {
-                        let norm_title = if pid == "WL" && info.title.eq_ignore_ascii_case("Watch later") {
-                            "Watch Later".to_string()
-                        } else {
-                            info.title.clone()
-                        };
+                        let norm_title =
+                            if pid == "WL" && info.title.eq_ignore_ascii_case("Watch later") {
+                                "Watch Later".to_string()
+                            } else {
+                                info.title.clone()
+                            };
                         title.set(norm_title.clone());
                         rename_draft.set(norm_title);
                         desc_draft.set(description.clone().unwrap_or_default());
@@ -176,68 +131,6 @@ pub fn PlaylistPage(playlist_id: String, is_local: bool) -> Element {
         });
     });
 
-    let ctx_local_sync = ctx.clone();
-    let mut nav_local_sync = nav;
-    use_effect(move || {
-        let Some(lid) = local_id else {
-            return;
-        };
-        let pl_ver = *nav.playlists_ver.read();
-        if pl_ver != *last_pl_ver.peek() {
-            last_pl_ver.set(pl_ver);
-            if let Some(entry) = ctx_local_sync
-                .store
-                .playlists()
-                .into_iter()
-                .find(|p| p.id == lid)
-            {
-                let norm = normalize_playlist_title(&entry.name, entry.protected);
-                title.set(norm);
-                synced_yt_id.set(entry.yt_id);
-                videos.set(ctx_local_sync.store.playlist_items(lid));
-            }
-        }
-        let has_web_now = *auth.has_web.read();
-        let auth_ver = *auth.version.read();
-        if !has_web_now {
-            return;
-        }
-        let Some(yt_pid) = synced_yt_id.peek().clone() else {
-            return;
-        };
-        let sync_key = format!("{lid}:{yt_pid}:{auth_ver}");
-        if local_sync_key.peek().as_deref() == Some(sync_key.as_str()) {
-            return;
-        }
-        local_sync_key.set(Some(sync_key));
-        let yt = ctx_local_sync.yt.clone();
-        let store = ctx_local_sync.store.clone();
-        spawn(async move {
-            syncing_pl.set(true);
-            if crate::playlist_sync::sync_single_local_playlist(
-                &yt,
-                &store,
-                lid,
-                PlaylistPrivacy::Private,
-            )
-            .await
-            .is_ok()
-            {
-                let updated = store.playlist_items(lid);
-                let changed = {
-                    let cur = videos.peek();
-                    updated.len() != cur.len()
-                        || updated.iter().zip(cur.iter()).any(|(a, b)| a.id != b.id)
-                };
-                if changed {
-                    videos.set(updated);
-                    nav_local_sync.bump_playlists();
-                }
-            }
-            syncing_pl.set(false);
-        });
-    });
-
     let run_load_more = {
         let yt = ctx.yt.clone();
         move |token: String| {
@@ -256,18 +149,12 @@ pub fn PlaylistPage(playlist_id: String, is_local: bool) -> Element {
                             let mut existing = videos.write();
                             let mut seen: HashSet<String> = existing
                                 .iter()
-                                .map(|v| {
-                                    v.set_video_id
-                                        .clone()
-                                        .unwrap_or_else(|| v.id.clone())
-                                })
+                                .map(|v| v.set_video_id.clone().unwrap_or_else(|| v.id.clone()))
                                 .collect();
                             for it in page.items {
                                 if let Item::Video(v) = it {
-                                    let key = v
-                                        .set_video_id
-                                        .clone()
-                                        .unwrap_or_else(|| v.id.clone());
+                                    let key =
+                                        v.set_video_id.clone().unwrap_or_else(|| v.id.clone());
                                     if seen.insert(key) {
                                         existing.push(v);
                                     }
@@ -283,17 +170,54 @@ pub fn PlaylistPage(playlist_id: String, is_local: bool) -> Element {
         }
     };
 
+    let move_remote = {
+        let yt = ctx.yt.clone();
+        let pid = clean_pid.clone();
+        move |svid: String, pred: Option<String>, delta: isize| {
+            if *reordering_remote.peek() {
+                return;
+            }
+            reordering_remote.set(true);
+            action_msg.set(None);
+            let yt = yt.clone();
+            let pid = pid.clone();
+            spawn(async move {
+                match yt.playlist_move_video(&pid, &svid, pred.as_deref()).await {
+                    Ok(()) => {
+                        let mut vec = videos.write();
+                        if let Some(pos) = vec
+                            .iter()
+                            .position(|x| x.set_video_id.as_deref() == Some(svid.as_str()))
+                            && let Some(dst) = pos.checked_add_signed(delta)
+                            && dst < vec.len()
+                        {
+                            vec.swap(pos, dst);
+                        }
+                    }
+                    Err(e) => {
+                        action_msg.set(Some((true, e.to_string())));
+                    }
+                }
+                reordering_remote.set(false);
+            });
+        }
+    };
+
     let inf_load_more = run_load_more.clone();
+    let pid_inf = clean_pid.clone();
     use_effect(move || {
         let enabled = nav.settings.read().infinite_scroll;
         let is_loading = loading();
         let is_loading_more = loading_more();
         let has_err = load_more_error().is_some();
         let cont = continuation();
+        let has_web_now = *auth.has_web.read();
+        let signed_in_now = *auth.signed_in.read();
+        let locked = (pid_inf == "WL" && !has_web_now) || (pid_inf == "LL" && !signed_in_now);
         let next_ep = *inf_epoch.peek() + 1;
         inf_epoch.set(next_ep);
 
-        if is_local || !enabled || is_loading || is_loading_more || has_err {
+        if locked || !enabled || is_loading || is_loading_more || has_err {
             crate::ui::shell::stop_infinite_observer("yt-inf-playlist");
             return;
         }
@@ -328,10 +252,58 @@ pub fn PlaylistPage(playlist_id: String, is_local: bool) -> Element {
     let settings_snap = nav.settings.read().clone();
     let ui_lang = settings_snap.ui_language.clone();
     let list = videos.read().clone();
+    let signed_in = *auth.signed_in.read();
     let has_web = *auth.has_web.read();
-    let can_edit_remote = !is_local && has_web && remote_editable();
-    let can_manage_remote = can_edit_remote && playlist_id != "WL" && playlist_id != "LL";
-    let can_rename_local = local_id.is_some() && !local_protected;
+    let wl_locked = clean_pid == "WL" && !has_web;
+    let ll_locked = clean_pid == "LL" && !signed_in;
+    let can_edit_remote = has_web && remote_editable();
+    let can_manage_remote = can_edit_remote && clean_pid != "WL" && clean_pid != "LL";
+    let is_saved = signed_in
+        && auth
+            .cloud_saved_playlists
+            .read()
+            .iter()
+            .any(|p| clean_playlist_id(&p.id) == clean_pid);
+
+    if wl_locked {
+        return rsx! {
+            div { class: "status-box",
+                p { {crate::i18n::tr(&ui_lang, "Watch Later requires Browser or Cookies sign-in")} }
+                button {
+                    class: "btn btn-primary",
+                    style: "margin-top: 10px;",
+                    r#type: "button",
+                    onclick: move |_| {
+                        if signed_in {
+                            auth.open_connect_method();
+                        } else {
+                            auth.open_add_account();
+                        }
+                    },
+                    if signed_in {
+                        {crate::i18n::tr(&ui_lang, "Connect another method")}
+                    } else {
+                        {crate::i18n::tr(&ui_lang, "Sign in")}
+                    }
+                }
+            }
+        };
+    }
+
+    if ll_locked {
+        return rsx! {
+            div { class: "status-box",
+                p { {crate::i18n::tr(&ui_lang, "Sign in to view Liked Videos")} }
+                button {
+                    class: "btn btn-primary",
+                    style: "margin-top: 10px;",
+                    r#type: "button",
+                    onclick: move |_| auth.open_add_account(),
+                    {crate::i18n::tr(&ui_lang, "Sign in")}
+                }
+            }
+        };
+    }
 
     if let Some(err) = error() {
         return rsx! {
@@ -353,6 +325,13 @@ pub fn PlaylistPage(playlist_id: String, is_local: bool) -> Element {
         return rsx! { div { class: "status-box", {crate::i18n::tr(&ui_lang, "Loading...")} } };
     }
 
+    let cur_title = title();
+    let display_title = if clean_pid == "WL" && cur_title.eq_ignore_ascii_case("Watch later") {
+        crate::i18n::tr(&ui_lang, "Watch Later").to_string()
+    } else {
+        cur_title
+    };
+
     let remote_count_text = playlist_info
         .read()
         .as_ref()
@@ -366,180 +345,64 @@ pub fn PlaylistPage(playlist_id: String, is_local: bool) -> Element {
     rsx! {
         div { class: "channel-header",
             div {
-                h1 { style: "font-size: 22px; font-weight: 700;", "{title()}" }
+                h1 { style: "font-size: 22px; font-weight: 700;", "{display_title}" }
                 if let Some(sub) = subtitle() {
                     div { class: "card-sub", "{sub}" }
                 }
                 div { class: "card-sub", "{count_display}" }
             }
             div { class: "row-gap",
-                if !is_local {
-                    if playlist_id != "WL" && playlist_id != "LL" {
-                        button {
-                            class: if is_saved() { "btn btn-active" } else { "btn" },
-                            onclick: {
-                                let store = ctx.store.clone();
-                                let yt = ctx.yt.clone();
-                                let pid = playlist_id.clone();
-                                let info_opt = playlist_info.read().clone();
-                                let cur_title = title();
-                                move |_| {
-                                    let prev = *is_saved.peek();
-                                    let next = !prev;
-                                    is_saved.set(next);
-                                    action_msg.set(None);
-                                    let pl_item = info_opt.clone().unwrap_or_else(|| PlaylistItem {
-                                        id: pid.clone(),
-                                        title: cur_title.clone(),
-                                        ..Default::default()
-                                    });
-                                    store.save_playlist(&pl_item, next);
-                                    if yt.is_signed_in() {
-                                        let yt = yt.clone();
-                                        let store = store.clone();
-                                        let pid = pid.clone();
-                                        spawn(async move {
-                                            if let Err(e) = yt.playlist_save_to_library(&pid, next).await {
-                                                is_saved.set(prev);
-                                                store.save_playlist(&pl_item, prev);
-                                                action_msg.set(Some((true, e.to_string())));
-                                            }
-                                        });
-                                    }
+                if clean_pid != "WL" && clean_pid != "LL" && !can_manage_remote {
+                    button {
+                        class: if is_saved { "btn btn-active" } else { "btn" },
+                        disabled: saving_library(),
+                        onclick: {
+                            let yt = ctx.yt.clone();
+                            let pid = clean_pid.clone();
+                            move |_| {
+                                if !*auth.signed_in.peek() {
+                                    auth.open_add_account();
+                                    return;
                                 }
-                            },
-                            if is_saved() {
-                                IconCheck { size: 15 }
-                                span { {crate::i18n::tr(&ui_lang, "Saved")} }
-                            } else {
-                                IconBookmark { size: 15 }
-                                span { {crate::i18n::tr(&ui_lang, "Save playlist")} }
-                            }
-                        }
-                    }
-                    if can_manage_remote {
-                        if confirm_delete() {
-                            div { class: "confirm-inline",
-                                span { style: "font-size: 13px;", {crate::i18n::tr(&ui_lang, "Delete?")} }
-                                button {
-                                    class: "btn btn-accent",
-                                    disabled: deleting(),
-                                    onclick: {
-                                        let yt = ctx.yt.clone();
-                                        let store = ctx.store.clone();
-                                        let pid = playlist_id.clone();
-                                        let info_opt = playlist_info.read().clone();
-                                        move |_| {
-                                            deleting.set(true);
-                                            action_msg.set(None);
-                                            let yt = yt.clone();
-                                            let store = store.clone();
-                                            let pid = pid.clone();
-                                            let pl_item = info_opt.clone().unwrap_or_else(|| PlaylistItem {
-                                                id: pid.clone(),
-                                                ..Default::default()
-                                            });
-                                            spawn(async move {
-                                                match yt.playlist_delete(&pid).await {
-                                                    Ok(()) => {
-                                                        store.save_playlist(&pl_item, false);
-                                                        store.playlist_delete_by_yt_id(&pid);
-                                                        let mut nav = nav;
-                                                        nav.bump_playlists();
-                                                        nav.back();
-                                                    }
-                                                    Err(e) => {
-                                                        action_msg.set(Some((true, e.to_string())));
-                                                        deleting.set(false);
-                                                        confirm_delete.set(false);
-                                                    }
-                                                }
-                                            });
+                                if *saving_library.peek() {
+                                    return;
+                                }
+                                let currently_saved = auth
+                                    .cloud_saved_playlists
+                                    .peek()
+                                    .iter()
+                                    .any(|p| clean_playlist_id(&p.id) == pid);
+                                saving_library.set(true);
+                                action_msg.set(None);
+                                let yt = yt.clone();
+                                let pid = pid.clone();
+                                spawn(async move {
+                                    match yt.playlist_save_to_library(&pid, !currently_saved).await {
+                                        Ok(()) => {
+                                            let _ = crate::playlist_sync::refresh_cloud_playlists(
+                                                &yt,
+                                                auth,
+                                            )
+                                            .await;
                                         }
-                                    },
-                                    {if deleting() { crate::i18n::tr(&ui_lang, "Deleting...") } else { crate::i18n::tr(&ui_lang, "Confirm") }}
-                                }
-                                button {
-                                    class: "btn",
-                                    disabled: deleting(),
-                                    onclick: move |_| confirm_delete.set(false),
-                                    {crate::i18n::tr(&ui_lang, "Cancel")}
-                                }
+                                        Err(e) => {
+                                            action_msg.set(Some((true, e.to_string())));
+                                        }
+                                    }
+                                    saving_library.set(false);
+                                });
                             }
+                        },
+                        if is_saved {
+                            IconCheck { size: 15 }
+                            span { {crate::i18n::tr(&ui_lang, "Saved")} }
                         } else {
-                            button {
-                                class: "btn",
-                                onclick: move |_| confirm_delete.set(true),
-                                IconTrash { size: 15 }
-                                span { {crate::i18n::tr(&ui_lang, "Delete")} }
-                            }
+                            IconBookmark { size: 15 }
+                            span { {crate::i18n::tr(&ui_lang, "Save playlist")} }
                         }
                     }
-                } else if can_rename_local {
-                    if has_web {
-                        button {
-                            class: if synced_yt_id().is_some() { "btn btn-active" } else { "btn" },
-                            disabled: syncing_pl(),
-                            title: if synced_yt_id().is_some() {
-                                crate::i18n::tr(&ui_lang, "Synced with YouTube")
-                            } else {
-                                crate::i18n::tr(&ui_lang, "Sync now")
-                            },
-                            onclick: {
-                                let yt = ctx.yt.clone();
-                                let store = ctx.store.clone();
-                                let lid = local_id.unwrap_or_default();
-                                let ok_msg = crate::i18n::tr(&ui_lang, "Playlist synced").to_string();
-                                move |_| {
-                                    if *syncing_pl.peek() {
-                                        return;
-                                    }
-                                    syncing_pl.set(true);
-                                    action_msg.set(None);
-                                    let yt = yt.clone();
-                                    let store = store.clone();
-                                    let ok_msg = ok_msg.clone();
-                                    spawn(async move {
-                                        match crate::playlist_sync::sync_single_local_playlist(
-                                            &yt,
-                                            &store,
-                                            lid,
-                                            PlaylistPrivacy::Private,
-                                        )
-                                        .await
-                                        {
-                                            Ok((yt_pid, added)) => {
-                                                synced_yt_id.set(Some(yt_pid));
-                                                videos.set(store.playlist_items(lid));
-                                                let mut nav = nav;
-                                                nav.bump_playlists();
-                                                let msg = if added > 0 {
-                                                    format!("{ok_msg} (+{added})")
-                                                } else {
-                                                    ok_msg
-                                                };
-                                                action_msg.set(Some((false, msg)));
-                                            }
-                                            Err(e) => {
-                                                action_msg.set(Some((true, e)));
-                                            }
-                                        }
-                                        syncing_pl.set(false);
-                                    });
-                                }
-                            },
-                            if synced_yt_id().is_some() {
-                                IconCheck { size: 15 }
-                            }
-                            span {
-                                {if syncing_pl() {
-                                    crate::i18n::tr(&ui_lang, "Loading...")
-                                } else {
-                                    crate::i18n::tr(&ui_lang, "Sync now")
-                                }}
-                            }
-                        }
-                    }
+                }
+                if can_manage_remote {
                     if confirm_delete() {
                         div { class: "confirm-inline",
                             span { style: "font-size: 13px;", {crate::i18n::tr(&ui_lang, "Delete?")} }
@@ -548,32 +411,34 @@ pub fn PlaylistPage(playlist_id: String, is_local: bool) -> Element {
                                 disabled: deleting(),
                                 onclick: {
                                     let yt = ctx.yt.clone();
-                                    let store = ctx.store.clone();
-                                    let lid = local_id.unwrap_or_default();
-                                    let yt_id_opt = synced_yt_id.read().clone();
+                                    let pid = clean_pid.clone();
                                     move |_| {
+                                        if *deleting.peek() {
+                                            return;
+                                        }
                                         deleting.set(true);
                                         action_msg.set(None);
-                                        store.playlist_delete(lid);
-                                        let mut nav_cb = nav;
-                                        nav_cb.bump_playlists();
-                                        if let Some(yt_pid) = yt_id_opt.clone()
-                                            && *auth.has_web.peek()
-                                        {
-                                            let yt = yt.clone();
-                                            spawn(async move {
-                                                match yt.playlist_delete(&yt_pid).await {
-                                                    Ok(()) => nav.back(),
-                                                    Err(e) => {
-                                                        action_msg.set(Some((true, e.to_string())));
-                                                        deleting.set(false);
-                                                        confirm_delete.set(false);
-                                                    }
+                                        let yt = yt.clone();
+                                        let pid = pid.clone();
+                                        spawn(async move {
+                                            match yt.playlist_delete(&pid).await {
+                                                Ok(()) => {
+                                                    let _ = crate::playlist_sync::refresh_cloud_playlists(
+                                                        &yt,
+                                                        auth,
+                                                    )
+                                                    .await;
+                                                    let mut nav = nav;
+                                                    nav.bump_playlists();
+                                                    nav.back();
                                                 }
-                                            });
-                                        } else {
-                                            nav.back();
-                                        }
+                                                Err(e) => {
+                                                    action_msg.set(Some((true, e.to_string())));
+                                                    deleting.set(false);
+                                                    confirm_delete.set(false);
+                                                }
+                                            }
+                                        });
                                     }
                                 },
                                 {if deleting() { crate::i18n::tr(&ui_lang, "Deleting...") } else { crate::i18n::tr(&ui_lang, "Confirm") }}
@@ -600,14 +465,8 @@ pub fn PlaylistPage(playlist_id: String, is_local: bool) -> Element {
                         onclick: {
                             let first_id = first.id.clone();
                             let list_all = list.clone();
-                            let pl_arg = (!is_local).then(|| playlist_id.clone());
-                            let cur_title = title();
+                            let pl_arg = Some(clean_pid.clone());
                             move |_| {
-                                if is_local {
-                                    player.local_playlist_context.set(Some((cur_title.clone(), list_all.clone())));
-                                } else {
-                                    player.local_playlist_context.set(None);
-                                }
                                 player.set_queue_and_play(list_all.clone(), 0, pl_arg.clone());
                                 nav.navigate(Route::watch(first_id.clone(), pl_arg.clone()));
                             }
@@ -619,15 +478,11 @@ pub fn PlaylistPage(playlist_id: String, is_local: bool) -> Element {
                         class: "btn",
                         onclick: {
                             let list_all = list.clone();
-                            let pl_arg = (!is_local).then(|| playlist_id.clone());
-                            let cur_title = title();
+                            let pl_arg = Some(clean_pid.clone());
                             move |_| {
-                                if is_local {
-                                    player.local_playlist_context.set(Some((cur_title.clone(), list_all.clone())));
-                                } else {
-                                    player.local_playlist_context.set(None);
-                                }
-                                if let Some(first_vid) = player.start_shuffled_queue(list_all.clone(), pl_arg.clone()) {
+                                if let Some(first_vid) =
+                                    player.start_shuffled_queue(list_all.clone(), pl_arg.clone())
+                                {
                                     nav.navigate(Route::watch(first_vid.id, pl_arg.clone()));
                                 }
                             }
@@ -658,66 +513,49 @@ pub fn PlaylistPage(playlist_id: String, is_local: bool) -> Element {
             }
         }
 
-        if can_manage_remote || can_rename_local {
+        if can_manage_remote {
             if renaming() {
                 form {
                     class: "row-gap",
                     style: "margin-bottom: 14px;",
                     onsubmit: {
                         let yt = ctx.yt.clone();
-                        let store = ctx.store.clone();
-                        let pid = playlist_id.clone();
-                        let yt_id_opt = synced_yt_id.read().clone();
+                        let pid = clean_pid.clone();
                         let renamed_msg = crate::i18n::tr(&ui_lang, "Playlist renamed").to_string();
                         move |e| {
                             e.prevent_default();
+                            if *saving_rename.peek() {
+                                return;
+                            }
                             let new_name = rename_draft().trim().to_string();
                             if new_name.is_empty() {
                                 return;
                             }
+                            saving_rename.set(true);
                             action_msg.set(None);
-                            if let Some(lid) = local_id {
-                                store.playlist_rename(lid, &new_name);
-                                let mut nav_cb = nav;
-                                nav_cb.bump_playlists();
-                                title.set(new_name.clone());
-                                renaming.set(false);
-                                if let Some(yt_pid) = yt_id_opt.clone()
-                                    && *auth.has_web.peek()
-                                {
-                                    let yt = yt.clone();
-                                    let msg = renamed_msg.clone();
-                                    spawn(async move {
-                                        match yt.playlist_rename(&yt_pid, &new_name).await {
-                                            Ok(()) => action_msg.set(Some((false, msg))),
-                                            Err(e) => action_msg.set(Some((true, e.to_string()))),
-                                        }
-                                    });
-                                } else {
-                                    action_msg.set(Some((false, renamed_msg.clone())));
-                                }
-                                return;
-                            }
                             let yt = yt.clone();
-                            let store = store.clone();
                             let pid = pid.clone();
                             let msg = renamed_msg.clone();
                             spawn(async move {
                                 match yt.playlist_rename(&pid, &new_name).await {
                                     Ok(()) => {
-                                        if let Some(lid) = store.playlist_by_yt_id(&pid) {
-                                            store.playlist_rename(lid, &new_name);
-                                            let mut nav = nav;
-                                            nav.bump_playlists();
-                                        }
-                                        title.set(new_name);
+                                        title.set(new_name.clone());
+                                        rename_draft.set(new_name);
                                         renaming.set(false);
+                                        let _ = crate::playlist_sync::refresh_cloud_playlists(
+                                            &yt,
+                                            auth,
+                                        )
+                                        .await;
+                                        let mut nav = nav;
+                                        nav.bump_playlists();
                                         action_msg.set(Some((false, msg)));
                                     }
                                     Err(e) => {
                                         action_msg.set(Some((true, e.to_string())));
                                     }
                                 }
+                                saving_rename.set(false);
                             });
                         }
                     },
@@ -726,10 +564,16 @@ pub fn PlaylistPage(playlist_id: String, is_local: bool) -> Element {
                         value: "{rename_draft()}",
                         oninput: move |e| rename_draft.set(e.value()),
                     }
-                    button { class: "btn btn-primary", r#type: "submit", {crate::i18n::tr(&ui_lang, "Save")} }
+                    button {
+                        class: "btn btn-primary",
+                        r#type: "submit",
+                        disabled: saving_rename(),
+                        {crate::i18n::tr(&ui_lang, "Save")}
+                    }
                     button {
                         class: "btn",
                         r#type: "button",
+                        disabled: saving_rename(),
                         onclick: move |_| renaming.set(false),
                         {crate::i18n::tr(&ui_lang, "Cancel")}
                     }
@@ -747,15 +591,13 @@ pub fn PlaylistPage(playlist_id: String, is_local: bool) -> Element {
                     }
                 }
             }
-        }
 
-        if can_manage_remote {
             form {
                 class: "row-gap",
                 style: "margin-bottom: 14px; flex-wrap: wrap; align-items: center;",
                 onsubmit: {
                     let yt = ctx.yt.clone();
-                    let pid = playlist_id.clone();
+                    let pid = clean_pid.clone();
                     let meta_msg = crate::i18n::tr(&ui_lang, "Metadata saved").to_string();
                     move |e| {
                         e.prevent_default();
@@ -863,138 +705,21 @@ pub fn PlaylistPage(playlist_id: String, is_local: bool) -> Element {
                         let vid_id = v.id.clone();
                         let set_vid = v.set_video_id.clone();
                         let prog = progress_map.get(&vid_id).copied();
-                        let pl_arg = (!is_local).then(|| playlist_id.clone());
+                        let pl_arg = Some(clean_pid.clone());
                         let list_for_click = list.clone();
                         let list_len = list.len();
-                        let cur_title = title();
                         rsx! {
                             div { key: "{vid_id}-{vidx}",
                                 VideoCard {
                                     video: v,
                                     progress: prog,
                                     on_open: move |vid: VideoItem| {
-                                        if is_local {
-                                            player.local_playlist_context.set(Some((cur_title.clone(), list_for_click.clone())));
-                                        } else {
-                                            player.local_playlist_context.set(None);
-                                        }
                                         player.set_queue_and_play(list_for_click.clone(), vidx, pl_arg.clone());
                                         nav.navigate(Route::watch(vid.id, pl_arg.clone()));
                                     },
                                     on_channel: move |cid: String| nav.navigate(Route::Channel { channel_id: cid }),
                                 }
-                                if let Some(lid) = local_id {
-                                    div { class: "row-gap", style: "margin-top: 6px; gap: 6px;",
-                                        button {
-                                            class: "btn",
-                                            style: "padding: 4px 10px; font-size: 12px;",
-                                            title: crate::i18n::tr(&ui_lang, "Move up"),
-                                            aria_label: crate::i18n::tr(&ui_lang, "Move up"),
-                                            disabled: vidx == 0,
-                                            onclick: {
-                                                let store = ctx.store.clone();
-                                                let yt = ctx.yt.clone();
-                                                let mv_id = vid_id.clone();
-                                                let yt_id_opt = synced_yt_id.read().clone();
-                                                move |_| {
-                                                    store.playlist_move(lid, &mv_id, -1);
-                                                    let new_list = store.playlist_items(lid);
-                                                    let new_idx = new_list.iter().position(|x| x.id == mv_id);
-                                                    videos.set(new_list.clone());
-                                                    let mut nav_cb = nav;
-                                                    nav_cb.bump_playlists();
-                                                    if let Some(yt_pid) = yt_id_opt.clone()
-                                                        && *auth.has_web.peek()
-                                                        && let Some(idx) = new_idx
-                                                    {
-                                                        let pred_vid = (idx > 0).then(|| new_list[idx - 1].id.clone());
-                                                        sync_local_playlist_move(
-                                                            yt.clone(),
-                                                            yt_pid,
-                                                            mv_id.clone(),
-                                                            pred_vid,
-                                                            action_msg,
-                                                        );
-                                                    }
-                                                }
-                                            },
-                                            IconChevronUp { size: 15 }
-                                        }
-                                        button {
-                                            class: "btn",
-                                            style: "padding: 4px 10px; font-size: 12px;",
-                                            title: crate::i18n::tr(&ui_lang, "Move down"),
-                                            aria_label: crate::i18n::tr(&ui_lang, "Move down"),
-                                            disabled: vidx + 1 >= list_len,
-                                            onclick: {
-                                                let store = ctx.store.clone();
-                                                let yt = ctx.yt.clone();
-                                                let mv_id = vid_id.clone();
-                                                let yt_id_opt = synced_yt_id.read().clone();
-                                                move |_| {
-                                                    store.playlist_move(lid, &mv_id, 1);
-                                                    let new_list = store.playlist_items(lid);
-                                                    let new_idx = new_list.iter().position(|x| x.id == mv_id);
-                                                    videos.set(new_list.clone());
-                                                    let mut nav_cb = nav;
-                                                    nav_cb.bump_playlists();
-                                                    if let Some(yt_pid) = yt_id_opt.clone()
-                                                        && *auth.has_web.peek()
-                                                        && let Some(idx) = new_idx
-                                                    {
-                                                        let pred_vid = (idx > 0).then(|| new_list[idx - 1].id.clone());
-                                                        sync_local_playlist_move(
-                                                            yt.clone(),
-                                                            yt_pid,
-                                                            mv_id.clone(),
-                                                            pred_vid,
-                                                            action_msg,
-                                                        );
-                                                    }
-                                                }
-                                            },
-                                            IconChevronDown { size: 15 }
-                                        }
-                                        button {
-                                            class: "btn",
-                                            style: "padding: 4px 10px; font-size: 12px;",
-                                            onclick: {
-                                                let store = ctx.store.clone();
-                                                let yt = ctx.yt.clone();
-                                                let rm_id = vid_id.clone();
-                                                let yt_id_opt = synced_yt_id.read().clone();
-                                                move |_| {
-                                                    store.playlist_remove(lid, &rm_id);
-                                                    videos.set(store.playlist_items(lid));
-                                                    let mut nav_cb = nav;
-                                                    nav_cb.bump_playlists();
-                                                    if let Some(yt_pid) = yt_id_opt.clone()
-                                                        && *auth.has_web.peek()
-                                                    {
-                                                        let yt = yt.clone();
-                                                        let rm = rm_id.clone();
-                                                        action_msg.set(None);
-                                                        spawn(async move {
-                                                            match yt.playlist_find_set_video_id(&yt_pid, &rm).await {
-                                                                Ok(Some(svid)) => {
-                                                                    if let Err(e) = yt.playlist_remove_videos(&yt_pid, &[svid.as_str()]).await {
-                                                                        action_msg.set(Some((true, e.to_string())));
-                                                                    }
-                                                                }
-                                                                Ok(None) => {}
-                                                                Err(e) => {
-                                                                    action_msg.set(Some((true, e.to_string())));
-                                                                }
-                                                            }
-                                                        });
-                                                    }
-                                                }
-                                            },
-                                            IconTrash { size: 14 }
-                                            span { {crate::i18n::tr(&ui_lang, "Delete")} }
-                                        }
-                                    }
-                                } else if can_edit_remote && let Some(svid) = set_vid {
+                                if can_edit_remote && let Some(svid) = set_vid {
                                     div { class: "row-gap", style: "margin-top: 6px; gap: 6px;",
                                         if can_manage_remote {
                                             {
@@ -1006,12 +731,8 @@ pub fn PlaylistPage(playlist_id: String, is_local: bool) -> Element {
                                                 let can_move_up = vidx > 0 && (vidx == 1 || pred_up.is_some());
                                                 let pred_down = list.get(vidx + 1).and_then(|x| x.set_video_id.clone());
                                                 let can_move_down = vidx + 1 < list_len && pred_down.is_some();
-                                                let yt_up = ctx.yt.clone();
-                                                let store_up = ctx.store.clone();
-                                                let yt_down = ctx.yt.clone();
-                                                let store_down = ctx.store.clone();
-                                                let pid_up = playlist_id.clone();
-                                                let pid_down = playlist_id.clone();
+                                                let mut move_up_fn = move_remote.clone();
+                                                let mut move_down_fn = move_remote.clone();
                                                 let svid_up = svid.clone();
                                                 let svid_down = svid.clone();
                                                 rsx! {
@@ -1021,44 +742,11 @@ pub fn PlaylistPage(playlist_id: String, is_local: bool) -> Element {
                                                         title: crate::i18n::tr(&ui_lang, "Move up"),
                                                         aria_label: crate::i18n::tr(&ui_lang, "Move up"),
                                                         disabled: !can_move_up || reordering_remote(),
-                                                        onclick: move |_| {
-                                                            if *reordering_remote.peek() {
-                                                                return;
-                                                            }
-                                                            reordering_remote.set(true);
-                                                            action_msg.set(None);
-                                                            let yt = yt_up.clone();
-                                                            let store = store_up.clone();
-                                                            let pid = pid_up.clone();
-                                                            let sv = svid_up.clone();
-                                                            let pred = pred_up.clone();
-                                                            spawn(async move {
-                                                                match yt.playlist_move_video(&pid, &sv, pred.as_deref()).await {
-                                                                    Ok(()) => {
-                                                                        let snapshot = {
-                                                                            let mut vec = videos.write();
-                                                                            if let Some(pos) = vec
-                                                                                .iter()
-                                                                                .position(|x| x.set_video_id.as_deref() == Some(sv.as_str()))
-                                                                                && pos > 0
-                                                                            {
-                                                                                vec.swap(pos, pos - 1);
-                                                                            }
-                                                                            vec.clone()
-                                                                        };
-                                                                        if let Some(lid) = store.playlist_by_yt_id(&pid) {
-                                                                            store.playlist_sync_items(lid, &snapshot);
-                                                                            let mut nav = nav;
-                                                                            nav.bump_playlists();
-                                                                        }
-                                                                    }
-                                                                    Err(e) => {
-                                                                        action_msg.set(Some((true, e.to_string())));
-                                                                    }
-                                                                }
-                                                                reordering_remote.set(false);
-                                                            });
-                                                        },
+                                                        onclick: move |_| move_up_fn(
+                                                            svid_up.clone(),
+                                                            pred_up.clone(),
+                                                            -1,
+                                                        ),
                                                         IconChevronUp { size: 15 }
                                                     }
                                                     button {
@@ -1067,44 +755,11 @@ pub fn PlaylistPage(playlist_id: String, is_local: bool) -> Element {
                                                         title: crate::i18n::tr(&ui_lang, "Move down"),
                                                         aria_label: crate::i18n::tr(&ui_lang, "Move down"),
                                                         disabled: !can_move_down || reordering_remote(),
-                                                        onclick: move |_| {
-                                                            if *reordering_remote.peek() {
-                                                                return;
-                                                            }
-                                                            reordering_remote.set(true);
-                                                            action_msg.set(None);
-                                                            let yt = yt_down.clone();
-                                                            let store = store_down.clone();
-                                                            let pid = pid_down.clone();
-                                                            let sv = svid_down.clone();
-                                                            let pred = pred_down.clone();
-                                                            spawn(async move {
-                                                                match yt.playlist_move_video(&pid, &sv, pred.as_deref()).await {
-                                                                    Ok(()) => {
-                                                                        let snapshot = {
-                                                                            let mut vec = videos.write();
-                                                                            if let Some(pos) = vec
-                                                                                .iter()
-                                                                                .position(|x| x.set_video_id.as_deref() == Some(sv.as_str()))
-                                                                                && pos + 1 < vec.len()
-                                                                            {
-                                                                                vec.swap(pos, pos + 1);
-                                                                            }
-                                                                            vec.clone()
-                                                                        };
-                                                                        if let Some(lid) = store.playlist_by_yt_id(&pid) {
-                                                                            store.playlist_sync_items(lid, &snapshot);
-                                                                            let mut nav = nav;
-                                                                            nav.bump_playlists();
-                                                                        }
-                                                                    }
-                                                                    Err(e) => {
-                                                                        action_msg.set(Some((true, e.to_string())));
-                                                                    }
-                                                                }
-                                                                reordering_remote.set(false);
-                                                            });
-                                                        },
+                                                        onclick: move |_| move_down_fn(
+                                                            svid_down.clone(),
+                                                            pred_down.clone(),
+                                                            1,
+                                                        ),
                                                         IconChevronDown { size: 15 }
                                                     }
                                                 }
@@ -1113,33 +768,32 @@ pub fn PlaylistPage(playlist_id: String, is_local: bool) -> Element {
                                         button {
                                             class: "btn",
                                             style: "padding: 4px 10px; font-size: 12px;",
+                                            disabled: removing_svid().as_deref() == Some(svid.as_str()),
                                             onclick: {
                                                 let yt = ctx.yt.clone();
-                                                let store = ctx.store.clone();
-                                                let pid = playlist_id.clone();
+                                                let pid = clean_pid.clone();
                                                 move |_| {
+                                                    if removing_svid.peek().as_deref() == Some(svid.as_str()) {
+                                                        return;
+                                                    }
                                                     let yt = yt.clone();
-                                                    let store = store.clone();
                                                     let pid = pid.clone();
                                                     let svid = svid.clone();
+                                                    removing_svid.set(Some(svid.clone()));
                                                     action_msg.set(None);
                                                     spawn(async move {
                                                         match yt.playlist_remove_videos(&pid, &[&svid]).await {
                                                             Ok(()) => {
-                                                                let snapshot = {
-                                                                    let mut vec = videos.write();
-                                                                    vec.retain(|x| x.set_video_id.as_deref() != Some(svid.as_str()));
-                                                                    vec.clone()
-                                                                };
-                                                                if let Some(lid) = store.playlist_by_yt_id(&pid) {
-                                                                    store.playlist_sync_items(lid, &snapshot);
-                                                                    let mut nav = nav;
-                                                                    nav.bump_playlists();
-                                                                }
+                                                                videos.write().retain(|x| {
+                                                                    x.set_video_id.as_deref() != Some(svid.as_str())
+                                                                });
                                                             }
                                                             Err(e) => {
                                                                 action_msg.set(Some((true, e.to_string())));
                                                             }
+                                                        }
+                                                        if removing_svid.peek().as_deref() == Some(svid.as_str()) {
+                                                            removing_svid.set(None);
                                                         }
                                                     });
                                                 }
@@ -1160,7 +814,7 @@ pub fn PlaylistPage(playlist_id: String, is_local: bool) -> Element {
             }
 
             if let Some(tok) = continuation() {
-                if !is_local && settings_snap.infinite_scroll && !loading() && !loading_more() && load_more_error().is_none() {
+                if settings_snap.infinite_scroll && !loading() && !loading_more() && load_more_error().is_none() {
                     div { id: "yt-inf-playlist", class: "infinite-sentinel" }
                 }
                 div { class: "center-actions",

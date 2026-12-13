@@ -441,10 +441,7 @@ pub fn HomePage() -> Element {
                                     PlaylistCard {
                                         key: "p-{p.id}",
                                         playlist: p,
-                                        on_open: move |pid: String| nav.navigate(Route::Playlist {
-                                            playlist_id: pid,
-                                            is_local: false,
-                                        }),
+                                        on_open: move |pid: String| nav.navigate(Route::Playlist { playlist_id: pid }),
                                     }
                                 },
                                 _ => rsx! {},

@@ -62,6 +62,7 @@ fn apply_active_swap(
     ctx.proxy.clear_remote_entries();
     auth.unseen_notifs.set(0);
     auth.sync_status.set(None);
+    auth.clear_cloud_playlists();
     auth.active_uploads.set(ctx.uploads.active_count());
     auth.apply_vault(vault, &ctx.yt);
     nav.bump_subs();
@@ -72,7 +73,6 @@ fn spawn_post_switch_sync(
     ctx: &AppContext,
     mut auth: AuthState,
     mut nav: NavState,
-    push_local_unlinked: bool,
     verify_web: bool,
 ) {
     let yt = ctx.yt.clone();
@@ -98,7 +98,7 @@ fn spawn_post_switch_sync(
             auth.unseen_notifs.set(cnt);
         }
         if yt.is_signed_in()
-            && crate::playlist_sync::sync_playlists_with_cloud(&yt, &store, push_local_unlinked)
+            && crate::playlist_sync::refresh_cloud_playlists(&yt, auth)
                 .await
                 .is_ok()
             && yt.auth_generation() == expected_gen
@@ -120,7 +120,7 @@ pub async fn switch_to_account(
         .account_switch(account_id)
         .ok_or_else(|| "Account not found".to_string())?;
     apply_active_swap(ctx, auth, nav, Some(&target), vault);
-    spawn_post_switch_sync(ctx, auth, nav, false, true);
+    spawn_post_switch_sync(ctx, auth, nav, true);
     Ok(())
 }
 
@@ -132,12 +132,10 @@ pub async fn activate_new_account(
 ) {
     flush_outgoing_active_to_vault(ctx);
     let (new_id, vault) = ctx.store.account_upsert_and_activate(new_session, None, false);
-    let is_first_account = vault.accounts.len() == 1;
     let target = vault.accounts.iter().find(|a| a.id == new_id).cloned();
     apply_active_swap(ctx, auth, nav, target.as_ref(), vault);
-    let has_web = ctx.yt.has_web_auth();
-    if has_web || ctx.yt.is_signed_in() {
-        spawn_post_switch_sync(ctx, auth, nav, is_first_account && has_web, false);
+    if ctx.yt.is_signed_in() {
+        spawn_post_switch_sync(ctx, auth, nav, false);
     }
 }
 
@@ -161,7 +159,7 @@ pub async fn sign_out_account(
     if was_active {
         apply_active_swap(ctx, auth, nav, next_active.as_ref(), vault);
         if next_active.is_some() {
-            spawn_post_switch_sync(ctx, auth, nav, false, true);
+            spawn_post_switch_sync(ctx, auth, nav, true);
         }
     } else {
         let mut auth_mut = auth;

@@ -423,6 +423,28 @@ fn TranscriptSidebarPanel(
     }
 }
 
+fn fetch_owned_playlists(
+    yt: yt_core::YtClient,
+    cur_auth_ver: u64,
+    mut remote_pl_auth_ver: Signal<u64>,
+    mut remote_pl_loading: Signal<bool>,
+    mut remote_playlists: Signal<Option<Result<Vec<PlaylistItem>, String>>>,
+) {
+    remote_pl_auth_ver.set(cur_auth_ver);
+    remote_pl_loading.set(true);
+    spawn(async move {
+        let res = yt
+            .remote_playlists_detailed()
+            .await
+            .map(|snap| snap.owned)
+            .map_err(|e| e.to_string());
+        if *remote_pl_auth_ver.peek() == cur_auth_ver {
+            remote_playlists.set(Some(res));
+            remote_pl_loading.set(false);
+        }
+    });
+}
+
 #[component]
 pub fn WatchPage(
     video_id: String,
@@ -448,8 +470,9 @@ pub fn WatchPage(
     let mut action_status = use_signal(|| None::<(bool, String)>);
     let mut wl_remote_saved = use_signal(|| None::<bool>);
 
-    let mut local_pl_ver = use_signal(|| 0u64);
     let mut new_pl_name = use_signal(String::new);
+    let mut creating_pl = use_signal(|| false);
+    let mut membership_playlists = use_signal(Vec::<(String, String)>::new);
     let mut remote_playlists = use_signal(|| None::<Result<Vec<PlaylistItem>, String>>);
     let mut remote_pl_loading = use_signal(|| false);
     let mut remote_pl_auth_ver = use_signal(|| 0u64);
@@ -570,10 +593,15 @@ pub fn WatchPage(
         if *remote_pl_auth_ver.peek() != auth_ver {
             remote_pl_auth_ver.set(auth_ver);
             remote_playlists.set(None);
+            remote_pl_loading.set(false);
+            membership_playlists.write().clear();
+            wl_remote_saved.set(None);
+            remote_added_ids.write().clear();
         }
         if !has_web_now {
             membership_loaded_for.set(None);
             wl_remote_saved.set(None);
+            membership_playlists.write().clear();
             remote_added_ids.write().clear();
             return;
         }
@@ -594,16 +622,22 @@ pub fn WatchPage(
                 }
                 let mut wl_saved = false;
                 let mut added = HashSet::new();
-                for (pid, _title, selected) in memberships {
+                let mut playlists = Vec::new();
+                let mut seen_pls = HashSet::new();
+                for (pid, title, selected) in memberships {
                     if selected {
                         if pid == "WL" {
                             wl_saved = true;
                         }
-                        added.insert(pid);
+                        added.insert(pid.clone());
+                    }
+                    if !pid.is_empty() && pid != "WL" && pid != "LL" && seen_pls.insert(pid.clone()) {
+                        playlists.push((pid, title));
                     }
                 }
                 wl_remote_saved.set(Some(wl_saved));
                 remote_added_ids.set(added);
+                membership_playlists.set(playlists);
             }
         });
     });
@@ -1048,24 +1082,9 @@ pub fn WatchPage(
         ..Default::default()
     };
 
-    let _ = local_pl_ver();
-    let _ = (nav.playlists_ver)();
     let has_web = *auth.has_web.read();
-    let local_playlists = ctx.store.playlists();
-    let mirrored_yt_ids: HashSet<String> = local_playlists
-        .iter()
-        .filter_map(|p| p.yt_id.clone())
-        .filter(|s| !s.trim().is_empty())
-        .collect();
-    let wl_local_id = local_playlists
-        .iter()
-        .find(|p| p.name.eq_ignore_ascii_case("Watch later"))
-        .map(|p| p.id);
-    let in_watch_later = if has_web {
-        wl_remote_saved() == Some(true)
-    } else {
-        wl_local_id.is_some_and(|id| ctx.store.playlist_contains(id, &video_id))
-    };
+    let signed_in = *auth.signed_in.read();
+    let in_watch_later = has_web && wl_remote_saved() == Some(true);
 
     let avail_heights: HashSet<u32> = stream
         .as_ref()
@@ -1470,77 +1489,49 @@ pub fn WatchPage(
                     class: if in_watch_later { "btn btn-active" } else { "btn" },
                     r#type: "button",
                     onclick: {
-                        let store = ctx.store.clone();
                         let yt = ctx.yt.clone();
-                        let item = current_video_item.clone();
                         let vid = video_id.clone();
                         let lang = ui_lang.clone();
                         move |_| {
-                            if *auth.has_web.peek() {
-                                let currently_in = *wl_remote_saved.peek() == Some(true);
-                                let yt = yt.clone();
-                                let vid = vid.clone();
-                                let lang = lang.clone();
-                                spawn(async move {
-                                    if currently_in {
-                                        match yt.playlist_find_set_video_id("WL", &vid).await {
-                                            Ok(Some(svid)) => {
-                                                match yt.playlist_remove_videos("WL", &[svid.as_str()]).await {
-                                                    Ok(()) => {
-                                                        wl_remote_saved.set(Some(false));
-                                                        remote_added_ids.write().remove("WL");
-                                                        action_status.set(Some((
-                                                            false,
-                                                            tr(&lang, "Remove from Watch Later").into(),
-                                                        )));
-                                                    }
-                                                    Err(e) => action_status.set(Some((true, e.to_string()))),
-                                                }
-                                            }
-                                            Ok(None) => {
-                                                wl_remote_saved.set(Some(false));
-                                                remote_added_ids.write().remove("WL");
-                                                action_status.set(Some((
-                                                    false,
-                                                    tr(&lang, "Remove from Watch Later").into(),
-                                                )));
-                                            }
-                                            Err(e) => action_status.set(Some((true, e.to_string()))),
-                                        }
-                                    } else {
-                                        match yt.playlist_add_videos("WL", &[vid.as_str()]).await {
-                                            Ok(()) => {
-                                                wl_remote_saved.set(Some(true));
-                                                remote_added_ids.write().insert("WL".into());
-                                                action_status.set(Some((
-                                                    false,
-                                                    tr(&lang, "Saved to Watch Later").into(),
-                                                )));
-                                            }
-                                            Err(e) => action_status.set(Some((true, e.to_string()))),
-                                        }
-                                    }
-                                });
-                            } else if let Some(id) = wl_local_id {
-                                let currently_in = store.playlist_contains(id, &vid);
-                                if currently_in {
-                                    store.playlist_remove(id, &vid);
+                            if !*auth.has_web.peek() {
+                                if *auth.signed_in.peek() {
+                                    auth.open_connect_method();
                                 } else {
-                                    store.playlist_add(id, &item);
+                                    auth.open_add_account();
                                 }
-                                let n = *local_pl_ver.peek() + 1;
-                                local_pl_ver.set(n);
-                                action_status.set(Some((
-                                    false,
-                                    if currently_in {
-                                        tr(&lang, "Remove from Watch Later").into()
-                                    } else {
-                                        tr(&lang, "Saved to Watch Later").into()
-                                    },
-                                )));
-                            } else {
-                                action_status.set(Some((true, tr(&lang, "Watch Later playlist unavailable").into())));
+                                return;
                             }
+                            let currently_in = *wl_remote_saved.peek() == Some(true);
+                            let yt = yt.clone();
+                            let vid = vid.clone();
+                            let lang = lang.clone();
+                            spawn(async move {
+                                if currently_in {
+                                    match yt.playlist_remove_video_by_id("WL", &vid).await {
+                                        Ok(()) => {
+                                            wl_remote_saved.set(Some(false));
+                                            remote_added_ids.write().remove("WL");
+                                            action_status.set(Some((
+                                                false,
+                                                tr(&lang, "Remove from Watch Later").into(),
+                                            )));
+                                        }
+                                        Err(e) => action_status.set(Some((true, e.to_string()))),
+                                    }
+                                } else {
+                                    match yt.playlist_add_videos("WL", &[vid.as_str()]).await {
+                                        Ok(()) => {
+                                            wl_remote_saved.set(Some(true));
+                                            remote_added_ids.write().insert("WL".into());
+                                            action_status.set(Some((
+                                                false,
+                                                tr(&lang, "Saved to Watch Later").into(),
+                                            )));
+                                        }
+                                        Err(e) => action_status.set(Some((true, e.to_string()))),
+                                    }
+                                }
+                            });
                         }
                     },
                     if in_watch_later {
@@ -1921,14 +1912,13 @@ pub fn WatchPage(
                                             || *remote_pl_auth_ver.peek() != cur_auth_ver)
                                         && !*remote_pl_loading.peek()
                                     {
-                                        remote_pl_auth_ver.set(cur_auth_ver);
-                                        remote_pl_loading.set(true);
-                                        let yt = yt.clone();
-                                        spawn(async move {
-                                            let res = yt.remote_playlists().await.map_err(|e| e.to_string());
-                                            remote_playlists.set(Some(res));
-                                            remote_pl_loading.set(false);
-                                        });
+                                        fetch_owned_playlists(
+                                            yt.clone(),
+                                            cur_auth_ver,
+                                            remote_pl_auth_ver,
+                                            remote_pl_loading,
+                                            remote_playlists,
+                                        );
                                     }
                                 }
                             }
@@ -1941,289 +1931,232 @@ pub fn WatchPage(
                         div {
                             class: "popover-menu",
                             style: "min-width: 270px; max-height: 360px; overflow-y: auto; padding: 10px; z-index: 45;",
-                            div { class: "card-sub", style: "margin-bottom: 6px; font-weight: 600;", {tr(&ui_lang, "Local Playlists")} }
-                            for pl in local_playlists.iter() {
-                                {
-                                    let pl_id = pl.id;
-                                    let pl_name = pl.name.clone();
-                                    let yt_pl_id = pl.yt_id.clone();
-                                    let in_pl = ctx.store.playlist_contains(pl_id, &video_id)
-                                        || yt_pl_id
-                                            .as_ref()
-                                            .is_some_and(|rid| remote_added_ids.read().contains(rid));
-                                    let store = ctx.store.clone();
-                                    let yt = ctx.yt.clone();
-                                    let item_clone = current_video_item.clone();
-                                    let vid_rm = video_id.clone();
-                                    let u_lang = ui_lang.clone();
-                                    let mut nav_pl = nav;
-                                    rsx! {
-                                        button {
-                                            class: "popover-item",
-                                            key: "lpl-{pl_id}",
-                                            onclick: move |_| {
-                                                if in_pl {
-                                                    store.playlist_remove(pl_id, &vid_rm);
-                                                } else {
-                                                    store.playlist_add(pl_id, &item_clone);
-                                                }
-                                                let n = *local_pl_ver.peek() + 1;
-                                                local_pl_ver.set(n);
-                                                nav_pl.bump_playlists();
-                                                if let Some(ref rid) = yt_pl_id
-                                                    && *auth.has_web.peek()
-                                                {
-                                                    let rid = rid.clone();
-                                                    let vid = vid_rm.clone();
-                                                    let yt = yt.clone();
-                                                    let lang = u_lang.clone();
-                                                    spawn(async move {
-                                                        if in_pl {
-                                                            match yt.playlist_find_set_video_id(&rid, &vid).await {
-                                                                Ok(Some(svid)) => {
-                                                                    if let Err(e) = yt.playlist_remove_videos(&rid, &[svid.as_str()]).await {
-                                                                        action_status.set(Some((true, e.to_string())));
-                                                                    } else {
-                                                                        remote_added_ids.write().remove(&rid);
-                                                                        if rid == "WL" {
-                                                                            wl_remote_saved.set(Some(false));
-                                                                        }
-                                                                    }
-                                                                }
-                                                                Ok(None) => {
-                                                                    remote_added_ids.write().remove(&rid);
-                                                                }
-                                                                Err(e) => action_status.set(Some((true, e.to_string()))),
-                                                            }
-                                                        } else if let Err(e) = yt.playlist_add_videos(&rid, &[vid.as_str()]).await {
-                                                            action_status.set(Some((true, e.to_string())));
-                                                        } else {
-                                                            remote_added_ids.write().insert(rid.clone());
-                                                            if rid == "WL" {
-                                                                wl_remote_saved.set(Some(true));
-                                                            }
-                                                            action_status.set(Some((false, tr(&lang, "Saved to YouTube playlist").into())));
-                                                        }
-                                                    });
-                                                }
-                                            },
-                                            span { "{pl_name}" }
-                                            if in_pl {
-                                                IconCheck { size: 15 }
-                                            } else {
-                                                IconPlus { size: 15 }
-                                            }
-                                        }
+                            if !has_web {
+                                div {
+                                    class: "card-sub",
+                                    style: "margin-bottom: 8px;",
+                                    if signed_in {
+                                        {tr(&ui_lang, "Connect Browser or Cookies to manage playlists")}
+                                    } else {
+                                        {tr(&ui_lang, "Sign in to sync your YouTube playlists")}
                                     }
-                                }
-                            }
-
-                            form {
-                                class: "row-gap",
-                                style: "margin-top: 8px; flex-wrap: nowrap;",
-                                onsubmit: {
-                                    let store = ctx.store.clone();
-                                    let yt = ctx.yt.clone();
-                                    let item_clone = current_video_item.clone();
-                                    let ok_lbl = tr(&ui_lang, "Created and synced playlist").to_string();
-                                    let fail_lbl = tr(&ui_lang, "Created locally; sync failed").to_string();
-                                    let mut nav_c = nav;
-                                    move |e| {
-                                        e.prevent_default();
-                                        let name = new_pl_name.peek().trim().to_string();
-                                        if name.is_empty() {
-                                            return;
-                                        }
-                                        new_pl_name.set(String::new());
-                                        let sync_cloud = *auth.has_web.peek();
-                                        if sync_cloud {
-                                            let store = store.clone();
-                                            let yt = yt.clone();
-                                            let item_clone = item_clone.clone();
-                                            let ok_lbl = ok_lbl.clone();
-                                            let fail_lbl = fail_lbl.clone();
-                                            spawn(async move {
-                                                let (lid, yt_id, err) =
-                                                    crate::playlist_sync::create_playlist_synced(
-                                                        &yt,
-                                                        &store,
-                                                        &name,
-                                                        yt_core::PlaylistPrivacy::Private,
-                                                        &[item_clone],
-                                                        true,
-                                                    )
-                                                    .await;
-                                                if lid > 0 {
-                                                    let n = *local_pl_ver.peek() + 1;
-                                                    local_pl_ver.set(n);
-                                                    nav_c.bump_playlists();
-                                                }
-                                                if let Some(rid) = yt_id {
-                                                    remote_added_ids.write().insert(rid);
-                                                }
-                                                if let Some(err) = err {
-                                                    action_status.set(Some((true, format!("{fail_lbl}: {err}"))));
-                                                } else {
-                                                    action_status.set(Some((false, ok_lbl)));
-                                                }
-                                            });
-                                        } else {
-                                            let pid = store.playlist_create(&name);
-                                            if pid > 0 {
-                                                store.playlist_add(pid, &item_clone);
-                                            }
-                                            let n = *local_pl_ver.peek() + 1;
-                                            local_pl_ver.set(n);
-                                            nav_c.bump_playlists();
-                                        }
-                                    }
-                                },
-                                input {
-                                    class: "text-input",
-                                    style: "min-width: 0; flex: 1; padding: 5px 8px;",
-                                    placeholder: tr(&ui_lang, "New playlist name"),
-                                    value: "{new_pl_name()}",
-                                    oninput: move |e| new_pl_name.set(e.value()),
                                 }
                                 button {
-                                    class: "btn",
-                                    r#type: "submit",
-                                    style: "padding: 5px 10px;",
-                                    {tr(&ui_lang, "Create")}
+                                    class: "btn btn-primary",
+                                    r#type: "button",
+                                    style: "width: 100%; justify-content: center;",
+                                    onclick: move |_| {
+                                        show_playlist_menu.set(false);
+                                        if *auth.signed_in.peek() {
+                                            auth.open_connect_method();
+                                        } else {
+                                            auth.open_add_account();
+                                        }
+                                    },
+                                    if signed_in {
+                                        {tr(&ui_lang, "Connect another method")}
+                                    } else {
+                                        {tr(&ui_lang, "Sign in")}
+                                    }
                                 }
-                            }
-
-                            if has_web {
-                                div { class: "sidebar-divider", style: "margin: 8px 0;" }
-                                div { class: "card-sub", style: "margin-bottom: 6px; font-weight: 600;", {tr(&ui_lang, "YouTube Playlists")} }
-                                if remote_pl_loading() {
-                                    div { class: "card-sub", {tr(&ui_lang, "Loading...")} }
-                                } else {
-                                    match remote_playlists.read().clone() {
-                                        Some(Ok(rpls)) => {
-                                            let unmirrored: Vec<PlaylistItem> = rpls
-                                                .into_iter()
-                                                .filter(|rpl| {
-                                                    !mirrored_yt_ids.contains(&rpl.id)
-                                                        && rpl.id != "WL"
-                                                        && rpl.id != "LL"
-                                                })
-                                                .collect();
-                                            if unmirrored.is_empty() {
-                                                if mirrored_yt_ids.is_empty() {
-                                                    rsx! {
-                                                        div { class: "card-sub", {tr(&ui_lang, "No YouTube playlists found.")} }
-                                                    }
-                                                } else {
-                                                    rsx! {}
-                                                }
-                                            } else {
+                            } else {
+                                {
+                                    let mut owned_playlists: Vec<(String, String)> = Vec::new();
+                                    let mut seen_pl_ids: HashSet<String> = HashSet::new();
+                                    for (pid, ptitle) in membership_playlists.read().iter() {
+                                        let id = pid.trim();
+                                        if !id.is_empty()
+                                            && id != "WL"
+                                            && id != "LL"
+                                            && seen_pl_ids.insert(id.to_string())
+                                        {
+                                            owned_playlists.push((id.to_string(), ptitle.clone()));
+                                        }
+                                    }
+                                    for pl in auth.cloud_owned_playlists.read().iter() {
+                                        let id = pl.id.trim();
+                                        if !id.is_empty()
+                                            && id != "WL"
+                                            && id != "LL"
+                                            && seen_pl_ids.insert(id.to_string())
+                                        {
+                                            owned_playlists.push((id.to_string(), pl.title.clone()));
+                                        }
+                                    }
+                                    let remote_res = remote_playlists.read().clone();
+                                    if let Some(Ok(rpls)) = &remote_res {
+                                        for pl in rpls {
+                                            let id = pl.id.trim();
+                                            if !id.is_empty()
+                                                && id != "WL"
+                                                && id != "LL"
+                                                && seen_pl_ids.insert(id.to_string())
+                                            {
+                                                owned_playlists.push((id.to_string(), pl.title.clone()));
+                                            }
+                                        }
+                                    }
+                                    let is_loading = remote_pl_loading();
+                                    rsx! {
+                                        div { class: "card-sub", style: "margin-bottom: 6px; font-weight: 600;", {tr(&ui_lang, "YouTube Playlists")} }
+                                        for (rid, rtitle) in owned_playlists.iter() {
+                                            {
+                                                let rid = rid.clone();
+                                                let rtitle = rtitle.clone();
+                                                let added = remote_added_ids.read().contains(&rid);
+                                                let yt = ctx.yt.clone();
+                                                let vid = video_id.clone();
+                                                let u_lang = ui_lang.clone();
+                                                let rid_btn = rid.clone();
                                                 rsx! {
-                                                    for rpl in unmirrored.into_iter() {
-                                                        {
-                                                            let rid = rpl.id.clone();
-                                                            let rtitle = rpl.title.clone();
-                                                            let added = remote_added_ids.read().contains(&rid);
-                                                            let yt = ctx.yt.clone();
-                                                            let store = ctx.store.clone();
-                                                            let item_clone = current_video_item.clone();
-                                                            let vid = video_id.clone();
-                                                            let u_lang = ui_lang.clone();
-                                                            let mut nav_r = nav;
-                                                            rsx! {
-                                                                button {
-                                                                    class: "popover-item",
-                                                                    key: "rpl-{rid}",
-                                                                    onclick: move |_| {
-                                                                        let rid = rid.clone();
-                                                                        let vid = vid.clone();
-                                                                        let yt = yt.clone();
-                                                                        let store = store.clone();
-                                                                        let item_clone = item_clone.clone();
-                                                                        let lang = u_lang.clone();
-                                                                        let was_added = remote_added_ids.peek().contains(&rid);
-                                                                        spawn(async move {
-                                                                            if was_added {
-                                                                                match yt.playlist_find_set_video_id(&rid, &vid).await {
-                                                                                    Ok(Some(svid)) => {
-                                                                                        match yt.playlist_remove_videos(&rid, &[svid.as_str()]).await {
-                                                                                            Ok(()) => {
-                                                                                                remote_added_ids.write().remove(&rid);
-                                                                                                if rid == "WL" {
-                                                                                                    wl_remote_saved.set(Some(false));
-                                                                                                }
-                                                                                                if let Some(lid) = store.playlist_by_yt_id(&rid) {
-                                                                                                    store.playlist_remove(lid, &vid);
-                                                                                                    nav_r.bump_playlists();
-                                                                                                }
-                                                                                                action_status.set(Some((false, tr(&lang, "Removed from playlist").into())));
-                                                                                            }
-                                                                                            Err(e) => action_status.set(Some((true, e.to_string()))),
-                                                                                        }
-                                                                                    }
-                                                                                    Ok(None) => {
-                                                                                        remote_added_ids.write().remove(&rid);
-                                                                                        if rid == "WL" {
-                                                                                            wl_remote_saved.set(Some(false));
-                                                                                        }
-                                                                                    }
-                                                                                    Err(e) => action_status.set(Some((true, e.to_string()))),
-                                                                                }
-                                                                            } else {
-                                                                                match yt.playlist_add_videos(&rid, &[vid.as_str()]).await {
-                                                                                    Ok(()) => {
-                                                                                        remote_added_ids.write().insert(rid.clone());
-                                                                                        if rid == "WL" {
-                                                                                            wl_remote_saved.set(Some(true));
-                                                                                        }
-                                                                                        if let Some(lid) = store.playlist_by_yt_id(&rid) {
-                                                                                            store.playlist_add(lid, &item_clone);
-                                                                                            nav_r.bump_playlists();
-                                                                                        }
-                                                                                        action_status.set(Some((false, tr(&lang, "Saved to YouTube playlist").into())));
-                                                                                    }
-                                                                                    Err(e) => action_status.set(Some((true, e.to_string()))),
-                                                                                }
-                                                                            }
-                                                                        });
-                                                                    },
-                                                                    span { "{rtitle}" }
-                                                                    if added {
-                                                                        IconCheck { size: 15 }
-                                                                    } else {
-                                                                        IconPlus { size: 15 }
+                                                    button {
+                                                        class: "popover-item",
+                                                        key: "rpl-{rid}",
+                                                        r#type: "button",
+                                                        onclick: move |_| {
+                                                            let rid = rid_btn.clone();
+                                                            let vid = vid.clone();
+                                                            let yt = yt.clone();
+                                                            let lang = u_lang.clone();
+                                                            let was_added = remote_added_ids.peek().contains(&rid);
+                                                            spawn(async move {
+                                                                if was_added {
+                                                                    match yt.playlist_remove_video_by_id(&rid, &vid).await {
+                                                                        Ok(()) => {
+                                                                            remote_added_ids.write().remove(&rid);
+                                                                            action_status.set(Some((
+                                                                                false,
+                                                                                tr(&lang, "Removed from playlist").into(),
+                                                                            )));
+                                                                        }
+                                                                        Err(e) => action_status.set(Some((true, e.to_string()))),
+                                                                    }
+                                                                } else {
+                                                                    match yt.playlist_add_videos(&rid, &[vid.as_str()]).await {
+                                                                        Ok(()) => {
+                                                                            remote_added_ids.write().insert(rid);
+                                                                            action_status.set(Some((
+                                                                                false,
+                                                                                tr(&lang, "Saved to YouTube playlist").into(),
+                                                                            )));
+                                                                        }
+                                                                        Err(e) => action_status.set(Some((true, e.to_string()))),
                                                                     }
                                                                 }
-                                                            }
+                                                            });
+                                                        },
+                                                        span { "{rtitle}" }
+                                                        if added {
+                                                            IconCheck { size: 15 }
+                                                        } else {
+                                                            IconPlus { size: 15 }
                                                         }
                                                     }
                                                 }
                                             }
-                                        },
-                                        Some(Err(e)) => rsx! {
-                                            div { class: "card-sub", style: "color: var(--err-text); margin-bottom: 6px;", "{e}" }
+                                        }
+                                        if is_loading {
+                                            div {
+                                                class: "card-sub",
+                                                style: if owned_playlists.is_empty() { "" } else { "margin-top: 4px;" },
+                                                {tr(&ui_lang, "Loading...")}
+                                            }
+                                        } else if let Some(Err(e)) = &remote_res {
+                                            div {
+                                                class: "card-sub",
+                                                style: "color: var(--err-text); margin-top: 4px; margin-bottom: 6px;",
+                                                "{e}"
+                                            }
                                             button {
                                                 class: "btn",
                                                 r#type: "button",
                                                 style: "padding: 4px 10px; font-size: 12px;",
                                                 onclick: {
-                                                    let yt = ctx.yt.clone();
+                                                    let yt_retry = ctx.yt.clone();
                                                     move |_| {
                                                         if !*remote_pl_loading.peek() {
-                                                            remote_pl_loading.set(true);
-                                                            let yt = yt.clone();
-                                                            spawn(async move {
-                                                                let res = yt.remote_playlists().await.map_err(|e| e.to_string());
-                                                                remote_playlists.set(Some(res));
-                                                                remote_pl_loading.set(false);
-                                                            });
+                                                            fetch_owned_playlists(
+                                                                yt_retry.clone(),
+                                                                *auth.version.peek(),
+                                                                remote_pl_auth_ver,
+                                                                remote_pl_loading,
+                                                                remote_playlists,
+                                                            );
                                                         }
                                                     }
                                                 },
                                                 {tr(&ui_lang, "Retry")}
                                             }
-                                        },
-                                        None => rsx! {},
+                                        } else if owned_playlists.is_empty() {
+                                            div { class: "card-sub", {tr(&ui_lang, "No YouTube playlists found.")} }
+                                        }
+                                        form {
+                                            class: "row-gap",
+                                            style: "margin-top: 8px; flex-wrap: nowrap;",
+                                            onsubmit: {
+                                                let yt = ctx.yt.clone();
+                                                let vid = video_id.clone();
+                                                let ok_lbl = tr(&ui_lang, "Playlist created").to_string();
+                                                let mut nav_c = nav;
+                                                let auth_c = auth;
+                                                move |e| {
+                                                    e.prevent_default();
+                                                    if *creating_pl.peek() || !*auth.has_web.peek() {
+                                                        return;
+                                                    }
+                                                    let name = new_pl_name.peek().trim().to_string();
+                                                    if name.is_empty() {
+                                                        return;
+                                                    }
+                                                    new_pl_name.set(String::new());
+                                                    creating_pl.set(true);
+                                                    let yt = yt.clone();
+                                                    let vid = vid.clone();
+                                                    let ok_lbl = ok_lbl.clone();
+                                                    spawn(async move {
+                                                        match yt
+                                                            .playlist_create(
+                                                                &name,
+                                                                yt_core::PlaylistPrivacy::Private,
+                                                                &[vid.as_str()],
+                                                            )
+                                                            .await
+                                                        {
+                                                            Ok(yt_id) => {
+                                                                remote_added_ids.write().insert(yt_id.clone());
+                                                                {
+                                                                    let mut mpls = membership_playlists.write();
+                                                                    if !mpls.iter().any(|(id, _)| id == &yt_id) {
+                                                                        mpls.push((yt_id, name.clone()));
+                                                                    }
+                                                                }
+                                                                let _ = crate::playlist_sync::refresh_cloud_playlists(&yt, auth_c).await;
+                                                                nav_c.bump_playlists();
+                                                                action_status.set(Some((false, ok_lbl)));
+                                                            }
+                                                            Err(e) => {
+                                                                action_status.set(Some((true, e.to_string())));
+                                                            }
+                                                        }
+                                                        creating_pl.set(false);
+                                                    });
+                                                }
+                                            },
+                                            input {
+                                                class: "text-input",
+                                                style: "min-width: 0; flex: 1; padding: 5px 8px;",
+                                                placeholder: tr(&ui_lang, "New playlist name"),
+                                                value: "{new_pl_name()}",
+                                                oninput: move |e| new_pl_name.set(e.value()),
+                                            }
+                                            button {
+                                                class: "btn",
+                                                r#type: "submit",
+                                                disabled: creating_pl(),
+                                                style: "padding: 5px 10px;",
+                                                {tr(&ui_lang, "Create")}
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -2534,22 +2467,14 @@ pub fn WatchPage(
                 }
 
                 {
-                    let resolved_pl: Option<(String, Option<String>, Vec<VideoItem>)> = watch
+                    let resolved_pl: Option<(String, String, Vec<VideoItem>)> = watch
                         .as_ref()
                         .and_then(|w| w.playlist.as_ref())
                         .filter(|pl| !pl.items.is_empty())
-                        .map(|pl| (pl.title.clone(), Some(pl.id.clone()), pl.items.clone()))
-                        .or_else(|| {
-                            player
-                                .local_playlist_context
-                                .read()
-                                .clone()
-                                .filter(|(_, items)| items.iter().any(|v| v.id == video_id))
-                                .map(|(title, items)| (title, None, items))
-                        });
+                        .map(|pl| (pl.title.clone(), pl.id.clone(), pl.items.clone()));
                     let shuffle_on = (player.shuffle)();
                     let repeat_mode = (player.repeat_mode)();
-                    if let Some((pl_title, pl_id_opt, pl_items)) = resolved_pl {
+                    if let Some((pl_title, pl_id, pl_items)) = resolved_pl {
                         let cur_pos = pl_items
                             .iter()
                             .position(|v| v.id == video_id)
@@ -2612,7 +2537,7 @@ pub fn WatchPage(
                                 div { class: "watch-playlist-scroll",
                                     for (pidx, pv) in pl_items.iter().enumerate() {
                                         {
-                                            let pid_nav = pl_id_opt.clone();
+                                            let pid_nav = pl_id.clone();
                                             let vid_id = pv.id.clone();
                                             let is_cur = pv.id == video_id;
                                             let pl_items_click = pl_items.clone();
@@ -2626,8 +2551,8 @@ pub fn WatchPage(
                                                     },
                                                     key: "pl-{pv.id}-{pidx}",
                                                     onclick: move |_| {
-                                                        player.set_queue_and_play(pl_items_click.clone(), pidx, pid_nav.clone());
-                                                        nav.navigate(Route::watch(vid_id.clone(), pid_nav.clone()));
+                                                        player.set_queue_and_play(pl_items_click.clone(), pidx, Some(pid_nav.clone()));
+                                                        nav.navigate(Route::watch(vid_id.clone(), Some(pid_nav.clone())));
                                                     },
                                                     div { class: "thumb-wrap",
                                                         img { class: "thumb-img", src: "{pv.thumbnail}", loading: "lazy" }
@@ -2712,7 +2637,6 @@ pub fn WatchPage(
                                         } else {
                                             nav.navigate(Route::Playlist {
                                                 playlist_id: pid.clone(),
-                                                is_local: false,
                                             });
                                         }
                                     },

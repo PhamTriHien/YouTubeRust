@@ -2168,6 +2168,38 @@ impl YtClient {
         check_innertube_error(&r)
     }
 
+    pub async fn playlist_remove_video_by_id(
+        &self,
+        playlist_id: &str,
+        video_id: &str,
+    ) -> Result<()> {
+        if !self.has_web_auth() {
+            return Err(YtError::AuthRequired("web sign-in required".into()));
+        }
+        let playlist_id = normalize_playlist_id(playlist_id);
+        let fast_res = self
+            .call_web_authed(
+                "browse/edit_playlist",
+                json!({
+                    "playlistId": playlist_id,
+                    "actions": [build_remove_video_by_id_action(video_id)],
+                }),
+            )
+            .await
+            .and_then(|r| check_innertube_error(&r));
+        match fast_res {
+            Ok(()) => Ok(()),
+            Err(err @ (YtError::AuthRequired(_) | YtError::AuthFailed(_))) => Err(err),
+            Err(_) => {
+                if let Some(svid) = self.playlist_find_set_video_id(&playlist_id, video_id).await? {
+                    self.playlist_remove_videos(&playlist_id, &[svid.as_str()])
+                        .await?;
+                }
+                Ok(())
+            }
+        }
+    }
+
     pub async fn playlist_delete(&self, playlist_id: &str) -> Result<()> {
         let r = self
             .call_web_authed("playlist/delete", json!({ "playlistId": playlist_id }))
@@ -2732,7 +2764,7 @@ fn parse_tv_subscribed_channels(r: &Value) -> Vec<ChannelItem> {
     out
 }
 
-fn normalize_playlist_id(raw: &str) -> String {
+pub(crate) fn normalize_playlist_id(raw: &str) -> String {
     let trimmed = raw.trim();
     if let Some(rest) = trimmed.strip_prefix("VL")
         && !rest.is_empty()
@@ -3261,6 +3293,13 @@ pub(crate) fn build_playlist_update_meta_actions(
         }));
     }
     actions
+}
+
+pub(crate) fn build_remove_video_by_id_action(video_id: &str) -> Value {
+    json!({
+        "action": "ACTION_REMOVE_VIDEO_BY_VIDEO_ID",
+        "removedVideoId": video_id,
+    })
 }
 
 pub(crate) fn resolve_live_chat_params(
@@ -5478,5 +5517,38 @@ youtube.com\tFALSE\t/\tTRUE\t1800000000\tSID\tsid_val
         assert_eq!(client.auth_generation(), gen_before + 1);
         assert!(!client.take_auth_dirty());
         assert!(!client.take_studio_oauth_dirty());
+    }
+
+    #[test]
+    fn builds_remove_video_by_id_action() {
+        assert_eq!(
+            build_remove_video_by_id_action("dQw4w9WgXcQ"),
+            json!({
+                "action": "ACTION_REMOVE_VIDEO_BY_VIDEO_ID",
+                "removedVideoId": "dQw4w9WgXcQ"
+            })
+        );
+    }
+
+    #[test]
+    fn normalize_playlist_id_strips_optional_vl_prefix() {
+        assert_eq!(normalize_playlist_id("VLPLabc123"), "PLabc123");
+        assert_eq!(normalize_playlist_id(" VLWL "), "WL");
+        assert_eq!(normalize_playlist_id("VLLL"), "LL");
+        assert_eq!(normalize_playlist_id("PLabc123"), "PLabc123");
+        assert_eq!(normalize_playlist_id("OLAK5uy_abc"), "OLAK5uy_abc");
+        assert_eq!(normalize_playlist_id("VL"), "VL");
+        assert_eq!(normalize_playlist_id(""), "");
+    }
+
+    #[tokio::test]
+    async fn playlist_remove_video_by_id_requires_web_auth() {
+        let client = YtClient::new(Default::default()).unwrap();
+        assert!(matches!(
+            client
+                .playlist_remove_video_by_id("PL123", "dQw4w9WgXcQ")
+                .await,
+            Err(YtError::AuthRequired(_))
+        ));
     }
 }

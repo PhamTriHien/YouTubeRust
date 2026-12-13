@@ -500,7 +500,6 @@ pub fn SearchPage(query: String, initial_filter: SearchFilter) -> Element {
                                                 playlist: p,
                                                 on_open: move |pid: String| nav.navigate(Route::Playlist {
                                                     playlist_id: pid,
-                                                    is_local: false,
                                                 }),
                                             }
                                         },

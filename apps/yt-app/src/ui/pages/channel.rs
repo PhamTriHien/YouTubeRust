@@ -960,7 +960,6 @@ pub fn ChannelPage(channel_id: String) -> Element {
                                                             playlist: p,
                                                             on_open: move |pid: String| nav.navigate(Route::Playlist {
                                                                 playlist_id: pid,
-                                                                is_local: false,
                                                             }),
                                                         }
                                                     },
@@ -1038,7 +1037,6 @@ pub fn ChannelPage(channel_id: String) -> Element {
                                         playlist: p,
                                         on_open: move |pid: String| nav.navigate(Route::Playlist {
                                             playlist_id: pid,
-                                            is_local: false,
                                         }),
                                     }
                                 },

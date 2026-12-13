@@ -29,7 +29,6 @@ pub enum Route {
     },
     Playlist {
         playlist_id: String,
-        is_local: bool,
     },
     Subscriptions,
     Library {
@@ -213,6 +212,10 @@ pub struct AuthState {
     pub channels: Signal<Vec<ChannelAccount>>,
     pub accounts: Signal<Vec<SavedAccount>>,
     pub active_account_id: Signal<Option<String>>,
+    pub cloud_owned_playlists: Signal<Vec<yt_core::PlaylistItem>>,
+    pub cloud_saved_playlists: Signal<Vec<yt_core::PlaylistItem>>,
+    pub cloud_playlists_loading: Signal<bool>,
+    pub cloud_playlists_error: Signal<Option<String>>,
     pub unseen_notifs: Signal<u64>,
     pub show_auth_modal: Signal<bool>,
     pub auth_modal_mode: Signal<AuthModalMode>,
@@ -233,6 +236,13 @@ impl AuthState {
             self.auth_modal_mode.set(AuthModalMode::AddAccount);
         }
         self.show_auth_modal.set(true);
+    }
+
+    pub fn clear_cloud_playlists(&mut self) {
+        self.cloud_owned_playlists.write().clear();
+        self.cloud_saved_playlists.write().clear();
+        self.cloud_playlists_loading.set(false);
+        self.cloud_playlists_error.set(None);
     }
 
     pub fn apply_vault(&mut self, vault: AccountsVault, yt: &YtClient) {
@@ -324,7 +334,6 @@ pub struct PlayerState {
     pub shuffle_pos: Signal<usize>,
     pub offline_map: Signal<std::collections::HashMap<String, OfflineEntryMeta>>,
     pub is_offline_session: Signal<bool>,
-    pub local_playlist_context: Signal<Option<(String, Vec<VideoItem>)>>,
     /// Dispatches step delta (-1 / +1) to active Shorts view on keyboard navigation
     pub shorts_nav_req: Signal<(u64, i32)>,
     pub volume: Signal<f64>,
@@ -440,7 +449,6 @@ impl PlayerState {
     pub fn open_short(&mut self, video: VideoItem) {
         self.force_mini.set(false);
         self.is_offline_session.set(false);
-        self.local_playlist_context.set(None);
         self.initial_seek.set(None);
         self.current_time.set(0.0);
         self.duration.set(video.duration_secs.unwrap_or(0) as f64);
@@ -580,7 +588,6 @@ impl PlayerState {
         self.queue_detached.set(false);
         self.force_mini.set(false);
         self.is_offline_session.set(true);
-        self.local_playlist_context.set(None);
         self.initial_seek.set(None);
         self.current_time.set(0.0);
         self.duration.set(video.duration_secs.unwrap_or(0) as f64);

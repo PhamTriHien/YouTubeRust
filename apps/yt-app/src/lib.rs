@@ -318,6 +318,10 @@ pub fn App() -> Element {
         channels: use_signal(|| initial_sess.channels.clone()),
         accounts: use_signal(|| initial_vault.accounts),
         active_account_id: use_signal(|| initial_vault.active_id),
+        cloud_owned_playlists: use_signal(Vec::new),
+        cloud_saved_playlists: use_signal(Vec::new),
+        cloud_playlists_loading: use_signal(|| false),
+        cloud_playlists_error: use_signal(|| None::<String>),
         unseen_notifs: use_signal(|| 0u64),
         show_auth_modal: use_signal(|| false),
         auth_modal_mode: use_signal(|| AuthModalMode::AddAccount),
@@ -368,7 +372,6 @@ pub fn App() -> Element {
         shuffle_pos: use_signal(|| 0usize),
         offline_map: use_signal(std::collections::HashMap::new),
         is_offline_session: use_signal(|| false),
-        local_playlist_context: use_signal(|| None),
         shorts_nav_req: use_signal(|| (0u64, 0i32)),
         volume: use_signal(|| initial_vol),
         playback_rate: use_signal(|| initial_speed),
@@ -459,13 +462,9 @@ pub fn App() -> Element {
                     return;
                 }
                 if yt.is_signed_in()
-                    && crate::playlist_sync::sync_playlists_with_cloud(
-                        &yt,
-                        &store,
-                        yt.has_web_auth(),
-                    )
-                    .await
-                    .is_ok()
+                    && crate::playlist_sync::refresh_cloud_playlists(&yt, auth)
+                        .await
+                        .is_ok()
                     && yt.auth_generation() == expected_gen
                 {
                     nav_boot.bump_playlists();

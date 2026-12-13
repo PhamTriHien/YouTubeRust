@@ -44,6 +44,48 @@ fn copy_to_clipboard(text: &str) {
     let _ = document::eval(&script);
 }
 
+type PlaylistMemberships = Vec<(String, String, bool)>;
+
+fn fetch_video_memberships(
+    yt: yt_core::YtClient,
+    vid: String,
+    track_id: Signal<String>,
+    mem_auth_ver: Signal<u64>,
+    mut mem_loading: Signal<bool>,
+    mut memberships: Signal<Option<Result<PlaylistMemberships, String>>>,
+    mut wl_remote_in: Signal<Option<bool>>,
+) {
+    let req_auth_ver = *mem_auth_ver.peek();
+    mem_loading.set(true);
+    spawn(async move {
+        let res = yt.video_playlist_memberships(&vid).await;
+        if *track_id.peek() != vid || *mem_auth_ver.peek() != req_auth_ver {
+            return;
+        }
+        match res {
+            Ok(items) => {
+                let mut wl_flag = None;
+                let mut filtered = Vec::with_capacity(items.len());
+                for (pid, pname, sel) in items {
+                    if pid == "WL" {
+                        wl_flag = Some(sel);
+                    } else if pid != "LL" && !pid.is_empty() {
+                        filtered.push((pid, pname, sel));
+                    }
+                }
+                if let Some(sel) = wl_flag {
+                    wl_remote_in.set(Some(sel));
+                }
+                memberships.set(Some(Ok(filtered)));
+            }
+            Err(e) => {
+                memberships.set(Some(Err(e.to_string())));
+            }
+        }
+        mem_loading.set(false);
+    });
+}
+
 #[component]
 pub fn VideoCard(
     video: VideoItem,
@@ -52,8 +94,8 @@ pub fn VideoCard(
     on_channel: EventHandler<String>,
 ) -> Element {
     let ctx = use_context::<AppContext>();
-    let mut nav = use_context::<NavState>();
-    let auth = use_context::<AuthState>();
+    let nav = use_context::<NavState>();
+    let mut auth = use_context::<AuthState>();
     let mut player = use_context::<PlayerState>();
     let settings = nav.settings.read().clone();
     let ui_lang = settings.ui_language.clone();
@@ -63,7 +105,9 @@ pub fn VideoCard(
     let mut menu_open = use_signal(|| false);
     let mut show_pl_sub = use_signal(|| false);
     let mut menu_feedback = use_signal(|| None::<String>);
-    let mut pl_ver = use_signal(|| 0u64);
+    let mut memberships = use_signal(|| None::<Result<PlaylistMemberships, String>>);
+    let mut mem_loading = use_signal(|| false);
+    let mut mem_auth_ver = use_signal(|| *auth.version.peek());
     let mut wl_remote_in = use_signal(|| None::<bool>);
     let mut wl_added = use_signal(|| false);
     let mut wl_seq = use_signal(|| 0u64);
@@ -76,6 +120,18 @@ pub fn VideoCard(
         menu_feedback.set(None);
         wl_remote_in.set(None);
         wl_added.set(false);
+        memberships.set(None);
+        mem_loading.set(false);
+    }
+
+    let cur_auth_ver = *auth.version.read();
+    if cur_auth_ver != *mem_auth_ver.peek() {
+        mem_auth_ver.set(cur_auth_ver);
+        memberships.set(None);
+        mem_loading.set(false);
+        wl_remote_in.set(None);
+        wl_added.set(false);
+        menu_feedback.set(None);
     }
 
     let mut prev_escape = use_signal(|| *nav.escape_tick.peek());
@@ -144,20 +200,9 @@ pub fn VideoCard(
         }
     });
 
-    let _ = pl_ver();
-    let _ = (nav.playlists_ver)();
     let has_web = *auth.has_web.read();
-    let local_playlists = ctx.store.playlists();
-    let local_wl_id = local_playlists
-        .iter()
-        .find(|p| p.name.eq_ignore_ascii_case("Watch later"))
-        .map(|p| p.id);
-    let in_local_wl = local_wl_id.is_some_and(|id| ctx.store.playlist_contains(id, &video.id));
-    let in_wl = if has_web {
-        wl_remote_in().unwrap_or(in_local_wl || wl_added())
-    } else {
-        in_local_wl
-    };
+    let signed_in = *auth.signed_in.read();
+    let in_wl = has_web && (wl_remote_in() == Some(true) || wl_added());
 
     let vid_open = video.clone();
     let vid_next = video.clone();
@@ -234,36 +279,48 @@ pub fn VideoCard(
                         },
                         aria_label: crate::i18n::tr(&ui_lang, "Watch Later"),
                         onclick: {
-                            let store = ctx.store.clone();
                             let yt = ctx.yt.clone();
                             move |e: MouseEvent| {
                                 e.stop_propagation();
-                                if let Some(wl) = store
-                                    .playlists()
-                                    .into_iter()
-                                    .find(|p| p.name.eq_ignore_ascii_case("Watch later"))
-                                {
-                                    store.playlist_add(wl.id, &vid_wl);
+                                if !*auth.has_web.peek() {
+                                    if *auth.signed_in.peek() {
+                                        auth.open_connect_method();
+                                    } else {
+                                        auth.open_add_account();
+                                    }
+                                    return;
                                 }
-                                if *auth.has_web.peek() {
-                                    let yt = yt.clone();
-                                    let vid_id = vid_wl.id.clone();
-                                    spawn(async move {
-                                        if yt.playlist_add_videos("WL", &[&vid_id]).await.is_ok() {
-                                            wl_remote_in.set(Some(true));
-                                        }
-                                    });
-                                } else {
-                                    let n = *pl_ver.peek() + 1;
-                                    pl_ver.set(n);
-                                }
-                                let next_seq = *wl_seq.peek() + 1;
-                                wl_seq.set(next_seq);
-                                wl_added.set(true);
+                                let yt = yt.clone();
+                                let vid_id = vid_wl.id.clone();
+                                let req_auth_ver = *mem_auth_ver.peek();
                                 spawn(async move {
-                                    tokio::time::sleep(Duration::from_millis(1400)).await;
-                                    if *wl_seq.peek() == next_seq {
-                                        wl_added.set(false);
+                                    match yt.playlist_add_videos("WL", &[vid_id.as_str()]).await {
+                                        Ok(()) => {
+                                            if *track_id.peek() != vid_id
+                                                || *mem_auth_ver.peek() != req_auth_ver
+                                            {
+                                                return;
+                                            }
+                                            wl_remote_in.set(Some(true));
+                                            let next_seq = *wl_seq.peek() + 1;
+                                            wl_seq.set(next_seq);
+                                            wl_added.set(true);
+                                            spawn(async move {
+                                                tokio::time::sleep(Duration::from_millis(1400))
+                                                    .await;
+                                                if *wl_seq.peek() == next_seq {
+                                                    wl_added.set(false);
+                                                }
+                                            });
+                                        }
+                                        Err(e) => {
+                                            tracing::warn!(video_id = %vid_id, error = %e, "Watch Later add failed");
+                                            if *track_id.peek() == vid_id
+                                                && *mem_auth_ver.peek() == req_auth_ver
+                                            {
+                                                menu_feedback.set(Some(e.to_string()));
+                                            }
+                                        }
                                     }
                                 });
                             }
@@ -427,43 +484,60 @@ pub fn VideoCard(
                                 class: "popover-item",
                                 r#type: "button",
                                 onclick: {
-                                    let store = ctx.store.clone();
                                     let yt = ctx.yt.clone();
                                     let vid = vid_menu_wl.clone();
                                     move |_| {
-                                        let currently_in = in_wl;
-                                        if let Some(lid) = local_wl_id {
-                                            if currently_in {
-                                                store.playlist_remove(lid, &vid.id);
-                                            } else {
-                                                store.playlist_add(lid, &vid);
-                                            }
-                                            let n = *pl_ver.peek() + 1;
-                                            pl_ver.set(n);
-                                        }
-                                        if *auth.has_web.peek() {
-                                            let yt = yt.clone();
-                                            let video_id = vid.id.clone();
-                                            spawn(async move {
-                                                if currently_in {
-                                                    match yt.playlist_find_set_video_id("WL", &video_id).await {
-                                                        Ok(Some(svid)) => {
-                                                            if yt.playlist_remove_videos("WL", &[svid.as_str()]).await.is_ok() {
-                                                                wl_remote_in.set(Some(false));
-                                                            }
-                                                        }
-                                                        Ok(None) => {
-                                                            wl_remote_in.set(Some(false));
-                                                        }
-                                                        Err(_) => {}
-                                                    }
-                                                } else if yt.playlist_add_videos("WL", &[video_id.as_str()]).await.is_ok() {
-                                                    wl_remote_in.set(Some(true));
-                                                }
-                                            });
-                                        }
                                         menu_open.set(false);
                                         show_pl_sub.set(false);
+                                        if !*auth.has_web.peek() {
+                                            if *auth.signed_in.peek() {
+                                                auth.open_connect_method();
+                                            } else {
+                                                auth.open_add_account();
+                                            }
+                                            return;
+                                        }
+                                        let currently_in = in_wl;
+                                        menu_feedback.set(None);
+                                        let yt = yt.clone();
+                                        let video_id = vid.id.clone();
+                                        let req_auth_ver = *mem_auth_ver.peek();
+                                        spawn(async move {
+                                            let res = if currently_in {
+                                                yt.playlist_remove_video_by_id("WL", &video_id)
+                                                    .await
+                                            } else {
+                                                yt.playlist_add_videos("WL", &[video_id.as_str()])
+                                                    .await
+                                            };
+                                            if *track_id.peek() != video_id
+                                                || *mem_auth_ver.peek() != req_auth_ver
+                                            {
+                                                return;
+                                            }
+                                            match res {
+                                                Ok(()) => {
+                                                    let next_state = !currently_in;
+                                                    wl_remote_in.set(Some(next_state));
+                                                    if !next_state {
+                                                        wl_added.set(false);
+                                                    }
+                                                    if let Some(Ok(list)) =
+                                                        memberships.write().as_mut()
+                                                    {
+                                                        for (pid, _, sel) in list.iter_mut() {
+                                                            if pid == "WL" {
+                                                                *sel = next_state;
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                                Err(e) => {
+                                                    tracing::warn!(video_id = %video_id, error = %e, "Watch Later toggle failed");
+                                                    menu_feedback.set(Some(e.to_string()));
+                                                }
+                                            }
+                                        });
                                     }
                                 },
                                 span { style: "display: inline-flex; align-items: center; gap: 8px;",
@@ -481,9 +555,29 @@ pub fn VideoCard(
                             button {
                                 class: "popover-item",
                                 r#type: "button",
-                                onclick: move |_| {
-                                    let cur = *show_pl_sub.peek();
-                                    show_pl_sub.set(!cur);
+                                onclick: {
+                                    let yt = ctx.yt.clone();
+                                    let vid = vid_menu_pl.id.clone();
+                                    move |_| {
+                                        let next = !*show_pl_sub.peek();
+                                        show_pl_sub.set(next);
+                                        if next
+                                            && *auth.has_web.peek()
+                                            && memberships.peek().is_none()
+                                            && !*mem_loading.peek()
+                                        {
+                                            menu_feedback.set(None);
+                                            fetch_video_memberships(
+                                                yt.clone(),
+                                                vid.clone(),
+                                                track_id,
+                                                mem_auth_ver,
+                                                mem_loading,
+                                                memberships,
+                                                wl_remote_in,
+                                            );
+                                        }
+                                    }
                                 },
                                 span { style: "display: inline-flex; align-items: center; gap: 8px;",
                                     IconPlaylists { size: 15 }
@@ -499,65 +593,148 @@ pub fn VideoCard(
                             if show_pl_sub() {
                                 div {
                                     style: "padding: 4px 6px; margin: 2px 0 4px; border-top: 1px solid var(--border); border-bottom: 1px solid var(--border); max-height: 150px; overflow-y: auto;",
-                                    for pl in local_playlists.iter() {
-                                        {
-                                            let pid = pl.id;
-                                            let yt_pid_opt = pl.yt_id.clone();
-                                            let pname = if pl.protected && pl.name.eq_ignore_ascii_case("Watch later") {
-                                                crate::i18n::tr(&ui_lang, "Watch Later").to_string()
-                                            } else {
-                                                pl.name.clone()
-                                            };
-                                            let contains = ctx.store.playlist_contains(pid, &vid_menu_pl.id);
-                                            let store = ctx.store.clone();
-                                            let yt_pl = ctx.yt.clone();
-                                            let v_add = vid_menu_pl.clone();
-                                            rsx! {
-                                                button {
-                                                    class: "popover-item",
-                                                    key: "card-pl-{pid}",
-                                                    r#type: "button",
-                                                    style: "font-size: 12.5px; padding: 5px 8px;",
-                                                    onclick: move |_| {
-                                                        if contains {
-                                                            store.playlist_remove(pid, &v_add.id);
-                                                        } else {
-                                                            store.playlist_add(pid, &v_add);
+                                    if !has_web {
+                                        button {
+                                            class: "popover-item",
+                                            r#type: "button",
+                                            style: "font-size: 12.5px; padding: 5px 8px;",
+                                            onclick: move |_| {
+                                                menu_open.set(false);
+                                                show_pl_sub.set(false);
+                                                if *auth.signed_in.peek() {
+                                                    auth.open_connect_method();
+                                                } else {
+                                                    auth.open_add_account();
+                                                }
+                                            },
+                                            span {
+                                                if signed_in {
+                                                    {crate::i18n::tr(&ui_lang, "Connect Browser or Cookies to manage playlists")}
+                                                } else {
+                                                    {crate::i18n::tr(&ui_lang, "Sign in")}
+                                                }
+                                            }
+                                        }
+                                    } else if mem_loading() {
+                                        div {
+                                            class: "card-sub",
+                                            style: "padding: 5px 8px; font-size: 12px;",
+                                            {crate::i18n::tr(&ui_lang, "Loading...")}
+                                        }
+                                    } else {
+                                        match memberships.read().clone() {
+                                            Some(Ok(pls)) => {
+                                                if pls.is_empty() {
+                                                    rsx! {
+                                                        div {
+                                                            class: "card-sub",
+                                                            style: "padding: 5px 8px; font-size: 12px;",
+                                                            {crate::i18n::tr(&ui_lang, "No YouTube playlists found.")}
                                                         }
-                                                        menu_feedback.set(None);
-                                                        if let Some(yt_pid) = yt_pid_opt.clone()
-                                                            && *auth.has_web.peek()
-                                                        {
-                                                            let yt = yt_pl.clone();
-                                                            let vid_id = v_add.id.clone();
-                                                            spawn(async move {
-                                                                if contains {
-                                                                    match yt.playlist_find_set_video_id(&yt_pid, &vid_id).await {
-                                                                        Ok(Some(svid)) => {
-                                                                            if let Err(e) = yt.playlist_remove_videos(&yt_pid, &[svid.as_str()]).await {
-                                                                                menu_feedback.set(Some(e.to_string()));
-                                                                            }
+                                                    }
+                                                } else {
+                                                    rsx! {
+                                                        for (pid, pname, selected) in pls.into_iter() {
+                                                            {
+                                                                let yt_pl = ctx.yt.clone();
+                                                                let vid_id = vid_menu_pl.id.clone();
+                                                                let pid_btn = pid.clone();
+                                                                rsx! {
+                                                                    button {
+                                                                        class: "popover-item",
+                                                                        key: "card-pl-{pid}",
+                                                                        r#type: "button",
+                                                                        style: "font-size: 12.5px; padding: 5px 8px;",
+                                                                        onclick: move |_| {
+                                                                            menu_feedback.set(None);
+                                                                            let yt = yt_pl.clone();
+                                                                            let pid_req = pid_btn.clone();
+                                                                            let vid_req = vid_id.clone();
+                                                                            let req_auth_ver = *mem_auth_ver.peek();
+                                                                            let currently_selected = memberships
+                                                                                .peek()
+                                                                                .as_ref()
+                                                                                .and_then(|r| r.as_ref().ok())
+                                                                                .and_then(|list| {
+                                                                                    list.iter()
+                                                                                        .find(|(id, _, _)| id == &pid_req)
+                                                                                        .map(|(_, _, sel)| *sel)
+                                                                                })
+                                                                                .unwrap_or(selected);
+                                                                            spawn(async move {
+                                                                                let res = if currently_selected {
+                                                                                    yt.playlist_remove_video_by_id(&pid_req, &vid_req).await
+                                                                                } else {
+                                                                                    yt.playlist_add_videos(&pid_req, &[vid_req.as_str()]).await
+                                                                                };
+                                                                                if *track_id.peek() != vid_req
+                                                                                    || *mem_auth_ver.peek() != req_auth_ver
+                                                                                {
+                                                                                    return;
+                                                                                }
+                                                                                match res {
+                                                                                    Ok(()) => {
+                                                                                        if let Some(Ok(list)) =
+                                                                                            memberships.write().as_mut()
+                                                                                        {
+                                                                                            for (id, _, sel) in list.iter_mut() {
+                                                                                                if id == &pid_req {
+                                                                                                    *sel = !currently_selected;
+                                                                                                }
+                                                                                            }
+                                                                                        }
+                                                                                    }
+                                                                                    Err(e) => {
+                                                                                        menu_feedback.set(Some(e.to_string()));
+                                                                                    }
+                                                                                }
+                                                                            });
+                                                                        },
+                                                                        span { style: "overflow: hidden; text-overflow: ellipsis; white-space: nowrap;", "{pname}" }
+                                                                        if selected {
+                                                                            IconCheck { size: 14 }
+                                                                        } else {
+                                                                            IconPlus { size: 14 }
                                                                         }
-                                                                        Ok(None) => {}
-                                                                        Err(e) => menu_feedback.set(Some(e.to_string())),
                                                                     }
-                                                                } else if let Err(e) = yt.playlist_add_videos(&yt_pid, &[vid_id.as_str()]).await {
-                                                                    menu_feedback.set(Some(e.to_string()));
                                                                 }
-                                                            });
+                                                            }
                                                         }
-                                                        let n = *pl_ver.peek() + 1;
-                                                        pl_ver.set(n);
-                                                        nav.bump_playlists();
-                                                    },
-                                                    span { style: "overflow: hidden; text-overflow: ellipsis; white-space: nowrap;", "{pname}" }
-                                                    if contains {
-                                                        IconCheck { size: 14 }
-                                                    } else {
-                                                        IconPlus { size: 14 }
                                                     }
                                                 }
                                             }
+                                            Some(Err(err)) => rsx! {
+                                                div {
+                                                    class: "card-sub",
+                                                    style: "padding: 5px 8px; font-size: 12px; color: var(--err-text);",
+                                                    "{err}"
+                                                }
+                                                button {
+                                                    class: "popover-item",
+                                                    r#type: "button",
+                                                    style: "font-size: 12px; padding: 4px 8px;",
+                                                    onclick: {
+                                                        let yt = ctx.yt.clone();
+                                                        let vid = vid_menu_pl.id.clone();
+                                                        move |_| {
+                                                            if !*mem_loading.peek() && *auth.has_web.peek() {
+                                                                menu_feedback.set(None);
+                                                                fetch_video_memberships(
+                                                                    yt.clone(),
+                                                                    vid.clone(),
+                                                                    track_id,
+                                                                    mem_auth_ver,
+                                                                    mem_loading,
+                                                                    memberships,
+                                                                    wl_remote_in,
+                                                                );
+                                                            }
+                                                        }
+                                                    },
+                                                    span { {crate::i18n::tr(&ui_lang, "Retry")} }
+                                                }
+                                            },
+                                            None => rsx! {},
                                         }
                                     }
                                 }
@@ -1239,7 +1416,6 @@ pub fn PostCard(post: PostItem, on_channel: EventHandler<String>) -> Element {
                             onclick: move |_| {
                                 nav.navigate(Route::Playlist {
                                     playlist_id: pl_id.clone(),
-                                    is_local: false,
                                 });
                             },
                             if let Some(th) = thumb.as_deref().filter(|s| !s.trim().is_empty()) {

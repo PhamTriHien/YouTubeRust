@@ -120,7 +120,6 @@ pub fn AuthModal() -> Element {
             ctx.yt.clear_stream_cache();
             auth.refresh_from_client(&ctx.yt, &ctx.store);
             let yt = ctx.yt.clone();
-            let store = ctx.store.clone();
             let mut nav_sync = nav;
             let expected_gen = yt.auth_generation();
             spawn(async move {
@@ -131,13 +130,9 @@ pub fn AuthModal() -> Element {
                     auth.unseen_notifs.set(cnt);
                 }
                 if yt.is_signed_in()
-                    && crate::playlist_sync::sync_playlists_with_cloud(
-                        &yt,
-                        &store,
-                        false,
-                    )
-                    .await
-                    .is_ok()
+                    && crate::playlist_sync::refresh_cloud_playlists(&yt, auth)
+                        .await
+                        .is_ok()
                     && yt.auth_generation() == expected_gen
                 {
                     nav_sync.bump_playlists();
