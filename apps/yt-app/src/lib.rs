@@ -370,7 +370,10 @@ pub fn App() -> Element {
             let queue_open = (player.show_queue)();
             let is_fs = (player.is_fullscreen)();
             let can_back = nav.can_back();
-            android::set_can_handle_back(show_modal || queue_open || is_fs || can_back);
+            let in_media = matches!(nav.current(), Route::Watch { .. } | Route::Shorts { .. });
+            android::set_can_handle_back(
+                show_modal || queue_open || is_fs || can_back || in_media,
+            );
         });
 
         use_hook(move || {
@@ -389,6 +392,8 @@ pub fn App() -> Element {
                         state::set_native_fullscreen(false);
                     } else if nav.can_back() {
                         nav.back();
+                    } else if matches!(nav.current(), Route::Watch { .. } | Route::Shorts { .. }) {
+                        nav.navigate(Route::Home);
                     }
                 }
             });
@@ -636,8 +641,15 @@ pub fn App() -> Element {
     if *native_glass.read() {
         shell_class.push_str(" native-glass");
     }
-    if matches!(nav.current(), Route::Shorts { .. }) {
+    let cur_route = nav.current();
+    let has_mini = player.active.read().is_some()
+        && !matches!(cur_route, Route::Shorts { .. })
+        && (!matches!(cur_route, Route::Watch { .. }) || *player.force_mini.read());
+    if matches!(cur_route, Route::Shorts { .. }) {
         shell_class.push_str(" route-shorts");
+    }
+    if has_mini {
+        shell_class.push_str(" has-mini-player");
     }
     let body_class = if *nav.sidebar_collapsed.read() {
         "shell-body sidebar-is-collapsed"

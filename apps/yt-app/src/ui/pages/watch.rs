@@ -614,6 +614,9 @@ pub fn WatchPage(
     use_effect(move || {
         let req_start = prop_start();
         player.loop_playback.set(false);
+        if *player.force_mini.peek() {
+            player.force_mini.set(false);
+        }
         let active_id = player.active.peek().as_ref().map(|a| a.video.id.clone());
         if active_id.as_deref() != Some(vid_sync.as_str()) {
             last_applied_start.set(req_start);

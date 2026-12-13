@@ -986,9 +986,9 @@ html:has(.app-shell.native-glass) body {
 .player-host.mode-mini {
     left: auto;
     top: auto;
-    right: 1.4286rem;
-    bottom: 1.4286rem;
-    width: 26rem;
+    right: 1.25rem;
+    bottom: 1.25rem;
+    width: clamp(19.5rem, 23vw, 23.5rem);
     height: auto;
     z-index: 48;
     border-radius: 1.2857rem;
@@ -1020,6 +1020,7 @@ html:has(.app-shell.native-glass) body {
     width: 100vw !important;
     height: 100vh !important;
     height: 100dvh !important;
+    display: flex !important;
     border-radius: 0 !important;
     border: none !important;
     z-index: 80 !important;
@@ -1083,6 +1084,10 @@ html:has(.app-shell.native-glass) body {
     border-color: var(--glass-border);
 }
 
+.mini-mobile-close {
+    display: none;
+}
+
 .player-shell {
     position: relative;
     width: 100%;
@@ -1093,16 +1098,13 @@ html:has(.app-shell.native-glass) body {
     display: flex;
     align-items: center;
     justify-content: center;
-    touch-action: pan-y;
-}
-
-.mode-shorts .player-shell {
     touch-action: none;
 }
 
 .mode-mini .player-shell {
     aspect-ratio: 16 / 9;
     height: auto;
+    touch-action: pan-y;
 }
 
 .video-el {
@@ -1296,11 +1298,12 @@ html:has(.app-shell.native-glass) body {
     flex-direction: column;
     gap: 0.4286rem;
     pointer-events: none;
-    z-index: 9;
+    z-index: 15;
     font-variant-numeric: tabular-nums;
 }
 
-.player-swipe-hud.active {
+.player-swipe-hud.active,
+.player-swipe-hud[data-active="1"] {
     display: flex;
 }
 
@@ -3377,10 +3380,73 @@ input[type="checkbox"] {
     }
 
     .player-host.mode-mini {
-        left: 0.5714rem;
-        right: 0.5714rem;
-        bottom: calc(var(--mobile-nav-h) + env(safe-area-inset-bottom, 0px) + 0.5714rem);
+        left: 0.5rem;
+        right: 0.5rem;
+        top: auto;
+        bottom: calc(var(--mobile-nav-h) + env(safe-area-inset-bottom, 0px) + 0.5rem);
         width: auto;
+        height: 4.15rem;
+        display: grid;
+        grid-template-columns: 7.2rem minmax(0, 1fr) auto;
+        grid-template-rows: minmax(0, 1fr) 3px;
+        align-items: center;
+        border-radius: 0.8571rem;
+    }
+
+    .mode-mini .player-shell {
+        grid-column: 1;
+        grid-row: 1;
+        width: 100%;
+        height: 100%;
+        aspect-ratio: auto;
+    }
+
+    .mode-mini .mini-header {
+        grid-column: 2;
+        grid-row: 1;
+        border-bottom: none;
+        padding: 0 0.25rem 0 0.65rem;
+        min-width: 0;
+        height: 100%;
+    }
+
+    .mode-mini .mini-header-close {
+        display: none;
+    }
+
+    .mode-mini .mini-title {
+        font-size: 0.8571rem;
+        line-height: 1.25;
+    }
+
+    .mode-mini .mini-progress-bar {
+        grid-column: 1 / -1;
+        grid-row: 2;
+        height: 3px;
+        width: 100%;
+    }
+
+    .mode-mini .mini-transport {
+        grid-column: 3;
+        grid-row: 1;
+        border-top: none;
+        padding: 0 0.35rem 0 0;
+        gap: 0.15rem;
+        height: 100%;
+        justify-content: flex-end;
+    }
+
+    .mode-mini .mini-desktop-only {
+        display: none;
+    }
+
+    .mode-mini .mini-mobile-close {
+        display: inline-flex;
+    }
+
+    .app-shell.has-mini-player .main-scroll,
+    .app-shell.has-mini-player .shell-body.sidebar-is-collapsed .main-scroll {
+        padding-bottom: calc(var(--mobile-nav-h) + env(safe-area-inset-bottom, 0px) + 5.6rem);
     }
 
     .app-shell.route-shorts .top-bar {
@@ -3555,8 +3621,16 @@ input[type="checkbox"] {
         gap: 0.35rem;
     }
 
-    .nav-arrows,
     .desktop-nav-btn {
+        display: none;
+    }
+
+    .nav-arrows {
+        display: flex;
+        gap: 0.15rem;
+    }
+
+    .nav-back-btn:disabled {
         display: none;
     }
 
@@ -3702,7 +3776,8 @@ video::cue {
 .app-shell.pip-window .mobile-nav,
 .app-shell.pip-window .player-overlay-controls,
 .app-shell.pip-window .mini-header,
-.app-shell.pip-window .mini-transport {
+.app-shell.pip-window .mini-transport,
+.app-shell.pip-window .mini-progress-bar {
     display: none !important;
 }
 
@@ -3720,6 +3795,7 @@ video::cue {
     width: 100vw !important;
     height: 100vh !important;
     height: 100dvh !important;
+    display: flex !important;
     border-radius: 0 !important;
     border: none !important;
     z-index: 80 !important;

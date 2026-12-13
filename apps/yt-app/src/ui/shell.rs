@@ -354,12 +354,18 @@ pub fn TopBar() -> Element {
                     IconMenu {}
                 }
                 button {
-                    class: "icon-btn desktop-nav-btn",
+                    class: "icon-btn nav-back-btn",
                     r#type: "button",
                     title: crate::i18n::tr(&ui_lang, "Back"),
                     aria_label: crate::i18n::tr(&ui_lang, "Back"),
                     disabled: !nav.can_back(),
-                    onclick: move |_| nav.back(),
+                    onclick: move |_| {
+                        if *player.is_fullscreen.peek() {
+                            player.is_fullscreen.set(false);
+                            crate::state::set_native_fullscreen(false);
+                        }
+                        nav.back();
+                    },
                     IconBack {}
                 }
                 button {

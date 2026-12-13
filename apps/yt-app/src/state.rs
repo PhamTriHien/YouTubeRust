@@ -168,6 +168,24 @@ impl NavState {
         }
     }
 
+    pub fn minimize_to_previous_or_home(&mut self) {
+        let idx = *self.index.read();
+        let target_idx = {
+            let hist = self.history.read();
+            hist.get(..idx)
+                .and_then(|prefix| {
+                    prefix
+                        .iter()
+                        .rposition(|r| !matches!(r, Route::Watch { .. } | Route::Shorts { .. }))
+                })
+        };
+        if let Some(pos) = target_idx {
+            self.index.set(pos);
+        } else {
+            self.navigate(Route::Home);
+        }
+    }
+
     pub fn forward(&mut self) {
         let idx = *self.index.read();
         let len = self.history.read().len();

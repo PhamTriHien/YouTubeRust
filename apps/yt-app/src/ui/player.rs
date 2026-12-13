@@ -693,6 +693,8 @@ fn sync_docking(selector: Option<&str>) {
             if (!selector) {{
                 host.style.left = '';
                 host.style.top = '';
+                host.style.right = '';
+                host.style.bottom = '';
                 host.style.width = '';
                 host.style.height = '';
                 host.style.display = '';
@@ -709,6 +711,7 @@ fn sync_docking(selector: Option<&str>) {
             let observedStage = null;
 
             const syncSlot = () => {{
+                if (!host.classList.contains('mode-docked')) return false;
                 if (document.fullscreenElement === host) {{
                     if (host.style.clipPath !== 'none') host.style.clipPath = 'none';
                     return;
@@ -1038,7 +1041,9 @@ fn build_playback_script(
                 video.muted = !!window.__ytUserMuted;
                 if (audioEl) audioEl.muted = !!window.__ytUserMuted;
             }}
-            sendState(false, t > 1.0);
+            if (!window.__ytStageSwipeActive) {{
+                sendState(false, t > 1.0);
+            }}
         }};
 
         const onPlay = () => {{
@@ -1064,7 +1069,9 @@ fn build_playback_script(
             if (audioEl && isFinite(video.currentTime)) {{
                 try {{ audioEl.currentTime = video.currentTime; }} catch (_) {{}}
             }}
-            sendState(true, 'explicit');
+            if (!window.__ytStageSwipeActive) {{
+                sendState(true, 'explicit');
+            }}
         }};
         const onSeeked = () => {{
             if (audioEl && isFinite(video.currentTime)) {{
@@ -1076,9 +1083,11 @@ fn build_playback_script(
                 audioEl.playbackRate = video.playbackRate;
             }}
         }};
-        const onWaiting = () => setBuffering(true);
+        const onWaiting = () => {{
+            if (!window.__ytStageSwipeActive) setBuffering(true);
+        }};
         const onStalled = () => {{
-            if (video.readyState < 3 && !video.paused) {{
+            if (!window.__ytStageSwipeActive && video.readyState < 3 && !video.paused) {{
                 setBuffering(true);
             }}
         }};
@@ -1345,8 +1354,13 @@ fn build_playback_script(
 fn reset_js_player() {
     let _ = document::eval(
         r#"(function() {
+            window.__ytBarScrubbing = false;
+            window.__ytStageSwipeActive = false;
             window.__ytScrubbing = false;
             window.__ytIsBuffering = false;
+            if (window.__ytResetStageSwipe) {
+                try { window.__ytResetStageSwipe(); } catch (_) {}
+            }
             const sw = document.getElementById('yt-seek-wrap');
             if (sw) sw.classList.remove('scrubbing');
             if (window.__ytCleanup) {
@@ -1391,6 +1405,9 @@ fn handle_shortcut_event(
     mut cursor_hidden: Signal<bool>,
     mut scrub_frac: Signal<Option<f64>>,
     mut hover_frac: Signal<Option<f64>>,
+    mut last_stage_swipe_at: Signal<Option<Instant>>,
+    mut last_stage_tap: Signal<Option<(Instant, f64)>>,
+    mut click_seq: Signal<u64>,
     osd_seq: Signal<u64>,
     osd_text: Signal<Option<(u64, String)>>,
     mut upnext_seq: Signal<u64>,
@@ -1429,15 +1446,44 @@ fn handle_shortcut_event(
                 .unwrap_or(0.0)
                 .clamp(0.0, 1.0);
             scrub_frac.set(None);
+            hover_frac.set(None);
             let dur = *player.duration.peek();
             if dur > 0.0 {
                 player.current_time.set(frac * dur);
             }
             return;
         }
+        "stage_swipe_done" => {
+            last_stage_swipe_at.set(Some(Instant::now()));
+            last_stage_tap.set(None);
+            let next = *click_seq.peek() + 1;
+            click_seq.set(next);
+            return;
+        }
         "toggle_shortcuts" => {
             let next = !*player.show_shortcuts.peek();
             player.show_shortcuts.set(next);
+            return;
+        }
+        "nav_back" => {
+            if *auth.show_auth_modal.peek() {
+                auth.show_auth_modal.set(false);
+            } else if *player.show_queue.peek() {
+                player.show_queue.set(false);
+            } else if *player.is_fullscreen.peek() {
+                player.is_fullscreen.set(false);
+                set_native_fullscreen(false);
+            } else if nav.can_back() {
+                nav.back();
+            } else if matches!(nav.current(), Route::Watch { .. } | Route::Shorts { .. }) {
+                nav.navigate(Route::Home);
+            }
+            return;
+        }
+        "nav_forward" => {
+            if !*auth.show_auth_modal.peek() && nav.can_forward() {
+                nav.forward();
+            }
             return;
         }
         "escape_overlay" => {
@@ -1590,14 +1636,19 @@ fn handle_shortcut_event(
             }
         }
         "mini" => {
-            if matches!(nav.current(), Route::Watch { .. }) {
-                let next_m = !*player.force_mini.peek();
-                if next_m && *player.is_fullscreen.peek() {
-                    set_native_fullscreen(false);
-                    player.is_fullscreen.set(false);
+            if matches!(nav.current(), Route::Watch { .. } | Route::Shorts { .. }) {
+                let was_forced = *player.force_mini.peek();
+                if was_forced && matches!(nav.current(), Route::Watch { .. }) {
+                    player.force_mini.set(false);
+                } else {
+                    if *player.is_fullscreen.peek() {
+                        set_native_fullscreen(false);
+                        player.is_fullscreen.set(false);
+                    }
+                    player.force_mini.set(false);
+                    nav.minimize_to_previous_or_home();
                 }
-                player.force_mini.set(next_m);
-            } else if !matches!(nav.current(), Route::Shorts { .. }) {
+            } else {
                 if *player.is_fullscreen.peek() {
                     set_native_fullscreen(false);
                     player.is_fullscreen.set(false);
@@ -1764,8 +1815,6 @@ pub fn PersistentPlayer() -> Element {
     let mut sleep_ui_tick = use_signal(|| 0u64);
     let mut upnext_countdown = use_signal(|| None::<(u64, VideoItem, u8)>);
     let mut upnext_seq = use_signal(|| 0u64);
-    let mut touch_start_pos = use_signal(|| None::<(f64, f64)>);
-    let mut touch_swiped = use_signal(|| false);
     let mut playback_error = use_signal(|| None::<String>);
     let mut playback_stats = use_signal(|| None::<(String, String, String)>);
 
@@ -1797,6 +1846,7 @@ pub fn PersistentPlayer() -> Element {
     let mut last_pointer_is_touch = use_signal(|| false);
     let mut last_stage_tap = use_signal(|| None::<(Instant, f64)>);
     let mut last_dbl_seek_at = use_signal(|| None::<Instant>);
+    let last_stage_swipe_at = use_signal(|| None::<Instant>);
     let mut click_seq = use_signal(|| 0u64);
     let osd_seq = use_signal(|| 0u64);
     let osd_text = use_signal(|| None::<(u64, String)>);
@@ -1910,6 +1960,7 @@ pub fn PersistentPlayer() -> Element {
                     dioxus.send({ action: 'controls_vis', visible: !!vis, cursor_hidden: !!curHidden });
                 }
             };
+            const isPlayerInteracting = () => !!(window.__ytBarScrubbing || window.__ytStageSwipeActive);
             window.__ytTouchControls = () => {
                 setCtrlVis(true, false);
                 if (window.__ytIdleTimer) {
@@ -1921,7 +1972,7 @@ pub fn PersistentPlayer() -> Element {
                 if (isPlaying) {
                     window.__ytIdleTimer = setTimeout(() => {
                         const vid = document.getElementById('yt-video');
-                        if (!vid || vid.paused || vid.ended || window.__ytScrubbing) return;
+                        if (!vid || vid.paused || vid.ended || isPlayerInteracting()) return;
                         const appShell = document.querySelector('.app-shell');
                         const isFs = !!(appShell && appShell.classList.contains('native-fullscreen'));
                         setCtrlVis(false, isFs);
@@ -1929,7 +1980,7 @@ pub fn PersistentPlayer() -> Element {
                 }
             };
             window.__ytHideControlsNow = (force) => {
-                if (window.__ytScrubbing) return;
+                if (isPlayerInteracting()) return;
                 const v = document.getElementById('yt-video');
                 if (!v || v.paused || v.ended) return;
                 const appShell = document.querySelector('.app-shell');
@@ -1942,6 +1993,8 @@ pub fn PersistentPlayer() -> Element {
                 setCtrlVis(false, isFs);
             };
 
+            window.__ytBarScrubbing = false;
+            window.__ytStageSwipeActive = false;
             window.__ytScrubbing = false;
             let scrubFrac = 0;
             const calcScrubFrac = (clientX) => {
@@ -1954,13 +2007,14 @@ pub fn PersistentPlayer() -> Element {
             window.__ytStartScrub = (clientX) => {
                 const el = document.getElementById('yt-seek-wrap');
                 if (!el) return;
+                window.__ytBarScrubbing = true;
                 window.__ytScrubbing = true;
                 el.classList.add('scrubbing');
                 scrubFrac = calcScrubFrac(clientX);
                 dioxus.send({ action: 'scrub_move', frac: scrubFrac });
             };
             const onScrubMove = (e) => {
-                if (!window.__ytScrubbing) return;
+                if (!window.__ytBarScrubbing) return;
                 if (typeof e.clientX === 'number') {
                     scrubFrac = calcScrubFrac(e.clientX);
                 }
@@ -1968,8 +2022,9 @@ pub fn PersistentPlayer() -> Element {
                 dioxus.send({ action: 'scrub_move', frac: scrubFrac });
             };
             const onScrubUp = (e) => {
-                if (!window.__ytScrubbing) return;
-                window.__ytScrubbing = false;
+                if (!window.__ytBarScrubbing) return;
+                window.__ytBarScrubbing = false;
+                window.__ytScrubbing = !!window.__ytStageSwipeActive;
                 const el = document.getElementById('yt-seek-wrap');
                 if (el) el.classList.remove('scrubbing');
                 if (e.type !== 'pointercancel' && typeof e.clientX === 'number') {
@@ -1998,14 +2053,13 @@ pub fn PersistentPlayer() -> Element {
             window.addEventListener('pointercancel', onScrubUp);
 
             window.__ytLastTouchAt = window.__ytLastTouchAt || 0;
-            window.__ytStageSwipeActive = false;
             window.__ytSuppressClickUntil = 0;
 
             const onShellPointerDown = (e) => {
                 const shell = document.getElementById('yt-player-shell');
-                if (shell && shell.contains(e.target)) {
+                if (shell && (e.target instanceof Element) && shell.contains(e.target)) {
                     window.__ytLastPointerType = e.pointerType || 'mouse';
-                    if (e.pointerType === 'touch') {
+                    if (e.pointerType === 'touch' || e.pointerType === 'pen') {
                         window.__ytLastTouchAt = Date.now();
                     }
                 }
@@ -2017,7 +2071,7 @@ pub fn PersistentPlayer() -> Element {
             const onShellMouseMove = (e) => {
                 if (Date.now() - (window.__ytLastTouchAt || 0) < 1000) return;
                 const shell = document.getElementById('yt-player-shell');
-                if (shell && shell.contains(e.target)) {
+                if (shell && (e.target instanceof Element) && shell.contains(e.target)) {
                     window.__ytLastPointerType = 'mouse';
                     window.__ytTouchControls();
                 }
@@ -2037,8 +2091,14 @@ pub fn PersistentPlayer() -> Element {
             const updateSwipeHud = (active, target, dur, delta) => {
                 const hud = document.getElementById('yt-swipe-hud');
                 if (!hud) return;
-                hud.classList.toggle('active', !!active);
-                if (!active) return;
+                if (active) {
+                    hud.classList.add('active');
+                    hud.setAttribute('data-active', '1');
+                } else {
+                    hud.classList.remove('active');
+                    hud.removeAttribute('data-active');
+                    return;
+                }
                 const deltaEl = document.getElementById('yt-swipe-delta');
                 const timeEl = document.getElementById('yt-swipe-time');
                 const fillEl = document.getElementById('yt-swipe-fill');
@@ -2053,102 +2113,329 @@ pub fn PersistentPlayer() -> Element {
                     fillEl.style.width = `${pct.toFixed(2)}%`;
                 }
             };
-
-            let swipeState = { mode: 'idle', startX: 0, startY: 0, shellWidth: 320, startTime: 0, duration: 0, targetTime: 0, lastSeekAt: 0, lastUiAt: 0 };
-            const onSwipeStart = (e) => {
-                const shell = document.getElementById('yt-player-shell');
-                if (!shell || !(e.target instanceof Element) || !shell.contains(e.target)) return;
-                window.__ytLastTouchAt = Date.now();
-                window.__ytLastPointerType = 'touch';
-                if (e.touches.length !== 1) {
-                    swipeState.mode = 'idle';
-                    return;
+            const setStageScrubPreview = (pct) => {
+                const pctStr = `${Math.max(0, Math.min(100, pct)).toFixed(2)}%`;
+                const sw = document.getElementById('yt-seek-wrap');
+                if (sw) {
+                    sw.classList.add('scrubbing');
+                    const fill = sw.querySelector('.seek-fill');
+                    const thumb = sw.querySelector('.seek-thumb');
+                    if (fill) fill.style.width = pctStr;
+                    if (thumb) thumb.style.left = pctStr;
                 }
-                const host = document.getElementById('yt-player-host');
-                if (host && host.classList.contains('mode-mini')) return;
-                if (e.target.closest('.player-overlay-controls, .player-settings-pop, .player-status-overlay, .upnext-overlay, .shorts-progress-bar, .shorts-rail, .shorts-overlay-meta, .shorts-comments-drawer, .sb-manual-skip, button, input, select, a')) return;
-                const v = document.getElementById('yt-video');
-                if (!v || !isFinite(v.duration) || v.duration <= 0) return;
-                const t = e.touches[0];
-                const rect = shell.getBoundingClientRect();
-                const cur = isFinite(v.currentTime) ? v.currentTime : 0;
-                swipeState = {
-                    mode: 'pending',
-                    startX: t.clientX,
-                    startY: t.clientY,
-                    shellWidth: Math.max(rect.width, 200),
-                    startTime: cur,
-                    duration: v.duration,
-                    targetTime: cur,
-                    lastSeekAt: 0,
-                    lastUiAt: 0,
-                };
+                const sp = document.getElementById('yt-shorts-progress');
+                if (sp) {
+                    const sfill = sp.querySelector('.shorts-progress-fill');
+                    if (sfill) sfill.style.width = pctStr;
+                }
             };
-            const onSwipeMove = (e) => {
-                if (swipeState.mode === 'idle' || swipeState.mode === 'vertical') return;
-                if (!e.touches || e.touches.length === 0) return;
-                const t = e.touches[0];
-                const dx = t.clientX - swipeState.startX;
-                const dy = t.clientY - swipeState.startY;
-                if (swipeState.mode === 'pending') {
-                    if (Math.hypot(dx, dy) < 10) return;
-                    if (Math.abs(dy) > Math.abs(dx) * 1.15) {
-                        swipeState.mode = 'vertical';
+            const clearStageScrubPreview = () => {
+                const sw = document.getElementById('yt-seek-wrap');
+                if (sw) sw.classList.remove('scrubbing');
+            };
+            const isTimeBuffered = (media, sec) => {
+                if (!media || !media.buffered || !isFinite(sec)) return false;
+                try {
+                    for (let i = 0; i < media.buffered.length; i++) {
+                        if (sec >= media.buffered.start(i) - 0.25 && sec <= media.buffered.end(i) + 0.25) {
+                            return true;
+                        }
+                    }
+                } catch (_) {}
+                return false;
+            };
+            const findWatchScrollContainer = () => {
+                const appShell = document.querySelector('.app-shell');
+                if (appShell && (appShell.classList.contains('native-fullscreen') || appShell.classList.contains('pip-window'))) {
+                    return null;
+                }
+                if (document.getElementById('yt-shorts-player-slot')) return null;
+                const el = document.getElementById('yt-main-scroll') || document.querySelector('.main-scroll');
+                if (el && (el.scrollHeight - el.clientHeight) > 1) return el;
+                const docEl = document.scrollingElement || document.documentElement;
+                if (docEl && (docEl.scrollHeight - docEl.clientHeight) > 1) return docEl;
+                return el;
+            };
+
+            let scrollMomentumRaf = 0;
+            const stopScrollMomentum = () => {
+                if (scrollMomentumRaf) {
+                    cancelAnimationFrame(scrollMomentumRaf);
+                    scrollMomentumRaf = 0;
+                }
+            };
+            const startScrollMomentum = (scrollEl, initVelY) => {
+                stopScrollMomentum();
+                if (!scrollEl || Math.abs(initVelY) <= 0.12) return;
+                let vel = Math.max(-4.5, Math.min(4.5, initVelY));
+                let prevTs = performance.now();
+                const step = (ts) => {
+                    const dt = Math.min(32, Math.max(4, ts - prevTs));
+                    prevTs = ts;
+                    const prevTop = scrollEl.scrollTop;
+                    scrollEl.scrollTop = prevTop + vel * dt;
+                    vel *= Math.pow(0.93, dt / 16);
+                    if (Math.abs(vel) < 0.05 || Math.abs(scrollEl.scrollTop - prevTop) < 0.1) {
+                        scrollMomentumRaf = 0;
                         return;
                     }
-                    swipeState.mode = 'seeking';
-                    window.__ytStageSwipeActive = true;
-                    window.__ytScrubbing = true;
-                    window.__ytTouchControls();
+                    scrollMomentumRaf = requestAnimationFrame(step);
+                };
+                scrollMomentumRaf = requestAnimationFrame(step);
+            };
+
+            const initialSwipeState = () => ({
+                mode: 'idle',
+                pointerId: null,
+                startX: 0,
+                startY: 0,
+                lockX: 0,
+                lastX: 0,
+                lastY: 0,
+                lastMoveAt: 0,
+                velY: 0,
+                shellWidth: 320,
+                startTime: 0,
+                duration: 0,
+                canSeek: false,
+                targetTime: 0,
+                didPreviewSeek: false,
+                lastPreviewSeekAt: 0,
+                scrollEl: null,
+            });
+            let swipeState = initialSwipeState();
+
+            const releaseStageCapture = (pid) => {
+                if (pid === null || pid === undefined) return;
+                const shell = document.getElementById('yt-player-shell');
+                if (!shell) return;
+                try {
+                    if (shell.hasPointerCapture && shell.hasPointerCapture(pid)) {
+                        shell.releasePointerCapture(pid);
+                    }
+                } catch (_) {}
+            };
+
+            const resetStageSwipe = (commitToStart) => {
+                stopScrollMomentum();
+                const hadSeeking = swipeState.mode === 'seeking';
+                const shouldRevert = commitToStart && hadSeeking && swipeState.didPreviewSeek;
+                const startT = swipeState.startTime;
+                const pid = swipeState.pointerId;
+                swipeState = initialSwipeState();
+                window.__ytStageSwipeActive = false;
+                window.__ytScrubbing = !!window.__ytBarScrubbing;
+                updateSwipeHud(false, 0, 0, 0);
+                clearStageScrubPreview();
+                releaseStageCapture(pid);
+                if (shouldRevert) {
+                    window.__ytSeek(startT);
                 }
+            };
+            window.__ytResetStageSwipe = () => resetStageSwipe(false);
+
+            const onStagePtrDown = (e) => {
+                if (e.pointerType !== 'touch' && e.pointerType !== 'pen') return;
+                stopScrollMomentum();
+                if (swipeState.pointerId !== null && swipeState.pointerId !== e.pointerId) {
+                    if (swipeState.mode === 'seeking' || swipeState.mode === 'vertical') {
+                        window.__ytSuppressClickUntil = Date.now() + 350;
+                        dioxus.send({ action: 'stage_swipe_done' });
+                    }
+                    resetStageSwipe(true);
+                    return;
+                }
+                if (window.__ytBarScrubbing) return;
+                const shell = document.getElementById('yt-player-shell');
+                if (!shell || !(e.target instanceof Element) || !shell.contains(e.target)) return;
+                const host = document.getElementById('yt-player-host');
+                if (host && (host.classList.contains('mode-mini') || host.classList.contains('mode-hidden'))) return;
+                if (e.target.closest('#yt-seek-wrap, .seek-wrap, .ctrl-row, .player-settings-pop, .player-status-overlay, .upnext-overlay, .shorts-progress-bar, .shorts-rail, .shorts-overlay-meta, .shorts-comments-drawer, .sb-manual-skip, button, input, select, a, [role="button"]')) {
+                    return;
+                }
+                const v = document.getElementById('yt-video');
+                const dur = (v && isFinite(v.duration) && v.duration > 0) ? v.duration : 0;
+                const cur = (v && isFinite(v.currentTime)) ? v.currentTime : 0;
+                const rect = shell.getBoundingClientRect();
+                const now = Date.now();
+                window.__ytLastTouchAt = now;
+                window.__ytLastPointerType = 'touch';
+                swipeState = {
+                    mode: 'pending',
+                    pointerId: e.pointerId,
+                    startX: e.clientX,
+                    startY: e.clientY,
+                    lockX: e.clientX,
+                    lastX: e.clientX,
+                    lastY: e.clientY,
+                    lastMoveAt: now,
+                    velY: 0,
+                    shellWidth: Math.max(rect.width, 200),
+                    startTime: cur,
+                    duration: dur,
+                    canSeek: dur > 0,
+                    targetTime: cur,
+                    didPreviewSeek: false,
+                    lastPreviewSeekAt: 0,
+                    scrollEl: null,
+                };
+            };
+
+            const onStagePtrMove = (e) => {
+                if (swipeState.pointerId === null || e.pointerId !== swipeState.pointerId) return;
+                if (swipeState.mode === 'idle') return;
+                const now = Date.now();
+                const dx = e.clientX - swipeState.startX;
+                const dy = e.clientY - swipeState.startY;
+                const stepDy = e.clientY - swipeState.lastY;
+                const dt = Math.max(1, now - swipeState.lastMoveAt);
+                swipeState.lastX = e.clientX;
+                swipeState.lastY = e.clientY;
+                swipeState.lastMoveAt = now;
+
+                if (swipeState.mode === 'pending') {
+                    if (Math.hypot(dx, dy) < 8) return;
+                    const shell = document.getElementById('yt-player-shell');
+                    if (Math.abs(dx) >= Math.abs(dy) * 1.1 && swipeState.canSeek) {
+                        const v = document.getElementById('yt-video');
+                        const freshCur = (v && isFinite(v.currentTime)) ? v.currentTime : swipeState.startTime;
+                        swipeState.mode = 'seeking';
+                        swipeState.lockX = e.clientX;
+                        swipeState.startTime = freshCur;
+                        swipeState.targetTime = freshCur;
+                        window.__ytStageSwipeActive = true;
+                        window.__ytScrubbing = true;
+                        window.__ytTouchControls();
+                        if (shell) {
+                            try { shell.setPointerCapture(e.pointerId); } catch (_) {}
+                        }
+                    } else if (Math.abs(dy) > Math.abs(dx) * 1.15) {
+                        swipeState.mode = 'vertical';
+                        swipeState.scrollEl = findWatchScrollContainer();
+                        if (shell) {
+                            try { shell.setPointerCapture(e.pointerId); } catch (_) {}
+                        }
+                        if (swipeState.scrollEl && dy !== 0) {
+                            swipeState.scrollEl.scrollTop -= dy;
+                            swipeState.velY = Math.max(-4.5, Math.min(4.5, (-dy) / Math.max(dt, 16)));
+                        }
+                        return;
+                    } else {
+                        return;
+                    }
+                }
+
+                if (swipeState.mode === 'vertical') {
+                    if (swipeState.scrollEl && stepDy !== 0) {
+                        swipeState.scrollEl.scrollTop -= stepDy;
+                        const instV = (-stepDy) / dt;
+                        swipeState.velY = swipeState.velY * 0.45 + instV * 0.55;
+                    }
+                    return;
+                }
+
                 if (swipeState.mode === 'seeking') {
                     if (e.cancelable) e.preventDefault();
                     const dur = swipeState.duration;
-                    const spanSec = Math.min(dur, Math.min(Math.max(dur * 0.25, 30), 180));
-                    const nextTime = Math.max(0, Math.min(dur, swipeState.startTime + (dx / swipeState.shellWidth) * spanSec));
+                    if (dur <= 0) return;
+                    const spanSec = dur <= 60
+                        ? dur
+                        : (dur <= 600
+                            ? Math.min(dur, Math.max(60, dur * 0.35))
+                            : Math.min(dur, Math.min(Math.max(dur * 0.18, 120), 240)));
+                    const effDx = e.clientX - swipeState.lockX;
+                    const nextTime = Math.max(0, Math.min(dur, swipeState.startTime + (effDx / swipeState.shellWidth) * spanSec));
                     swipeState.targetTime = nextTime;
                     updateSwipeHud(true, nextTime, dur, nextTime - swipeState.startTime);
-                    const now = Date.now();
-                    if (now - swipeState.lastSeekAt >= 75) {
-                        swipeState.lastSeekAt = now;
-                        window.__ytSeek(nextTime);
-                    }
-                    if (now - swipeState.lastUiAt >= 50) {
-                        swipeState.lastUiAt = now;
-                        window.__ytTouchControls();
-                        dioxus.send({ action: 'scrub_move', frac: nextTime / dur });
+                    setStageScrubPreview((nextTime / dur) * 100);
+                    window.__ytTouchControls();
+
+                    const v = document.getElementById('yt-video');
+                    if (v && isTimeBuffered(v, nextTime) && (now - swipeState.lastPreviewSeekAt >= 120)) {
+                        swipeState.lastPreviewSeekAt = now;
+                        swipeState.didPreviewSeek = true;
+                        try { v.currentTime = nextTime; } catch (_) {}
+                        if (window.__ytAudio && isTimeBuffered(window.__ytAudio, nextTime)) {
+                            try { window.__ytAudio.currentTime = nextTime; } catch (_) {}
+                        }
                     }
                 }
             };
-            const onSwipeEnd = (e) => {
+
+            const onStagePtrEnd = (e) => {
+                if (swipeState.pointerId === null || e.pointerId !== swipeState.pointerId) return;
                 window.__ytLastTouchAt = Date.now();
-                if (swipeState.mode === 'seeking') {
+                const pid = swipeState.pointerId;
+                const mode = swipeState.mode;
+                const dur = swipeState.duration;
+                const canSeek = swipeState.canSeek;
+                const startTime = swipeState.startTime;
+                const targetTime = swipeState.targetTime;
+                const didPreview = swipeState.didPreviewSeek;
+                const totalDx = e.clientX - swipeState.startX;
+                const totalDy = e.clientY - swipeState.startY;
+                const scrollEl = swipeState.scrollEl;
+                const velY = swipeState.velY;
+
+                swipeState = initialSwipeState();
+                releaseStageCapture(pid);
+
+                if (mode === 'seeking') {
                     window.__ytStageSwipeActive = false;
-                    window.__ytScrubbing = false;
-                    window.__ytSuppressClickUntil = Date.now() + 420;
+                    window.__ytScrubbing = !!window.__ytBarScrubbing;
+                    window.__ytSuppressClickUntil = Date.now() + 450;
                     updateSwipeHud(false, 0, 0, 0);
-                    const dur = swipeState.duration;
-                    const commitTime = e.type === 'touchcancel' ? swipeState.startTime : swipeState.targetTime;
-                    if (dur > 0) {
-                        window.__ytSeek(commitTime);
+                    clearStageScrubPreview();
+                    const movedEnough = Math.abs(targetTime - startTime) >= 0.5;
+                    const commitTime = (e.type === 'pointercancel' && !movedEnough) ? startTime : targetTime;
+                    if (canSeek && dur > 0) {
+                        if (e.type !== 'pointercancel' || movedEnough || didPreview) {
+                            window.__ytSeek(commitTime);
+                        }
                         dioxus.send({ action: 'scrub_end', frac: commitTime / dur });
                     }
+                    dioxus.send({ action: 'stage_swipe_done' });
                     window.__ytTouchControls();
+                } else if (mode === 'vertical') {
+                    window.__ytSuppressClickUntil = Date.now() + 350;
+                    dioxus.send({ action: 'stage_swipe_done' });
+                    if (document.getElementById('yt-shorts-player-slot') !== null) {
+                        if (e.type === 'pointerup' && Math.abs(totalDy) >= 48 && Math.abs(totalDy) > Math.abs(totalDx) * 1.25) {
+                            dioxus.send({ action: totalDy < 0 ? 'down' : 'up' });
+                        }
+                    } else if (scrollEl && Math.abs(velY) > 0.12) {
+                        startScrollMomentum(scrollEl, velY);
+                    }
                 }
-                swipeState.mode = 'idle';
             };
+
+            const onStageTouchMove = (e) => {
+                if ((swipeState.mode === 'seeking' || swipeState.mode === 'vertical') && e.cancelable) {
+                    e.preventDefault();
+                }
+            };
+
             if (window.__ytSwipeStartListener) document.removeEventListener('touchstart', window.__ytSwipeStartListener, true);
             if (window.__ytSwipeMoveListener) document.removeEventListener('touchmove', window.__ytSwipeMoveListener);
             if (window.__ytSwipeEndListener) document.removeEventListener('touchend', window.__ytSwipeEndListener);
             if (window.__ytSwipeCancelListener) document.removeEventListener('touchcancel', window.__ytSwipeCancelListener);
-            window.__ytSwipeStartListener = onSwipeStart;
-            window.__ytSwipeMoveListener = onSwipeMove;
-            window.__ytSwipeEndListener = onSwipeEnd;
-            window.__ytSwipeCancelListener = onSwipeEnd;
-            document.addEventListener('touchstart', onSwipeStart, { capture: true, passive: true });
-            document.addEventListener('touchmove', onSwipeMove, { passive: false });
-            document.addEventListener('touchend', onSwipeEnd, { passive: true });
-            document.addEventListener('touchcancel', onSwipeEnd, { passive: true });
+            if (window.__ytSwipePtrDownListener) document.removeEventListener('pointerdown', window.__ytSwipePtrDownListener, true);
+            if (window.__ytSwipePtrMoveListener) document.removeEventListener('pointermove', window.__ytSwipePtrMoveListener, true);
+            if (window.__ytSwipePtrUpListener) document.removeEventListener('pointerup', window.__ytSwipePtrUpListener, true);
+            if (window.__ytSwipePtrCancelListener) document.removeEventListener('pointercancel', window.__ytSwipePtrCancelListener, true);
+            if (window.__ytSwipeTouchMoveListener) document.removeEventListener('touchmove', window.__ytSwipeTouchMoveListener, true);
+
+            window.__ytSwipePtrDownListener = onStagePtrDown;
+            window.__ytSwipePtrMoveListener = onStagePtrMove;
+            window.__ytSwipePtrUpListener = onStagePtrEnd;
+            window.__ytSwipePtrCancelListener = onStagePtrEnd;
+            window.__ytSwipeTouchMoveListener = onStageTouchMove;
+
+            document.addEventListener('pointerdown', onStagePtrDown, { capture: true, passive: true });
+            document.addEventListener('pointermove', onStagePtrMove, { capture: true, passive: false });
+            document.addEventListener('pointerup', onStagePtrEnd, { capture: true, passive: true });
+            document.addEventListener('pointercancel', onStagePtrEnd, { capture: true, passive: true });
+            document.addEventListener('touchmove', onStageTouchMove, { capture: true, passive: false });
 
             let lastWheelAt = 0;
             const onHostWheel = (e) => {
@@ -2186,6 +2473,18 @@ pub fn PersistentPlayer() -> Element {
                 window.removeEventListener('keydown', window.__ytKeyListener);
             }
             const onKeyDown = (e) => {
+                if (e.altKey && !e.ctrlKey && !e.metaKey) {
+                    if (e.key === 'ArrowLeft') {
+                        e.preventDefault();
+                        if (!e.repeat) dioxus.send({ action: 'nav_back' });
+                        return;
+                    }
+                    if (e.key === 'ArrowRight') {
+                        e.preventDefault();
+                        if (!e.repeat) dioxus.send({ action: 'nav_forward' });
+                        return;
+                    }
+                }
                 if (e.ctrlKey || e.metaKey || e.altKey) return;
                 const ae = document.activeElement;
                 if (ae && (ae.tagName === 'INPUT' || ae.tagName === 'TEXTAREA' || ae.tagName === 'SELECT' || ae.isContentEditable)) {
@@ -2294,6 +2593,20 @@ pub fn PersistentPlayer() -> Element {
             };
             window.__ytKeyListener = onKeyDown;
             window.addEventListener('keydown', onKeyDown);
+            if (window.__ytMouseNavListener) {
+                window.removeEventListener('mouseup', window.__ytMouseNavListener);
+            }
+            const onMouseNav = (e) => {
+                if (e.button === 3) {
+                    e.preventDefault();
+                    dioxus.send({ action: 'nav_back' });
+                } else if (e.button === 4) {
+                    e.preventDefault();
+                    dioxus.send({ action: 'nav_forward' });
+                }
+            };
+            window.__ytMouseNavListener = onMouseNav;
+            window.addEventListener('mouseup', onMouseNav);
             await new Promise(() => {});
         "#;
 
@@ -2335,6 +2648,9 @@ pub fn PersistentPlayer() -> Element {
                     cursor_hidden,
                     scrub_frac,
                     hover_frac,
+                    last_stage_swipe_at,
+                    last_stage_tap,
+                    click_seq,
                     osd_seq,
                     osd_text,
                     upnext_seq,
@@ -2983,7 +3299,7 @@ pub fn PersistentPlayer() -> Element {
         let _fs = (player.is_fullscreen)();
         let _pip = *player.pip_window.read();
         let _sidebar_collapsed = *nav.sidebar_collapsed.read();
-        let active_present = player.active.peek().is_some();
+        let active_present = player.active.read().is_some();
         hover_frac.set(None);
 
         let target_selector = if !active_present {
@@ -2995,6 +3311,11 @@ pub fn PersistentPlayer() -> Element {
         } else {
             None
         };
+        if target_selector.is_none() && *player.is_fullscreen.peek() {
+            let mut p = player;
+            p.is_fullscreen.set(false);
+            set_native_fullscreen(false);
+        }
         sync_docking(target_selector);
     });
 
@@ -3671,8 +3992,29 @@ pub fn PersistentPlayer() -> Element {
     };
 
     let on_stage_click: EventHandler<MouseEvent> = EventHandler::new(move |e: MouseEvent| {
-        if *touch_swiped.peek() {
-            touch_swiped.set(false);
+        if last_stage_swipe_at
+            .peek()
+            .is_some_and(|t| t.elapsed() < Duration::from_millis(450))
+        {
+            return;
+        }
+        if is_mini && *last_pointer_is_touch.peek() {
+            last_stage_tap.set(None);
+            let next = *click_seq.peek() + 1;
+            click_seq.set(next);
+            player.force_mini.set(false);
+            let target = player
+                .active
+                .peek()
+                .as_ref()
+                .map(|a| (a.video.id.clone(), a.playlist_id.clone()));
+            if let Some((vid, pl)) = target {
+                nav.navigate(Route::Watch {
+                    video_id: vid,
+                    playlist_id: pl,
+                    start_secs: None,
+                });
+            }
             return;
         }
         if *show_player_settings.peek() {
@@ -3755,6 +4097,9 @@ pub fn PersistentPlayer() -> Element {
         if last_dbl_seek_at
             .peek()
             .is_some_and(|t| t.elapsed() < Duration::from_millis(350))
+            || last_stage_swipe_at
+                .peek()
+                .is_some_and(|t| t.elapsed() < Duration::from_millis(450))
         {
             return;
         }
@@ -3866,7 +4211,7 @@ pub fn PersistentPlayer() -> Element {
                         "{media_title}"
                     }
                     button {
-                        class: "icon-btn",
+                        class: "icon-btn mini-header-close",
                         r#type: "button",
                         title: tr(&ui_lang, "Close"),
                         onclick: {
@@ -3903,44 +4248,14 @@ pub fn PersistentPlayer() -> Element {
                     });
                 },
                 onpointerdown: move |e: PointerEvent| {
-                    let is_touch = e.pointer_type() == "touch";
-                    last_pointer_is_touch.set(is_touch);
-                    if !is_touch {
-                        touch_swiped.set(false);
-                    }
+                    let ptype = e.pointer_type();
+                    last_pointer_is_touch.set(ptype == "touch" || ptype == "pen");
                 },
                 onmouseleave: move |_| {
                     if !*show_player_settings.peek() {
                         let _ = document::eval(
                             "window.__ytHideControlsNow && window.__ytHideControlsNow();",
                         );
-                    }
-                },
-                ontouchstart: move |e: TouchEvent| {
-                    if let Some(t) = e.touches().first() {
-                        let c = t.client_coordinates();
-                        touch_start_pos.set(Some((c.x, c.y)));
-                        touch_swiped.set(false);
-                    }
-                },
-                ontouchend: move |e: TouchEvent| {
-                    if let Some((start_x, start_y)) = touch_start_pos.take()
-                        && let Some(t) = e.touches_changed().first()
-                    {
-                        let c = t.client_coordinates();
-                        let dx = c.x - start_x;
-                        let dy = c.y - start_y;
-                        let is_horiz = dx.abs() >= 12.0 && dx.abs() > dy.abs();
-                        let is_shorts_vert = is_shorts && dy.abs() >= 48.0 && dy.abs() > dx.abs() * 1.25;
-                        if is_horiz || is_shorts_vert {
-                            touch_swiped.set(true);
-                            last_stage_tap.set(None);
-                            let next = *click_seq.peek() + 1;
-                            click_seq.set(next);
-                            if is_shorts_vert {
-                                player.request_shorts_step(if dy < 0.0 { 1 } else { -1 });
-                            }
-                        }
                     }
                 },
                 video {
@@ -5051,7 +5366,7 @@ pub fn PersistentPlayer() -> Element {
                             }
 
                             button {
-                                class: "ctrl-btn mobile-hide-ctrl",
+                                class: "ctrl-btn",
                                 r#type: "button",
                                 title: tr(&ui_lang, "Miniplayer (i)"),
                                 onclick: move |_| {
@@ -5059,10 +5374,8 @@ pub fn PersistentPlayer() -> Element {
                                         player.is_fullscreen.set(false);
                                         set_native_fullscreen(false);
                                     }
-                                    if matches!(nav.current(), Route::Shorts { .. }) {
-                                        nav.navigate(Route::Home);
-                                    }
-                                    player.force_mini.set(true);
+                                    player.force_mini.set(false);
+                                    nav.minimize_to_previous_or_home();
                                 },
                                 IconMiniPlayer { size: 18 }
                             }
@@ -5121,7 +5434,7 @@ pub fn PersistentPlayer() -> Element {
                 }
                 div { class: "mini-transport",
                     button {
-                        class: "ctrl-btn",
+                        class: "ctrl-btn mini-desktop-only",
                         r#type: "button",
                         title: tr(&ui_lang, "Previous"),
                         disabled: !has_prev && !is_playing_past_start,
@@ -5161,7 +5474,28 @@ pub fn PersistentPlayer() -> Element {
                         }
                     }
                     button {
-                        class: "ctrl-btn",
+                        class: "ctrl-btn mini-mobile-close",
+                        r#type: "button",
+                        title: tr(&ui_lang, "Close"),
+                        onclick: {
+                            let store = ctx.store.clone();
+                            move |_| {
+                                if *player.is_fullscreen.peek() {
+                                    player.is_fullscreen.set(false);
+                                    set_native_fullscreen(false);
+                                }
+                                if *player.pip_window.peek() {
+                                    player.pip_window.set(false);
+                                    let st = store.settings_snapshot();
+                                    set_pip_window(false, Some((st.window_width, st.window_height)));
+                                }
+                                player.close();
+                            }
+                        },
+                        IconClose { size: 17 }
+                    }
+                    button {
+                        class: "ctrl-btn mini-desktop-only",
                         r#type: "button",
                         title: tr(&ui_lang, "Next"),
                         disabled: !has_next,
@@ -5188,9 +5522,9 @@ pub fn PersistentPlayer() -> Element {
                         },
                         IconNext { size: 18 }
                     }
-                    span { class: "mini-time", "{time_label_text}" }
+                    span { class: "mini-time mini-desktop-only", "{time_label_text}" }
                     button {
-                        class: "ctrl-btn",
+                        class: "ctrl-btn mini-desktop-only",
                         r#type: "button",
                         title: tr(&ui_lang, if is_muted { "Unmute" } else { "Mute" }),
                         onclick: move |_| {
@@ -5205,7 +5539,7 @@ pub fn PersistentPlayer() -> Element {
                     }
                     input {
                         r#type: "range",
-                        class: "mini-vol-slider",
+                        class: "mini-vol-slider mini-desktop-only",
                         min: "0",
                         max: "100",
                         value: "{vol_slider_val}",
@@ -5214,7 +5548,7 @@ pub fn PersistentPlayer() -> Element {
                         onchange: on_vol_change,
                     }
                     button {
-                        class: "ctrl-btn",
+                        class: "ctrl-btn mini-desktop-only",
                         r#type: "button",
                         title: tr(&ui_lang, "Expand"),
                         onclick: move |_| {
