@@ -32,9 +32,23 @@ pub enum ServiceError {
 
     #[error("invalid input: {0}")]
     InvalidInput(String),
+
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+
+    #[error("update error: {0}")]
+    Update(String),
 }
 
 pub type Result<T> = std::result::Result<T, ServiceError>;
+
+pub mod updater;
+pub use updater::{
+    CURRENT_VERSION, GITHUB_REPO, InstalledAction, LATEST_RELEASE_API_URL, RELEASES_PAGE_URL,
+    ReleaseInfo, UpdateCheckOutcome, UpdateProgress, UpdateStage, UpdateTarget,
+    apply_downloaded_update, cleanup_old_update_files, extract_tar_gz_entry, extract_zip_entry,
+    is_newer_version, parse_semver, parse_sha256sums,
+};
 
 pub const SB_CATEGORIES: &[(&str, &str, u32)] = &[
     ("sponsor", "Sponsor", 0x00d400),

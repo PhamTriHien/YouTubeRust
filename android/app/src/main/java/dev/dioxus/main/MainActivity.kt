@@ -19,6 +19,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.provider.OpenableColumns
+import android.provider.Settings
 import android.util.Rational
 import android.view.Gravity
 import android.view.KeyEvent
@@ -26,6 +27,7 @@ import android.view.ViewGroup
 import android.webkit.CookieManager
 import android.webkit.WebResourceRequest
 import android.webkit.WebSettings
+import android.webkit.WebStorage
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.Button
@@ -53,6 +55,7 @@ class MainActivity : WryActivity() {
     private var activeWebView: RustWebView? = null
     private var notificationPermissionRequested = false
     private var pipReceiverRegistered = false
+    private var pendingInstallApkPath: String? = null
 
     private val pipActionReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -67,6 +70,19 @@ class MainActivity : WryActivity() {
     private val mediaPickerLauncher =
         registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
             handlePickedMediaUri(uri)
+        }
+
+    private val unknownSourcesLauncher =
+        registerForActivityResult(ActivityResultContracts.StartActivityForResult()) {
+            val pending = pendingInstallApkPath
+            pendingInstallApkPath = null
+            if (!pending.isNullOrBlank() &&
+                !isFinishing &&
+                !isDestroyed &&
+                packageManager.canRequestPackageInstalls()
+            ) {
+                launchApkInstallIntent(File(pending))
+            }
         }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -420,7 +436,8 @@ class MainActivity : WryActivity() {
             cookieManager.setAcceptCookie(true)
             cookieManager.setAcceptThirdPartyCookies(loginWebView, true)
 
-            fun tryExtractSessionCookies() {
+            fun tryExtractSessionCookies(currentUrl: String?) {
+                if (!isSettledYouTubeUrl(currentUrl)) return
                 val cookies = cookieManager.getCookie(YOUTUBE_COOKIE_URL) ?: return
                 val hasLoginInfo = cookies.contains("LOGIN_INFO=")
                 val hasSapisid = cookies.contains("SAPISID=") ||
@@ -431,6 +448,8 @@ class MainActivity : WryActivity() {
                     dialog.dismiss()
                     cleanupWebView(loginWebView)
                     invokeGoogleLoginCookies(cookies)
+                    cookieManager.removeAllCookies(null)
+                    cookieManager.flush()
                 }
             }
 
@@ -439,13 +458,13 @@ class MainActivity : WryActivity() {
                     view: WebView,
                     request: WebResourceRequest
                 ): Boolean {
-                    tryExtractSessionCookies()
+                    tryExtractSessionCookies(request.url?.toString())
                     return completed.get()
                 }
 
                 override fun onPageFinished(view: WebView, url: String) {
                     super.onPageFinished(view, url)
-                    tryExtractSessionCookies()
+                    tryExtractSessionCookies(url)
                 }
             }
 
@@ -474,7 +493,80 @@ class MainActivity : WryActivity() {
             }
 
             dialog.show()
-            loginWebView.loadUrl(GOOGLE_LOGIN_URL)
+            cookieManager.removeAllCookies { _ ->
+                cookieManager.flush()
+                WebStorage.getInstance().deleteAllData()
+                if (!completed.get() && !isFinishing && !isDestroyed) {
+                    loginWebView.loadUrl(GOOGLE_LOGIN_URL)
+                }
+            }
+        }
+    }
+
+    private fun isSettledYouTubeUrl(url: String?): Boolean {
+        if (url.isNullOrBlank()) return false
+        val uri = try {
+            Uri.parse(url)
+        } catch (_: Exception) {
+            return false
+        }
+        val host = uri.host?.lowercase() ?: return false
+        if (host != "youtube.com" && host != "www.youtube.com" && host != "m.youtube.com") {
+            return false
+        }
+        val path = uri.path.orEmpty()
+        return !path.startsWith("/signin", ignoreCase = true) &&
+            !path.startsWith("/ServiceLogin", ignoreCase = true) &&
+            !path.startsWith("/AccountChooser", ignoreCase = true) &&
+            !path.startsWith("/logout", ignoreCase = true)
+    }
+
+    fun installApk(path: String) {
+        runOnUiThread {
+            if (isFinishing || isDestroyed) {
+                return@runOnUiThread
+            }
+            val apkFile = File(path)
+            if (!apkFile.isFile) {
+                Logger.warn("installApk: target APK does not exist: $path")
+                return@runOnUiThread
+            }
+            try {
+                if (!packageManager.canRequestPackageInstalls()) {
+                    pendingInstallApkPath = path
+                    val intent = Intent(
+                        Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                        Uri.parse("package:$packageName")
+                    )
+                    unknownSourcesLauncher.launch(intent)
+                } else {
+                    launchApkInstallIntent(apkFile)
+                }
+            } catch (ex: Exception) {
+                pendingInstallApkPath = null
+                Logger.error("Failed to start APK install flow: $path", ex)
+            }
+        }
+    }
+
+    private fun launchApkInstallIntent(apkFile: File) {
+        try {
+            if (!apkFile.isFile) {
+                Logger.warn("launchApkInstallIntent: target APK does not exist: ${apkFile.absolutePath}")
+                return
+            }
+            val uri = FileProvider.getUriForFile(
+                this,
+                "$packageName.fileprovider",
+                apkFile
+            )
+            val intent = Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(uri, "application/vnd.android.package-archive")
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            startActivity(intent)
+        } catch (ex: Exception) {
+            Logger.error("Failed to launch APK installer: ${apkFile.absolutePath}", ex)
         }
     }
 

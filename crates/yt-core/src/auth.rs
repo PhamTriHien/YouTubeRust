@@ -413,8 +413,11 @@ pub fn is_youtube_https(raw: &str) -> bool {
 
 impl YtClient {
     pub fn load_auth_session(&self, session: AuthSession) {
+        self.bump_auth_generation();
         *self.inner.auth.write() = session;
         self.clear_stream_cache();
+        self.inner.history_removal_tokens.lock().clear();
+        *self.inner.studio_bootstrap.write() = None;
     }
 
     pub fn auth_session(&self) -> AuthSession {
@@ -642,13 +645,15 @@ impl YtClient {
         }
 
         let _guard = self.inner.tv_refresh_lock.lock().await;
-        let cur = self
-            .inner
-            .auth
-            .read()
-            .tv
-            .clone()
-            .ok_or_else(|| YtError::AuthRequired("TV sign-in required".into()))?;
+        let (auth_gen, cur) = {
+            let auth = self.inner.auth.read();
+            let auth_gen = self.auth_generation();
+            let cur = auth
+                .tv
+                .clone()
+                .ok_or_else(|| YtError::AuthRequired("TV sign-in required".into()))?;
+            (auth_gen, cur)
+        };
         if cur.expires_at > now_unix() && !cur.access_token.is_empty() {
             return Ok(cur.access_token);
         }
@@ -676,32 +681,40 @@ impl YtClient {
             let exp = v.get("expires_in").and_then(Value::as_i64).unwrap_or(3600);
             {
                 let mut auth = self.inner.auth.write();
-                if let Some(tv) = auth.tv.as_mut() {
-                    tv.access_token = tok.to_string();
-                    tv.expires_at = now_unix() + exp - 60;
+                if self.auth_generation() == auth_gen {
+                    if let Some(tv) = auth.tv.as_mut() {
+                        tv.access_token = tok.to_string();
+                        tv.expires_at = now_unix() + exp - 60;
+                    }
+                    self.set_auth_dirty(true);
                 }
             }
-            self.inner.auth_dirty.store(true, Ordering::Release);
             return Ok(tok.to_string());
         }
         if status == 400 || status == 401 {
             let cleared_all = {
                 let mut auth = self.inner.auth.write();
+                if self.auth_generation() != auth_gen {
+                    return Err(YtError::AuthFailed(
+                        "TV authorization was revoked or expired".into(),
+                    ));
+                }
                 auth.tv = None;
-                if auth.web.is_none() {
+                let cleared_all = if auth.web.is_none() {
                     auth.account = None;
                     auth.channels.clear();
                     auth.active_page_id = None;
                     true
                 } else {
                     false
-                }
+                };
+                self.set_auth_dirty(true);
+                cleared_all
             };
-            if cleared_all {
+            if cleared_all && self.auth_generation() == auth_gen {
                 self.inner.history_removal_tokens.lock().clear();
                 self.clear_stream_cache();
             }
-            self.set_auth_dirty(true);
             return Err(YtError::AuthFailed(
                 "TV authorization was revoked or expired".into(),
             ));
@@ -727,7 +740,13 @@ impl YtClient {
         let clean_ep = endpoint.trim_start_matches('/');
         let url = format!("{INNERTUBE_BASE}/{clean_ep}?prettyPrint=false");
 
+        let auth_gen = self.auth_generation();
         for attempt in 0..2 {
+            if self.auth_generation() != auth_gen {
+                return Err(YtError::AuthFailed(
+                    "YouTube TV session changed during request".into(),
+                ));
+            }
             let token = self.refresh_tv_token().await?;
             let resp = self
                 .http_client()
@@ -744,6 +763,11 @@ impl YtClient {
             let text_body = resp.text().await?;
             if status == 401 && attempt == 0 {
                 let mut auth = self.inner.auth.write();
+                if self.auth_generation() != auth_gen {
+                    return Err(YtError::AuthFailed(
+                        "YouTube TV session changed during request".into(),
+                    ));
+                }
                 if let Some(tv) = auth.tv.as_mut() {
                     tv.access_token.clear();
                     tv.expires_at = 0;
@@ -864,6 +888,8 @@ impl YtClient {
             auth.channels = channels;
         }
         self.clear_stream_cache();
+        self.inner.history_removal_tokens.lock().clear();
+        *self.inner.studio_bootstrap.write() = None;
         self.set_auth_dirty(true);
         Ok(account)
     }
@@ -1070,66 +1096,109 @@ impl YtClient {
         Ok(acc)
     }
 
-    fn clear_stale_web_session(&self) {
+    fn clear_stale_web_session_if_gen(&self, expected_gen: Option<u64>) -> bool {
         {
             let mut auth = self.inner.auth.write();
+            if let Some(auth_gen) = expected_gen
+                && self.auth_generation() != auth_gen
+            {
+                return false;
+            }
             auth.web = None;
             auth.active_page_id = None;
             auth.channels.clear();
             if auth.tv.is_none() {
                 auth.account = None;
             }
+            self.set_auth_dirty(true);
         }
-        self.inner.history_removal_tokens.lock().clear();
-        self.inner.studio_bootstrap.write().take();
-        self.clear_stream_cache();
-        self.set_auth_dirty(true);
+        if expected_gen.is_none_or(|auth_gen| self.auth_generation() == auth_gen) {
+            self.inner.history_removal_tokens.lock().clear();
+            self.inner.studio_bootstrap.write().take();
+            self.clear_stream_cache();
+        }
+        true
     }
 
-    async fn refresh_account_from_tv_if_present(&self) {
-        if self.inner.auth.read().tv.is_none() {
+    fn clear_stale_web_session(&self) {
+        self.clear_stale_web_session_if_gen(None);
+    }
+
+    async fn refresh_account_from_tv_if_present(&self, expected_gen: Option<u64>) {
+        let auth_gen = {
+            let auth = self.inner.auth.read();
+            let auth_gen = expected_gen.unwrap_or_else(|| self.auth_generation());
+            if expected_gen.is_some_and(|g| self.auth_generation() != g) || auth.tv.is_none() {
+                return;
+            }
+            auth_gen
+        };
+        let next_acc = self.fetch_tv_account_info().await.ok();
+        let mut auth = self.inner.auth.write();
+        if self.auth_generation() != auth_gen {
             return;
         }
-        let next_acc = self.fetch_tv_account_info().await.ok();
-        {
-            let mut auth = self.inner.auth.write();
-            if auth.web.is_none() {
-                auth.account = if auth.tv.is_some() { next_acc } else { None };
-            }
+        if auth.web.is_none() {
+            auth.account = if auth.tv.is_some() { next_acc } else { None };
+            self.set_auth_dirty(true);
         }
-        self.set_auth_dirty(true);
     }
 
-    async fn revoke_tv_token(&self, tokens: TvOAuthTokens) {
+    async fn revoke_tv_token(&self, tokens: &TvOAuthTokens) {
         let tok = if !tokens.refresh_token.is_empty() {
-            tokens.refresh_token
+            tokens.refresh_token.as_str()
         } else {
-            tokens.access_token
+            tokens.access_token.as_str()
         };
         if !tok.is_empty()
             && let Ok(mut u) = url::Url::parse("https://www.youtube.com/o/oauth2/revoke")
         {
-            u.query_pairs_mut().append_pair("token", &tok);
+            u.query_pairs_mut().append_pair("token", tok);
             let _ = self.http_client().post(u).send().await;
         }
     }
 
-    pub async fn verify_web_session(&self) -> Result<bool> {
-        if !self.has_web_auth() {
-            return Ok(false);
+    pub async fn revoke_session_tokens(
+        &self,
+        session: &AuthSession,
+        studio_oauth: Option<&crate::studio::StudioOAuthTokens>,
+    ) {
+        if let Some(tv) = session.tv.as_ref() {
+            self.revoke_tv_token(tv).await;
         }
+        if let Some(tok) = studio_oauth {
+            self.revoke_studio_oauth_token(tok).await;
+        }
+    }
+
+    pub async fn verify_web_session(&self) -> Result<bool> {
+        let auth_gen = {
+            let auth = self.inner.auth.read();
+            let auth_gen = self.auth_generation();
+            if !auth
+                .web
+                .as_ref()
+                .is_some_and(|w| has_valid_web_cookies(&w.cookies))
+            {
+                return Ok(false);
+            }
+            auth_gen
+        };
         match self.fetch_web_account_info().await {
             Ok(acc) => {
                 {
                     let mut auth = self.inner.auth.write();
-                    auth.account = Some(acc);
+                    if self.auth_generation() == auth_gen {
+                        auth.account = Some(acc);
+                        self.set_auth_dirty(true);
+                    }
                 }
-                self.set_auth_dirty(true);
                 Ok(true)
             }
             Err(YtError::AuthFailed(_) | YtError::AuthRequired(_)) => {
-                self.clear_stale_web_session();
-                self.refresh_account_from_tv_if_present().await;
+                if self.clear_stale_web_session_if_gen(Some(auth_gen)) {
+                    self.refresh_account_from_tv_if_present(Some(auth_gen)).await;
+                }
                 Ok(false)
             }
             Err(e) => Err(e),
@@ -1137,9 +1206,10 @@ impl YtClient {
     }
 
     pub async fn disconnect_web(&self) -> Result<()> {
+        let auth_gen = self.auth_generation();
         self.inner.studio_bootstrap.write().take();
         self.clear_stale_web_session();
-        self.refresh_account_from_tv_if_present().await;
+        self.refresh_account_from_tv_if_present(Some(auth_gen)).await;
         Ok(())
     }
 
@@ -1155,7 +1225,7 @@ impl YtClient {
         self.clear_stream_cache();
         self.set_auth_dirty(true);
         if let Some(tokens) = tv {
-            self.revoke_tv_token(tokens).await;
+            self.revoke_tv_token(&tokens).await;
         }
         Ok(())
     }
@@ -1173,20 +1243,21 @@ impl YtClient {
         self.set_auth_dirty(true);
 
         if let Some(tokens) = tv {
-            self.revoke_tv_token(tokens).await;
+            self.revoke_tv_token(&tokens).await;
         }
         Ok(())
     }
 
     pub async fn call_web_authed(&self, endpoint: &str, mut body: Value) -> Result<Value> {
-        let (web, active_page_id) = {
+        let (auth_gen, web, active_page_id) = {
             let auth = self.inner.auth.read();
+            let auth_gen = self.auth_generation();
             let web = auth
                 .web
                 .clone()
                 .filter(|w| has_valid_web_cookies(&w.cookies))
                 .ok_or_else(|| YtError::AuthRequired("web sign-in required".into()))?;
-            (web, auth.active_page_id.clone())
+            (auth_gen, web, auth.active_page_id.clone())
         };
         let cookie = format_cookie_header(&web.cookies);
         let authorization = build_sapisidhash_header(
@@ -1236,7 +1307,7 @@ impl YtClient {
                     endpoint = clean_ep,
                     "YouTube web session rejected credentials"
                 );
-                self.clear_stale_web_session();
+                self.clear_stale_web_session_if_gen(Some(auth_gen));
             }
             return Err(YtError::AuthFailed(format!(
                 "YouTube refused the browser session (HTTP {status}). Connect it again."
@@ -5337,5 +5408,75 @@ youtube.com\tFALSE\t/\tTRUE\t1800000000\tSID\tsid_val
         let tv_only_snap = partition_remote_playlists(browsed, None);
         assert_eq!(tv_only_snap.owned.len(), 2);
         assert!(tv_only_snap.saved.is_empty());
+    }
+
+    #[tokio::test]
+    async fn load_auth_session_and_revoke_session_tokens_isolate_state() {
+        let client = YtClient::new(crate::config::ClientConfig {
+            proxy_url: Some("http://127.0.0.1:9".into()),
+            ..Default::default()
+        })
+        .unwrap();
+        client
+            .inner
+            .history_removal_tokens
+            .lock()
+            .insert("vid1".into(), "tok1".into());
+        *client.inner.studio_bootstrap.write() = Some((
+            Instant::now(),
+            crate::studio::StudioWebBootstrap {
+                channel_id: "UCold".into(),
+                ..Default::default()
+            },
+        ));
+        let gen_before = client.auth_generation();
+
+        let active_session = AuthSession {
+            tv: Some(TvOAuthTokens {
+                access_token: "active_tv".into(),
+                refresh_token: "active_tv_ref".into(),
+                expires_at: now_unix() + 3600,
+            }),
+            ..Default::default()
+        };
+        let active_studio = crate::studio::StudioOAuthTokens {
+            client_id: "cid_active".into(),
+            access_token: "active_studio".into(),
+            refresh_token: "active_studio_ref".into(),
+            expires_at: now_unix() + 3600,
+            ..Default::default()
+        };
+        client.load_auth_session(active_session.clone());
+        client.load_studio_oauth(Some(active_studio.clone()));
+
+        assert_eq!(client.auth_generation(), gen_before + 1);
+        assert!(client.inner.history_removal_tokens.lock().is_empty());
+        assert!(client.inner.studio_bootstrap.read().is_none());
+        assert!(!client.take_auth_dirty());
+
+        let old_session = AuthSession {
+            tv: Some(TvOAuthTokens {
+                access_token: "old_tv".into(),
+                refresh_token: "old_tv_ref".into(),
+                expires_at: now_unix() + 3600,
+            }),
+            ..Default::default()
+        };
+        let old_studio = crate::studio::StudioOAuthTokens {
+            client_id: "cid_old".into(),
+            access_token: "old_studio".into(),
+            refresh_token: "old_studio_ref".into(),
+            expires_at: now_unix() + 3600,
+            ..Default::default()
+        };
+        client
+            .revoke_session_tokens(&old_session, Some(&old_studio))
+            .await;
+
+        assert_eq!(client.auth_session(), active_session);
+        assert_eq!(client.studio_oauth(), Some(active_studio));
+        assert_eq!(client.auth_generation(), gen_before + 1);
+        assert!(!client.take_auth_dirty());
+        assert!(!client.take_studio_oauth_dirty());
     }
 }

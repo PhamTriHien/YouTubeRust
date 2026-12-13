@@ -8,6 +8,7 @@
   void updatePlaybackService(boolean, boolean, java.lang.String, java.lang.String, java.lang.String, long, long);
   void openGoogleLogin();
   void pickMediaFile(java.lang.String);
+  void installApk(java.lang.String);
   native <methods>;
 }
 

@@ -1030,23 +1030,27 @@ impl YtClient {
         })
     }
 
+    pub(crate) async fn revoke_studio_oauth_token(&self, tokens: &StudioOAuthTokens) {
+        let tok = if !tokens.refresh_token.is_empty() {
+            tokens.refresh_token.as_str()
+        } else {
+            tokens.access_token.as_str()
+        };
+        if !tok.is_empty() {
+            let _ = self
+                .http_client()
+                .post(GOOGLE_OAUTH_REVOKE_URL)
+                .form(&[("token", tok)])
+                .send()
+                .await;
+        }
+    }
+
     pub async fn disconnect_studio_oauth(&self) {
         let prev = self.inner.studio_oauth.write().take();
         self.set_studio_oauth_dirty(true);
         if let Some(tokens) = prev {
-            let tok = if !tokens.refresh_token.is_empty() {
-                tokens.refresh_token
-            } else {
-                tokens.access_token
-            };
-            if !tok.is_empty() {
-                let _ = self
-                    .http_client()
-                    .post(GOOGLE_OAUTH_REVOKE_URL)
-                    .form(&[("token", tok.as_str())])
-                    .send()
-                    .await;
-            }
+            self.revoke_studio_oauth_token(&tokens).await;
         }
     }
 
@@ -1204,12 +1208,14 @@ impl YtClient {
         }
 
         let _refresh_guard = self.inner.studio_refresh_lock.lock().await;
-        let cur = {
+        let (auth_gen, cur) = {
             let guard = self.inner.studio_oauth.read();
-            guard
+            let auth_gen = self.auth_generation();
+            let cur = guard
                 .as_ref()
                 .ok_or_else(|| YtError::AuthRequired("YouTube Studio OAuth sign-in required".into()))?
-                .clone()
+                .clone();
+            (auth_gen, cur)
         };
         if !cur.access_token.is_empty() && now_unix() < cur.expires_at - 60 {
             return Ok(cur.access_token);
@@ -1254,22 +1260,29 @@ impl YtClient {
                 .filter(|s| !s.is_empty());
             {
                 let mut guard = self.inner.studio_oauth.write();
-                if let Some(tokens) = guard.as_mut() {
-                    tokens.access_token = tok.to_string();
-                    tokens.expires_at = now_unix() + exp;
-                    if let Some(rt) = rotated_refresh {
-                        tokens.refresh_token = rt.to_string();
+                if self.auth_generation() == auth_gen {
+                    if let Some(tokens) = guard.as_mut() {
+                        tokens.access_token = tok.to_string();
+                        tokens.expires_at = now_unix() + exp;
+                        if let Some(rt) = rotated_refresh {
+                            tokens.refresh_token = rt.to_string();
+                        }
                     }
+                    self.set_studio_oauth_dirty(true);
                 }
             }
-            self.set_studio_oauth_dirty(true);
             return Ok(tok.to_string());
         }
 
         let err_code = v.get("error").and_then(Value::as_str).unwrap_or("");
         if err_code == "invalid_grant" || status == 401 {
-            self.inner.studio_oauth.write().take();
-            self.set_studio_oauth_dirty(true);
+            {
+                let mut guard = self.inner.studio_oauth.write();
+                if self.auth_generation() == auth_gen {
+                    guard.take();
+                    self.set_studio_oauth_dirty(true);
+                }
+            }
             return Err(YtError::AuthFailed(
                 "YouTube Studio OAuth authorization was revoked or expired".into(),
             ));
@@ -1658,6 +1671,7 @@ impl YtClient {
             return Ok(Some(pl));
         }
 
+        let auth_gen = self.auth_generation();
         let url = format!("{YT_DATA_API_BASE}/channels?part=snippet,contentDetails&mine=true");
         let v = self
             .call_data_api_json(reqwest::Method::GET, &url, None)
@@ -1665,19 +1679,20 @@ impl YtClient {
         let (ch_id, ch_title, uploads_id) = extract_channel_meta_from_json(&v);
         if ch_id.is_some() || ch_title.is_some() || uploads_id.is_some() {
             let mut guard = self.inner.studio_oauth.write();
-            if let Some(tokens) = guard.as_mut() {
-                if ch_id.is_some() {
-                    tokens.channel_id = ch_id;
+            if self.auth_generation() == auth_gen {
+                if let Some(tokens) = guard.as_mut() {
+                    if ch_id.is_some() {
+                        tokens.channel_id = ch_id;
+                    }
+                    if ch_title.is_some() {
+                        tokens.channel_title = ch_title;
+                    }
+                    if uploads_id.is_some() {
+                        tokens.uploads_playlist_id = uploads_id.clone();
+                    }
                 }
-                if ch_title.is_some() {
-                    tokens.channel_title = ch_title;
-                }
-                if uploads_id.is_some() {
-                    tokens.uploads_playlist_id = uploads_id.clone();
-                }
+                self.set_studio_oauth_dirty(true);
             }
-            drop(guard);
-            self.set_studio_oauth_dirty(true);
         }
         Ok(uploads_id)
     }
@@ -2024,8 +2039,9 @@ impl YtClient {
     }
 
     pub(crate) async fn studio_web_bootstrap(&self) -> Result<StudioWebBootstrap> {
-        let (cookie_hdr, session_index) = {
+        let (auth_gen, cookie_hdr, session_index) = {
             let auth = self.inner.auth.read();
+            let auth_gen = self.auth_generation();
             let web = auth
                 .web
                 .as_ref()
@@ -2033,7 +2049,7 @@ impl YtClient {
                 .ok_or_else(|| {
                     YtError::AuthRequired("web sign-in required for YouTube Studio".into())
                 })?;
-            (format_cookie_header(&web.cookies), web.session_index)
+            (auth_gen, format_cookie_header(&web.cookies), web.session_index)
         };
 
         if let Some((fetched_at, boot)) = self.inner.studio_bootstrap.read().as_ref()
@@ -2099,14 +2115,20 @@ impl YtClient {
             has_xsrf = boot.xsrf_token.is_some(),
             "fetched YouTube Studio bootstrap"
         );
-        *self.inner.studio_bootstrap.write() = Some((Instant::now(), boot.clone()));
+        {
+            let mut guard = self.inner.studio_bootstrap.write();
+            if self.auth_generation() == auth_gen {
+                *guard = Some((Instant::now(), boot.clone()));
+            }
+        }
         Ok(boot)
     }
 
     pub async fn call_studio_web(&self, endpoint: &str, mut body: Value) -> Result<Value> {
         let boot = self.studio_web_bootstrap().await?;
-        let (web, active_page_id) = {
+        let (auth_gen, web, active_page_id) = {
             let auth = self.inner.auth.read();
+            let auth_gen = self.auth_generation();
             let web = auth
                 .web
                 .clone()
@@ -2114,7 +2136,7 @@ impl YtClient {
                 .ok_or_else(|| {
                     YtError::AuthRequired("web sign-in required for YouTube Studio".into())
                 })?;
-            (web, auth.active_page_id.clone())
+            (auth_gen, web, auth.active_page_id.clone())
         };
 
         let cookie = format_cookie_header(&web.cookies);
@@ -2190,7 +2212,10 @@ impl YtClient {
         let status = resp.status().as_u16();
         let text_body = resp.text().await?;
         if status == 401 || status == 403 {
-            self.inner.studio_bootstrap.write().take();
+            let mut guard = self.inner.studio_bootstrap.write();
+            if self.auth_generation() == auth_gen {
+                guard.take();
+            }
             return Err(YtError::AuthFailed(format!(
                 "YouTube Studio rejected the browser session (HTTP {status}). Reconnect or try again."
             )));
@@ -2205,7 +2230,10 @@ impl YtClient {
         let v: Value = serde_json::from_str(&text_body)?;
         if let Err(err) = check_innertube_error(&v) {
             if matches!(err, YtError::AuthFailed(_)) {
-                self.inner.studio_bootstrap.write().take();
+                let mut guard = self.inner.studio_bootstrap.write();
+                if self.auth_generation() == auth_gen {
+                    guard.take();
+                }
             }
             return Err(err);
         }

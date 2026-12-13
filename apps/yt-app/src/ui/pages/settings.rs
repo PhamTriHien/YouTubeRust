@@ -1,4 +1,4 @@
-use crate::state::{AppContext, AuthState, NavState, PlayerState};
+use crate::state::{AppContext, AuthState, NavState, PlayerState, UpdateState};
 use crate::ui::icons::*;
 use dioxus::prelude::*;
 use std::path::Path;
@@ -110,13 +110,26 @@ fn apply_synced_state(
     player.volume.set((updated.volume / 100.0).clamp(0.0, 1.0));
     player.playback_rate.set(updated.default_speed);
     nav.settings.set(updated);
-    if auth_updated
-        && let Some(sess) = ctx.store.auth_session_load()
-    {
-        ctx.yt.load_auth_session(sess);
+    if auth_updated {
+        let vault = ctx.store.accounts_vault_load();
+        let active = vault
+            .active_id
+            .as_deref()
+            .and_then(|id| vault.accounts.iter().find(|a| a.id == id));
+        ctx.uploads
+            .on_account_changed(active.map(|a| a.id.as_str()));
+        ctx.yt.swap_account_session(
+            active.map(|a| a.session.clone()),
+            active.and_then(|a| a.studio_oauth.clone()),
+        );
+        ctx.store.clear_caches();
+        ctx.proxy.clear_remote_entries();
+        auth.apply_vault(vault, &ctx.yt);
+    } else {
+        auth.refresh_from_client(&ctx.yt, &ctx.store);
     }
-    auth.refresh_from_client(&ctx.yt, &ctx.store);
     nav.bump_subs();
+    nav.bump_playlists();
 }
 
 fn format_sync_summary(lang: &str, stats: &SyncMergeStats, auth_updated: bool) -> String {
@@ -160,6 +173,7 @@ pub fn SettingsPage() -> Element {
     let mut auth = use_context::<AuthState>();
     let mut nav = use_context::<NavState>();
     let mut player = use_context::<PlayerState>();
+    let update = use_context::<UpdateState>();
     let s = nav.settings.read().clone();
 
     let mut proxy_draft = use_signal(|| s.proxy.clone());
@@ -268,7 +282,8 @@ pub fn SettingsPage() -> Element {
     });
 
     let signed_in = *auth.signed_in.read();
-    let account = auth.account.read().clone();
+    let saved_accounts = (auth.accounts)();
+    let active_account_id = (auth.active_account_id)();
     let ui_lang = s.ui_language.clone();
 
     let speed_str = format!("{:.2}", s.default_speed);
@@ -277,58 +292,134 @@ pub fn SettingsPage() -> Element {
         h1 { style: "font-size: 20px; font-weight: 700; margin-bottom: 14px;", {crate::i18n::tr(&ui_lang, "Settings")} }
 
         div { class: "settings-group",
-            h3 { {crate::i18n::tr(&ui_lang, "Account")} }
-            div { class: "setting-row",
-                if signed_in {
-                    div { class: "row-gap",
-                        if let Some(acc) = &account {
-                            if let Some(av) = &acc.avatar {
-                                img { class: "avatar-sm", src: "{av}" }
-                            }
-                            div {
-                                div { style: "font-weight: 600;", "{acc.name}" }
-                                if let Some(sub) = acc.handle.as_ref().or(acc.email.as_ref()) {
-                                    div { class: "card-sub", "{sub}" }
-                                }
-                            }
-                        } else {
-                            span { {crate::i18n::tr(&ui_lang, "Signed in")} }
-                        }
-                    }
-                    div { class: "row-gap",
-                        button {
-                            class: "btn",
-                            onclick: move |_| auth.show_auth_modal.set(true),
-                            {crate::i18n::tr(&ui_lang, "Manage Account")}
-                        }
-                        button {
-                            class: "btn",
-                            disabled: signing_out(),
-                            onclick: {
-                                let ctx = ctx.clone();
-                                move |_| {
-                                    signing_out.set(true);
-                                    let ctx = ctx.clone();
-                                    spawn(async move {
-                                        let _ = ctx.yt.sign_out().await;
-                                        ctx.yt.clear_stream_cache();
-                                        ctx.store.clear_caches();
-                                        auth.sync_status.set(None);
-                                        auth.refresh_from_client(&ctx.yt, &ctx.store);
-                                        nav.bump_subs();
-                                        signing_out.set(false);
-                                    });
-                                }
-                            },
-                            {if signing_out() { crate::i18n::tr(&ui_lang, "Signing out...") } else { crate::i18n::tr(&ui_lang, "Sign out") }}
-                        }
-                    }
-                } else {
+            h3 { {crate::i18n::tr(&ui_lang, "Accounts")} }
+            if saved_accounts.is_empty() && !signed_in {
+                div { class: "setting-row",
                     span { {crate::i18n::tr(&ui_lang, "Not signed in")} }
                     button {
                         class: "btn btn-primary",
-                        onclick: move |_| auth.show_auth_modal.set(true),
+                        onclick: move |_| auth.open_add_account(),
                         {crate::i18n::tr(&ui_lang, "Sign in")}
+                    }
+                }
+            } else {
+                div { class: "setting-row",
+                    div { class: "account-list",
+                        for acc in saved_accounts.iter().cloned() {
+                            {
+                                let acc_id = acc.id.clone();
+                                let is_active = active_account_id.as_deref() == Some(acc_id.as_str());
+                                let (disp_name, disp_sub, disp_av, disp_init) =
+                                    crate::account_ops::saved_account_display(&acc);
+                                let ctx_sw = ctx.clone();
+                                let ctx_out = ctx.clone();
+                                rsx! {
+                                    div { class: if is_active { "account-row active" } else { "account-row" },
+                                        div { class: "row-gap", style: "min-width: 0;",
+                                            if let Some(av) = &disp_av {
+                                                img { class: "avatar-sm", src: "{av}" }
+                                            } else {
+                                                div {
+                                                    class: "avatar-btn",
+                                                    style: "flex-shrink: 0;",
+                                                    "{disp_init}"
+                                                }
+                                            }
+                                            div { style: "min-width: 0;",
+                                                div { class: "row-gap", style: "gap: 6px;",
+                                                    span { style: "font-weight: 600;", "{disp_name}" }
+                                                    if is_active {
+                                                        span { class: "account-badge",
+                                                            {crate::i18n::tr(&ui_lang, "Current")}
+                                                        }
+                                                    }
+                                                }
+                                                if let Some(sub) = &disp_sub {
+                                                    div { class: "card-sub", "{sub}" }
+                                                }
+                                            }
+                                        }
+                                        div { class: "row-gap",
+                                            if is_active {
+                                                button {
+                                                    class: "btn",
+                                                    onclick: move |_| auth.open_connect_method(),
+                                                    {crate::i18n::tr(&ui_lang, "Manage Account")}
+                                                }
+                                            } else {
+                                                button {
+                                                    class: "btn btn-primary",
+                                                    disabled: signing_out(),
+                                                    onclick: {
+                                                        let id = acc_id.clone();
+                                                        move |_| {
+                                                            let ctx_sw = ctx_sw.clone();
+                                                            let id = id.clone();
+                                                            spawn(async move {
+                                                                let _ = crate::account_ops::switch_to_account(
+                                                                    &ctx_sw,
+                                                                    auth,
+                                                                    nav,
+                                                                    &id,
+                                                                )
+                                                                .await;
+                                                            });
+                                                        }
+                                                    },
+                                                    {crate::i18n::tr(&ui_lang, "Switch")}
+                                                }
+                                            }
+                                            button {
+                                                class: "btn",
+                                                disabled: signing_out(),
+                                                onclick: {
+                                                    let id = acc_id.clone();
+                                                    move |_| {
+                                                        signing_out.set(true);
+                                                        let ctx_out = ctx_out.clone();
+                                                        let id = id.clone();
+                                                        spawn(async move {
+                                                            crate::account_ops::sign_out_account(&ctx_out, auth, nav, &id)
+                                                                .await;
+                                                            signing_out.set(false);
+                                                        });
+                                                    }
+                                                },
+                                                {crate::i18n::tr(&ui_lang, "Sign out")}
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                div { class: "setting-row",
+                    div { class: "row-gap",
+                        button {
+                            class: "btn btn-primary",
+                            onclick: move |_| auth.open_add_account(),
+                            IconPlus { size: 15 }
+                            span { {crate::i18n::tr(&ui_lang, "Add account")} }
+                        }
+                        if saved_accounts.len() > 1 {
+                            button {
+                                class: "btn",
+                                disabled: signing_out(),
+                                onclick: {
+                                    let ctx_out = ctx.clone();
+                                    move |_| {
+                                        signing_out.set(true);
+                                        let ctx_out = ctx_out.clone();
+                                        spawn(async move {
+                                            crate::account_ops::sign_out_all_accounts(&ctx_out, auth, nav).await;
+                                            signing_out.set(false);
+                                        });
+                                    }
+                                },
+                                {crate::i18n::tr(&ui_lang, "Sign out all")}
+                            }
+                        }
                     }
                 }
             }
@@ -1113,6 +1204,145 @@ pub fn SettingsPage() -> Element {
                                 nav.settings.set(next);
                             }
                         },
+                    }
+                }
+            }
+        }
+
+        div { class: "settings-group",
+            h3 { {crate::i18n::tr(&ui_lang, "Updates")} }
+            {
+                let checking_upd = (update.checking)();
+                let downloading_upd = (update.downloading)();
+                let avail_upd = (update.available)();
+                let prog_upd = (update.progress)();
+                let err_upd = (update.error)();
+                let status_upd = (update.status_message)();
+                let last_chk = (update.last_checked)();
+                let cur_ver = format!("v{}", yt_services::CURRENT_VERSION);
+                rsx! {
+                    div { class: "setting-row",
+                        div {
+                            div { style: "font-weight: 600;",
+                                {crate::i18n::tr(&ui_lang, "Current version")}
+                                ": {cur_ver}"
+                            }
+                            if let Some(rel) = &avail_upd {
+                                div { class: "card-sub", style: "color: var(--info);",
+                                    {crate::i18n::tr(&ui_lang, "Update available")}
+                                    ": v{rel.version}"
+                                }
+                            } else if err_upd.is_none()
+                                && let Some(t) = &last_chk
+                            {
+                                div { class: "card-sub",
+                                    {crate::i18n::tr(&ui_lang, "Up to date")}
+                                    " · "
+                                    {crate::i18n::tr(&ui_lang, "Last checked")}
+                                    " {t}"
+                                }
+                            } else if checking_upd {
+                                div { class: "card-sub", {crate::i18n::tr(&ui_lang, "Checking...")} }
+                            }
+                        }
+                        button {
+                            class: "btn",
+                            disabled: checking_upd || downloading_upd,
+                            onclick: {
+                                let ctx_chk = ctx.clone();
+                                move |_| crate::ui::update_banner::check_updates_now(ctx_chk.clone(), update, true)
+                            },
+                            IconRefresh { size: 15 }
+                            span {
+                                {if checking_upd { crate::i18n::tr(&ui_lang, "Checking...") } else { crate::i18n::tr(&ui_lang, "Check for updates") }}
+                            }
+                        }
+                    }
+                    div { class: "setting-row",
+                        span { {crate::i18n::tr(&ui_lang, "Automatically check for updates")} }
+                        input {
+                            r#type: "checkbox",
+                            checked: s.auto_check_updates,
+                            onchange: {
+                                let ctx_auto = ctx.clone();
+                                move |e| {
+                                    let checked = e.checked();
+                                    let next = ctx_auto.apply_settings(|st| st.auto_check_updates = checked);
+                                    nav.settings.set(next);
+                                }
+                            },
+                        }
+                    }
+                    if let Some(rel) = avail_upd {
+                        {
+                            let pct = prog_upd
+                                .as_ref()
+                                .and_then(|p| p.total_bytes.filter(|&t| t > 0).map(|t| ((p.downloaded_bytes * 100) / t).min(100)));
+                            let btn_lbl = if downloading_upd {
+                                prog_upd
+                                    .as_ref()
+                                    .map(|p| crate::ui::update_banner::format_progress_text(&ui_lang, p))
+                                    .unwrap_or_else(|| crate::i18n::tr(&ui_lang, "Downloading...").to_string())
+                            } else if rel.asset_url.is_some() {
+                                crate::i18n::tr(&ui_lang, "Download & install").to_string()
+                            } else {
+                                crate::i18n::tr(&ui_lang, "Open release page").to_string()
+                            };
+                            let rel_url = rel.html_url.clone();
+                            rsx! {
+                                div { class: "setting-row", style: "flex-direction: column; align-items: stretch; gap: 8px;",
+                                    div { class: "row-gap", style: "justify-content: space-between; width: 100%;",
+                                        span { style: "font-weight: 600;", "v{rel.version}" }
+                                        div { class: "row-gap",
+                                            button {
+                                                class: "btn btn-primary",
+                                                disabled: downloading_upd,
+                                                onclick: {
+                                                    let ctx_dl = ctx.clone();
+                                                    let rel_dl = rel.clone();
+                                                    let lang_dl = ui_lang.clone();
+                                                    move |_| crate::ui::update_banner::trigger_install_update(
+                                                        ctx_dl.clone(),
+                                                        update,
+                                                        rel_dl.clone(),
+                                                        lang_dl.clone(),
+                                                    )
+                                                },
+                                                IconDownload { size: 15 }
+                                                span { "{btn_lbl}" }
+                                            }
+                                            button {
+                                                class: "btn",
+                                                onclick: move |_| crate::ui::shell::open_external_url(&rel_url),
+                                                IconExternalLink { size: 15 }
+                                                span { {crate::i18n::tr(&ui_lang, "Release notes")} }
+                                            }
+                                        }
+                                    }
+                                    if downloading_upd && pct.is_some() {
+                                        div { class: "update-progress",
+                                            div {
+                                                class: "update-progress-bar",
+                                                style: format!("width: {}%;", pct.unwrap_or(0)),
+                                            }
+                                        }
+                                    }
+                                    if !rel.body.trim().is_empty() {
+                                        div {
+                                            class: "desc-box",
+                                            style: "max-height: 140px; overflow-y: auto; white-space: pre-wrap; font-size: 12px; padding: 8px 10px;",
+                                            "{rel.body}"
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if let Some(msg) = status_upd {
+                        div { class: "status-box", style: "padding: 6px 10px; margin-top: 6px;", "{msg}" }
+                    }
+                    if let Some(err) = err_upd {
+                        div { class: "status-box status-err", style: "padding: 6px 10px; margin-top: 6px;", "{err}" }
                     }
                 }
             }

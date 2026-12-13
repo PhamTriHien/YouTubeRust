@@ -1,3 +1,4 @@
+pub mod account_ops;
 #[cfg(target_os = "android")]
 pub mod android;
 pub mod i18n;
@@ -6,13 +7,15 @@ pub mod state;
 pub mod ui;
 
 use dioxus::prelude::*;
-use state::{ActiveMedia, AppContext, AuthState, NavState, PlayerState, Route};
+use state::{
+    ActiveMedia, AppContext, AuthModalMode, AuthState, NavState, PlayerState, Route, UpdateState,
+};
 use std::path::PathBuf;
 use std::sync::Arc;
 use tracing_subscriber::EnvFilter;
 use yt_core::YtClient;
 use yt_proxy::StreamProxy;
-use yt_services::ServicesClient;
+use yt_services::{ServicesClient, UpdateCheckOutcome};
 use yt_store::downloads::DownloadManager;
 use yt_store::{Store, settings_to_client_config};
 
@@ -171,12 +174,15 @@ pub fn run() {
     }
     let cfg = settings_to_client_config(&settings);
     let yt = YtClient::new(cfg).expect("initialize YouTube client");
-    if let Some(saved_auth) = store.auth_session_load() {
-        yt.load_auth_session(saved_auth);
+    let initial_vault = store.accounts_vault_load();
+    if let Some(active) = initial_vault
+        .active_id
+        .as_deref()
+        .and_then(|id| initial_vault.accounts.iter().find(|a| a.id == id))
+    {
+        yt.swap_account_session(Some(active.session.clone()), active.studio_oauth.clone());
     }
-    if let Some(saved_studio_oauth) = store.studio_oauth_load() {
-        yt.load_studio_oauth(Some(saved_studio_oauth));
-    }
+    yt_services::cleanup_old_update_files(&store.updates_dir());
     let services = ServicesClient::new(yt.http_client());
     let downloads = {
         let _guard = rt.enter();
@@ -301,6 +307,7 @@ pub fn App() -> Element {
     use_context_provider(|| nav);
 
     let initial_sess = ctx.yt.auth_session();
+    let initial_vault = ctx.store.accounts_vault_load();
     let mut auth = AuthState {
         signed_in: use_signal(|| ctx.yt.is_signed_in()),
         has_web: use_signal(|| ctx.yt.has_web_auth()),
@@ -309,12 +316,27 @@ pub fn App() -> Element {
         active_uploads: use_signal(|| ctx.uploads.active_count()),
         account: use_signal(|| initial_sess.account.clone()),
         channels: use_signal(|| initial_sess.channels.clone()),
+        accounts: use_signal(|| initial_vault.accounts),
+        active_account_id: use_signal(|| initial_vault.active_id),
         unseen_notifs: use_signal(|| 0u64),
         show_auth_modal: use_signal(|| false),
+        auth_modal_mode: use_signal(|| AuthModalMode::AddAccount),
         sync_status: use_signal(|| None::<String>),
         version: use_signal(|| 0u64),
     };
     use_context_provider(|| auth);
+
+    let mut update = UpdateState {
+        checking: use_signal(|| false),
+        available: use_signal(|| None),
+        banner_dismissed: use_signal(|| false),
+        downloading: use_signal(|| false),
+        progress: use_signal(|| None),
+        status_message: use_signal(|| None::<String>),
+        error: use_signal(|| None::<String>),
+        last_checked: use_signal(|| None::<String>),
+    };
+    use_context_provider(|| update);
 
     let player = PlayerState {
         active: use_signal(|| None::<ActiveMedia>),
@@ -416,17 +438,25 @@ pub fn App() -> Element {
             let yt = ctx_boot.yt.clone();
             let store = ctx_boot.store.clone();
             let mut nav_boot = nav;
+            let expected_gen = yt.auth_generation();
             spawn(async move {
                 if yt.has_web_auth() {
                     let _ = yt.verify_web_session().await;
+                    if yt.auth_generation() != expected_gen {
+                        return;
+                    }
                     if yt.take_auth_dirty() {
                         auth.refresh_from_client(&yt, &store);
                     }
                     if yt.has_web_auth()
                         && let Ok(count) = yt.unseen_notification_count().await
+                        && yt.auth_generation() == expected_gen
                     {
                         auth.unseen_notifs.set(count);
                     }
+                }
+                if yt.auth_generation() != expected_gen {
+                    return;
                 }
                 if yt.is_signed_in()
                     && crate::playlist_sync::sync_playlists_with_cloud(
@@ -436,11 +466,45 @@ pub fn App() -> Element {
                     )
                     .await
                     .is_ok()
+                    && yt.auth_generation() == expected_gen
                 {
                     nav_boot.bump_playlists();
                 }
             });
         }
+        let ctx_upd = ctx_boot.clone();
+        spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+            loop {
+                let auto_chk = ctx_upd.store.settings_snapshot().auto_check_updates;
+                if auto_chk && !*update.downloading.peek() && !*update.checking.peek() {
+                    update.checking.set(true);
+                    let checked_at = chrono::Local::now().format("%H:%M").to_string();
+                    if let Ok(outcome) = ctx_upd.services.check_for_update().await {
+                        match outcome {
+                            UpdateCheckOutcome::UpdateAvailable(rel) => {
+                                let skipped = ctx_upd
+                                    .store
+                                    .settings_snapshot()
+                                    .skipped_update_version
+                                    .as_deref()
+                                    == Some(rel.version.as_str());
+                                update.banner_dismissed.set(skipped);
+                                update.available.set(Some(rel));
+                                update.error.set(None);
+                            }
+                            UpdateCheckOutcome::UpToDate { .. } => {
+                                update.available.set(None);
+                                update.banner_dismissed.set(false);
+                            }
+                        }
+                    }
+                    update.last_checked.set(Some(checked_at));
+                    update.checking.set(false);
+                }
+                tokio::time::sleep(std::time::Duration::from_secs(6 * 3600)).await;
+            }
+        });
         let ctx_auth_sync = ctx_boot.clone();
         spawn(async move {
             let mut ticks = 0u32;
@@ -668,6 +732,7 @@ pub fn App() -> Element {
             div { class: "{body_class}",
                 ui::shell::Sidebar {}
                 main { class: "main-scroll", id: "yt-main-scroll",
+                    ui::update_banner::UpdateBanner {}
                     ui::pages::RouteView {}
                 }
             }

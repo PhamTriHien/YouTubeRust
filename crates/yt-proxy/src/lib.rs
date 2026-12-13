@@ -204,6 +204,19 @@ impl StreamProxy {
         *self.http.write() = http;
     }
 
+    pub fn clear_remote_entries(&self) {
+        let mut reg = self.registry.lock();
+        reg.long_lived.retain(|_, entry| {
+            matches!(
+                entry,
+                StreamEntry::LocalFile { .. } | StreamEntry::LocalDir { .. }
+            )
+        });
+        reg.hls_by_url.clear();
+        reg.pass.clear();
+        reg.pass_by_url.clear();
+    }
+
     pub fn port(&self) -> u16 {
         self.port
     }
@@ -2205,5 +2218,60 @@ https://cdn.example.com/seg/103.ts
         let resp = reqwest::Client::new().get(&url).send().await.unwrap();
         assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
         server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn clear_remote_entries_keeps_local_entries_and_drops_remote_ones() {
+        let proxy = StreamProxy::start(reqwest::Client::new(), b"")
+            .await
+            .unwrap();
+        let extract_id = |url: &str, marker: &str| -> u64 {
+            url.split(marker)
+                .nth(1)
+                .unwrap()
+                .split(['/', '?'])
+                .next()
+                .unwrap()
+                .parse()
+                .unwrap()
+        };
+
+        let local_url = proxy.register_local_file(PathBuf::from("offline_video.mp4"), "");
+        let local_id = extract_id(&local_url, "/local/");
+        let offline_url = proxy.register_offline_hls(PathBuf::from("offline_hls_dir"));
+        let offline_id = extract_id(&offline_url, "/offline/");
+
+        let hls_url = proxy.register_hls("https://manifest.googlevideo.com/master.m3u8", 1080, None, "vp9");
+        let hls_id = extract_id(&hls_url, "/h/");
+        let stream_url = proxy.register_stream(
+            "https://rr1.googlevideo.com/videoplayback?id=1",
+            Some(1024),
+            "video/mp4",
+        );
+        let stream_id = extract_id(&stream_url, "/s/");
+        let caption_url = proxy.register_caption("https://www.youtube.com/api/timedtext?v=1");
+        let caption_id = extract_id(&caption_url, "/c/");
+        let pass_url = proxy.register_pass("https://cdn.example.com/seg.ts");
+        let pass_id = extract_id(&pass_url, "/p/");
+
+        proxy.clear_remote_entries();
+
+        assert!(matches!(
+            proxy.get_entry(local_id),
+            Some(StreamEntry::LocalFile { .. })
+        ));
+        assert!(matches!(
+            proxy.get_entry(offline_id),
+            Some(StreamEntry::LocalDir { .. })
+        ));
+        assert!(proxy.get_entry(hls_id).is_none());
+        assert!(proxy.get_entry(stream_id).is_none());
+        assert!(proxy.get_entry(caption_id).is_none());
+        assert!(proxy.get_entry(pass_id).is_none());
+
+        let reg = proxy.registry.lock();
+        assert!(reg.hls_by_url.is_empty());
+        assert!(reg.pass.is_empty());
+        assert!(reg.pass_by_url.is_empty());
     }
 }

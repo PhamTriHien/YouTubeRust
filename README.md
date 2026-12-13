@@ -1,6 +1,6 @@
 # YouTubeRust
 
-Cross-platform YouTube client written in Rust with Dioxus desktop/mobile UI, local SQLite storage, LAN device synchronization, multi-region search, and native Android playback integration.
+Cross-platform YouTube client written in Rust with Dioxus desktop/mobile UI, local SQLite storage, multi-account login and channel switching, LAN device synchronization, multi-region search, native Android playback integration, and automatic in-app updates.
 
 ## Supported Platforms
 
@@ -16,6 +16,10 @@ Prebuilt binaries for each tagged release are published on the [GitHub Releases]
 
 - `SHA256SUMS.txt` for verifying downloaded archives and APKs
 - GitHub SLSA Build Provenance attestations (`gh attestation verify <file> -R PhamTriHien/YouTubeRust`)
+
+### In-App Updates
+
+Desktop and Android builds automatically check GitHub Releases for newer versions, verify the downloaded asset against `SHA256SUMS.txt`, and apply an in-place upgrade (Windows and writable Linux installs) or hand off to the system installer or release page (Android, macOS, and iOS). Update checks can also be triggered or configured in **Settings -> Updates**. See the [Deploy & Auto-Update Guide](docs/DEPLOY_AND_UPDATE.md) for the release pipeline, artifact contract, and local build/deploy steps.
 
 ### Windows
 

@@ -1590,6 +1590,95 @@ html:has(.app-shell.native-glass) body {
     z-index: 8;
 }
 
+.update-banner {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.7143rem 1rem;
+    padding: 0.7143rem 1rem;
+    margin-bottom: 1rem;
+    border-radius: 1.0714rem;
+    background-color: var(--glass-surface);
+    background-image: var(--surface-sheen);
+    backdrop-filter: blur(10px) saturate(210%);
+    -webkit-backdrop-filter: blur(10px) saturate(210%);
+    border: 1px solid var(--glass-border-strong);
+    box-shadow: var(--glass-inset), var(--shadow-soft);
+}
+
+.update-banner-main {
+    display: flex;
+    align-items: center;
+    gap: 0.7143rem;
+    min-width: 0;
+    flex: 1 1 16rem;
+}
+
+.update-banner-text {
+    display: flex;
+    flex-direction: column;
+    gap: 0.1429rem;
+    min-width: 0;
+}
+
+.update-banner-title {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.4286rem;
+    font-weight: 600;
+}
+
+.update-progress {
+    width: 100%;
+    height: 0.3571rem;
+    border-radius: 999px;
+    background: var(--glass-pill);
+    overflow: hidden;
+    border: 1px solid var(--border);
+}
+
+.update-progress-bar {
+    height: 100%;
+    background: var(--info);
+    border-radius: 999px;
+    transition: width 0.15s var(--ease-out);
+}
+
+.account-list {
+    display: flex;
+    flex-direction: column;
+    gap: 0.5rem;
+    width: 100%;
+}
+
+.account-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.6429rem;
+    padding: 0.5714rem 0.7143rem;
+    border-radius: 0.9286rem;
+    background: var(--bg-card);
+    border: 1px solid var(--border);
+}
+
+.account-row.active {
+    border-color: var(--info);
+}
+
+.account-badge {
+    font-size: 0.7857rem;
+    padding: 0.1429rem 0.5714rem;
+    border-radius: 999px;
+    background: var(--glass-pill);
+    border: 1px solid var(--border);
+    color: var(--text-muted);
+    font-weight: 500;
+}
+
 .btn {
     display: inline-flex;
     align-items: center;
@@ -4138,7 +4227,8 @@ video::cue {
     .sb-manual-skip,
     .stats-overlay,
     .upnext-overlay,
-    .toast-banner {
+    .toast-banner,
+    .update-banner {
         backdrop-filter: none !important;
         -webkit-backdrop-filter: none !important;
     }

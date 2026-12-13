@@ -942,6 +942,36 @@ mod tests {
             ..Default::default()
         };
         src.auth_session_save(Some(&auth));
+        let mut cookies_b = BTreeMap::new();
+        cookies_b.insert("SAPISID".into(), "VAULT_SECRET_SAPISID_B".into());
+        let auth_b = AuthSession {
+            tv: Some(TvOAuthTokens {
+                access_token: "VAULT_SECRET_ACCESS_B".into(),
+                refresh_token: "VAULT_SECRET_REFRESH_B".into(),
+                expires_at: 9_999_999_999,
+            }),
+            web: Some(WebCookieSession {
+                cookies: cookies_b,
+                user_session_id: Some("VAULT_SECRET_UID_B".into()),
+                channel_syncid: None,
+                session_index: 0,
+            }),
+            account: Some(yt_core::AccountInfo {
+                name: "Account B".into(),
+                email: Some("b@example.com".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let studio_b = yt_core::StudioOAuthTokens {
+            client_id: "cid_b".into(),
+            client_secret: "VAULT_SECRET_STUDIO_CLIENT".into(),
+            access_token: "VAULT_SECRET_STUDIO_ACCESS".into(),
+            refresh_token: "VAULT_SECRET_STUDIO_REFRESH".into(),
+            expires_at: 9_999_999_999,
+            ..Default::default()
+        };
+        let _ = src.account_upsert_and_activate(auth_b, Some(studio_b), false);
 
         src.subscribe("UC1", "Channel One", Some("https://example.com/av.jpg"));
         let v1 = sample_video("v1", "Video One", false);
@@ -987,6 +1017,14 @@ mod tests {
         assert!(!backup.contains("TOP_SECRET_REFRESH"));
         assert!(!backup.contains("TOP_SECRET_UID"));
         assert!(!backup.contains("auth_session"));
+        assert!(!backup.contains("auth_accounts_v1"));
+        assert!(!backup.contains("VAULT_SECRET_SAPISID_B"));
+        assert!(!backup.contains("VAULT_SECRET_ACCESS_B"));
+        assert!(!backup.contains("VAULT_SECRET_REFRESH_B"));
+        assert!(!backup.contains("VAULT_SECRET_UID_B"));
+        assert!(!backup.contains("VAULT_SECRET_STUDIO_CLIENT"));
+        assert!(!backup.contains("VAULT_SECRET_STUDIO_ACCESS"));
+        assert!(!backup.contains("VAULT_SECRET_STUDIO_REFRESH"));
 
         let dir2 = TempDir::new("backup_dst");
         let dst = Store::open(dir2.path().to_path_buf()).unwrap();
@@ -998,6 +1036,7 @@ mod tests {
         assert_eq!(rep.playlist_videos, 1);
 
         assert!(dst.auth_session_load().is_none());
+        assert!(dst.accounts_vault_load().accounts.is_empty());
         assert!(dst.is_subscribed("UC1"));
         assert!(dst.is_playlist_saved("PL_SAVED"));
         assert_eq!(dst.playlist_by_yt_id("PL_CUSTOM"), Some(

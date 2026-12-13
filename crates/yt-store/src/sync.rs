@@ -1,6 +1,7 @@
 use crate::{
-    Result, Settings, Store, StoreError, SubCleanupRules, Subscription, load_kv_json, qr,
-    save_kv_json, upsert_subscription_tx,
+    AccountsVault, Result, SavedAccount, Settings, Store, StoreError, SubCleanupRules,
+    Subscription, load_kv_json, merge_same_account_credentials, monotonic_now_ms,
+    next_account_id, qr, save_kv_json, session_has_credentials, upsert_subscription_tx,
 };
 use rand::Rng;
 use rusqlite::{Connection, OptionalExtension, params};
@@ -56,6 +57,8 @@ pub struct SyncPayload {
     pub ratings: BTreeMap<String, i8>,
     pub settings: Settings,
     pub auth_session: Option<yt_core::AuthSession>,
+    #[serde(default)]
+    pub accounts_vault: Option<AccountsVault>,
 }
 
 impl Default for SyncPayload {
@@ -72,6 +75,7 @@ impl Default for SyncPayload {
             ratings: BTreeMap::new(),
             settings: Settings::default(),
             auth_session: None,
+            accounts_vault: None,
         }
     }
 }
@@ -288,40 +292,118 @@ fn find_or_create_sync_playlist_tx(
     Ok(tx.last_insert_rowid())
 }
 
-fn merge_auth_sessions(
-    local: Option<yt_core::AuthSession>,
-    incoming: &yt_core::AuthSession,
-) -> (yt_core::AuthSession, bool) {
-    let prev = local.clone();
-    let mut merged = local.unwrap_or_default();
-
-    let incoming_tv_valid = incoming
-        .tv
+fn merge_sync_auth(store: &Store, incoming: &SyncPayload) -> bool {
+    if let Some(inc_vault) = incoming
+        .accounts_vault
         .as_ref()
-        .is_some_and(|t| !t.refresh_token.is_empty() || !t.access_token.is_empty());
-    let incoming_web_valid = incoming
-        .web
+        .filter(|v| !v.accounts.is_empty())
+    {
+        let _guard = store.write_lock.lock();
+        let mut vault = store.accounts_vault_load();
+        let was_signed_in = vault.active_id.is_some();
+        let mut auth_updated = false;
+        let mut mapped_active_id: Option<String> = None;
+
+        for inc_acc in &inc_vault.accounts {
+            if inc_acc.id.trim().is_empty() || !session_has_credentials(&inc_acc.session) {
+                continue;
+            }
+            let local_id = if let Some(pos) = vault
+                .accounts
+                .iter()
+                .position(|a| Store::sessions_match_same_account(&a.session, &inc_acc.session))
+            {
+                let acc = &mut vault.accounts[pos];
+                let prev = acc.clone();
+                merge_same_account_credentials(
+                    &mut acc.session,
+                    &mut acc.studio_oauth,
+                    inc_acc.session.clone(),
+                    inc_acc.studio_oauth.clone(),
+                );
+                acc.last_used_at = acc.last_used_at.max(inc_acc.last_used_at);
+                if *acc != prev {
+                    auth_updated = true;
+                }
+                acc.id.clone()
+            } else {
+                let now_ms = monotonic_now_ms(&vault.accounts);
+                let id = next_account_id(now_ms);
+                vault.accounts.push(SavedAccount {
+                    id: id.clone(),
+                    session: inc_acc.session.clone(),
+                    studio_oauth: inc_acc.studio_oauth.clone(),
+                    added_at: inc_acc.added_at.max(1),
+                    last_used_at: inc_acc.last_used_at.max(1),
+                });
+                auth_updated = true;
+                id
+            };
+            if inc_vault.active_id.as_deref() == Some(inc_acc.id.as_str()) {
+                mapped_active_id = Some(local_id);
+            }
+        }
+
+        if !was_signed_in && let Some(new_active) = mapped_active_id {
+            vault.active_id = Some(new_active);
+            auth_updated = true;
+        }
+        if auth_updated {
+            store.accounts_vault_save(&vault);
+        }
+        return auth_updated;
+    }
+
+    if let Some(inc_auth) = incoming
+        .auth_session
         .as_ref()
-        .is_some_and(|w| !w.cookies.is_empty());
+        .filter(|s| session_has_credentials(s))
+    {
+        let _guard = store.write_lock.lock();
+        let mut vault = store.accounts_vault_load();
+        if let Some(pos) = vault
+            .accounts
+            .iter()
+            .position(|a| Store::sessions_match_same_account(&a.session, inc_auth))
+        {
+            let acc = &mut vault.accounts[pos];
+            let prev = acc.clone();
+            merge_same_account_credentials(
+                &mut acc.session,
+                &mut acc.studio_oauth,
+                inc_auth.clone(),
+                None,
+            );
+            let mut changed = *acc != prev;
+            let matched_id = acc.id.clone();
+            if vault.active_id.is_none() {
+                vault.active_id = Some(matched_id);
+                changed = true;
+            }
+            if changed {
+                store.accounts_vault_save(&vault);
+            }
+            return changed;
+        }
 
-    if incoming_tv_valid {
-        merged.tv = incoming.tv.clone();
-    }
-    if incoming_web_valid {
-        merged.web = incoming.web.clone();
-    }
-    if (incoming_tv_valid || incoming_web_valid) && incoming.account.is_some() {
-        merged.account = incoming.account.clone();
-    }
-    if incoming_web_valid && !incoming.channels.is_empty() {
-        merged.channels = incoming.channels.clone();
-    }
-    if incoming_web_valid && incoming.active_page_id.is_some() {
-        merged.active_page_id = incoming.active_page_id.clone();
+        let now_ms = monotonic_now_ms(&vault.accounts);
+        let id = next_account_id(now_ms);
+        let should_activate = vault.active_id.is_none();
+        vault.accounts.push(SavedAccount {
+            id: id.clone(),
+            session: inc_auth.clone(),
+            studio_oauth: None,
+            added_at: now_ms,
+            last_used_at: now_ms,
+        });
+        if should_activate {
+            vault.active_id = Some(id);
+        }
+        store.accounts_vault_save(&vault);
+        return true;
     }
 
-    let changed = (incoming_tv_valid || incoming_web_valid) && Some(&merged) != prev.as_ref();
-    (merged, changed)
+    false
 }
 
 impl Store {
@@ -355,10 +437,12 @@ impl Store {
         let sub_manager_rules = self.sub_cleanup_rules();
         let ratings = self.all_ratings();
         let settings = (*self.settings_snapshot()).clone();
-        let auth_session = if include_auth {
-            self.auth_session_load()
+        let (accounts_vault, auth_session) = if include_auth {
+            let vault = self.accounts_vault_load();
+            let session = self.auth_session_load();
+            (Some(vault), session)
         } else {
-            None
+            (None, None)
         };
 
         SyncPayload {
@@ -373,6 +457,7 @@ impl Store {
             ratings,
             settings,
             auth_session,
+            accounts_vault,
         }
     }
 
@@ -546,15 +631,8 @@ impl Store {
             tracing::warn!(error = %err, "failed to persist synced settings");
         }
 
-        let auth_updated = if accept_auth
-            && let Some(inc_auth) = incoming.auth_session.as_ref()
-        {
-            let local = self.auth_session_load();
-            let (merged, changed) = merge_auth_sessions(local, inc_auth);
-            if changed {
-                self.auth_session_save(Some(&merged));
-            }
-            changed
+        let auth_updated = if accept_auth {
+            merge_sync_auth(self, incoming)
         } else {
             false
         };
@@ -1138,10 +1216,19 @@ mod tests {
 
         let host_auth = host_store.auth_session_load().unwrap();
         assert!(host_auth.tv.is_some());
-        assert!(host_auth.web.is_some());
+        assert!(host_auth.web.is_none());
+        let host_vault = host_store.accounts_vault_load();
+        assert_eq!(host_vault.accounts.len(), 2);
+        assert!(host_vault.accounts.iter().any(|a| a.session.tv.is_some() && a.session.web.is_none()));
+        assert!(host_vault.accounts.iter().any(|a| a.session.web.is_some() && a.session.tv.is_none()));
+
         let client_auth = client_store.auth_session_load().unwrap();
-        assert!(client_auth.tv.is_some());
         assert!(client_auth.web.is_some());
+        assert!(client_auth.tv.is_none());
+        let client_vault = client_store.accounts_vault_load();
+        assert_eq!(client_vault.accounts.len(), 2);
+        assert!(client_vault.accounts.iter().any(|a| a.session.web.is_some() && a.session.tv.is_none()));
+        assert!(client_vault.accounts.iter().any(|a| a.session.tv.is_some() && a.session.web.is_none()));
 
         // 5 wrong PIN attempts -> 401, then 6th attempt (even with right PIN) -> 429
         for _ in 0..5 {
@@ -1174,5 +1261,142 @@ mod tests {
         );
 
         auth_host.stop();
+    }
+
+    #[tokio::test]
+    async fn lan_sync_merges_matching_identity_and_handles_legacy_auth_payload() {
+        let dir_host = TempDir::new("sync_id_host");
+        let host_store = Store::open(dir_host.path().to_path_buf()).unwrap();
+        let dir_client = TempDir::new("sync_id_client");
+        let client_store = Store::open(dir_client.path().to_path_buf()).unwrap();
+
+        let shared_tv = AuthSession {
+            tv: Some(TvOAuthTokens {
+                access_token: "tv_acc".into(),
+                refresh_token: "tv_ref".into(),
+                expires_at: 9_999_999_999,
+            }),
+            account: Some(yt_core::AccountInfo {
+                name: "Shared".into(),
+                email: Some("shared@example.com".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let studio_tok = yt_core::StudioOAuthTokens {
+            client_id: "cid".into(),
+            client_secret: "sec".into(),
+            access_token: "acc".into(),
+            refresh_token: "ref".into(),
+            expires_at: 9_999_999_999,
+            ..Default::default()
+        };
+        let (host_shared_id, _) =
+            host_store.account_upsert_and_activate(shared_tv, Some(studio_tok.clone()), false);
+
+        let mut cookies = BTreeMap::new();
+        cookies.insert("SAPISID".into(), "shared_sapisid".into());
+        let shared_web = AuthSession {
+            web: Some(WebCookieSession {
+                cookies,
+                user_session_id: Some("shared_uid".into()),
+                channel_syncid: None,
+                session_index: 0,
+            }),
+            account: Some(yt_core::AccountInfo {
+                name: "Shared".into(),
+                email: Some("SHARED@EXAMPLE.COM".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let other_web = AuthSession {
+            web: Some(WebCookieSession {
+                user_session_id: Some("other_uid".into()),
+                ..Default::default()
+            }),
+            account: Some(yt_core::AccountInfo {
+                name: "Other".into(),
+                email: Some("other@example.com".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let _ = client_store.account_upsert_and_activate(shared_web, None, false);
+        let (client_other_id, _) = client_store.account_upsert_and_activate(other_web, None, false);
+
+        let mut host = LanSyncHost::start(Arc::clone(&host_store), true, Arc::new(|_, _| {}))
+            .await
+            .unwrap();
+        let info = host.info().clone();
+        let http = reqwest::Client::new();
+        let target = format!("yt-sync://127.0.0.1:{}/{}", info.port, info.pin);
+        let (_stats, auth_updated) = lan_sync_exchange(&http, &client_store, &target, None, true)
+            .await
+            .unwrap();
+        assert!(auth_updated);
+        host.stop();
+
+        // Host keeps its active_id, merges Shared's TV + Web + Studio OAuth, and keeps Other separate.
+        let host_vault = host_store.accounts_vault_load();
+        assert_eq!(host_vault.active_id.as_deref(), Some(host_shared_id.as_str()));
+        assert_eq!(host_vault.accounts.len(), 2);
+        let merged_shared = host_vault.accounts.iter().find(|a| a.id == host_shared_id).unwrap();
+        assert!(merged_shared.session.tv.is_some());
+        assert!(merged_shared.session.web.is_some());
+        assert_eq!(merged_shared.studio_oauth, Some(studio_tok));
+
+        // Client keeps its active_id (Other) and receives TV + Studio OAuth on its Shared entry.
+        let client_vault = client_store.accounts_vault_load();
+        assert_eq!(client_vault.active_id.as_deref(), Some(client_other_id.as_str()));
+        assert_eq!(client_vault.accounts.len(), 2);
+        let client_other = client_vault.accounts.iter().find(|a| a.id == client_other_id).unwrap();
+        assert!(client_other.session.tv.is_none());
+
+        // Legacy auth_session-only payload: activates when signed out, saves separately when signed in.
+        let dir_legacy = TempDir::new("sync_legacy_auth");
+        let legacy_dst = Store::open(dir_legacy.path().to_path_buf()).unwrap();
+        let legacy_payload_a = SyncPayload {
+            auth_session: Some(AuthSession {
+                web: Some(WebCookieSession {
+                    user_session_id: Some("legacy_a".into()),
+                    ..Default::default()
+                }),
+                account: Some(yt_core::AccountInfo {
+                    name: "Legacy A".into(),
+                    email: Some("la@example.com".into()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let (_s1, upd1) = legacy_dst.merge_sync_payload(&legacy_payload_a, true);
+        assert!(upd1);
+        let vault_1 = legacy_dst.accounts_vault_load();
+        assert_eq!(vault_1.accounts.len(), 1);
+        let first_active = vault_1.active_id.clone().unwrap();
+
+        let legacy_payload_b = SyncPayload {
+            auth_session: Some(AuthSession {
+                tv: Some(TvOAuthTokens {
+                    refresh_token: "legacy_b_rt".into(),
+                    ..Default::default()
+                }),
+                account: Some(yt_core::AccountInfo {
+                    name: "Legacy B".into(),
+                    email: Some("lb@example.com".into()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let (_s2, upd2) = legacy_dst.merge_sync_payload(&legacy_payload_b, true);
+        assert!(upd2);
+        let vault_2 = legacy_dst.accounts_vault_load();
+        assert_eq!(vault_2.accounts.len(), 2);
+        assert_eq!(vault_2.active_id.as_deref(), Some(first_active.as_str()));
+        assert!(legacy_dst.auth_session_load().unwrap().tv.is_none());
     }
 }

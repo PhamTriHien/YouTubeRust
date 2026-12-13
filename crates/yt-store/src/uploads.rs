@@ -96,6 +96,8 @@ pub struct UploadJobSnapshot {
     pub can_resume: bool,
     pub staged_file: bool,
     pub thumbnail_path: Option<String>,
+    #[serde(default)]
+    pub account_id: String,
 }
 
 struct JobEntry {
@@ -138,6 +140,7 @@ impl JobEntry {
             error: self.snapshot.error.clone(),
             created_at: self.snapshot.created_at,
             updated_at: self.snapshot.updated_at,
+            account_id: self.snapshot.account_id.clone(),
         }
     }
 
@@ -172,6 +175,7 @@ pub struct UploadManager {
     yt: YtClient,
     sem: Arc<Semaphore>,
     jobs: Arc<RwLock<HashMap<String, JobEntry>>>,
+    active_account_id: RwLock<String>,
     self_ref: Weak<Self>,
 }
 
@@ -180,6 +184,7 @@ impl UploadManager {
         let mut map = HashMap::new();
         let mut keep_staged_paths = HashSet::new();
         let staging_dir = store.upload_staging_dir();
+        let active_account_id = store.accounts_vault_load().active_id.unwrap_or_default();
         let now = yt_core::json::now_unix();
 
         for rec in store.uploads_list() {
@@ -261,6 +266,7 @@ impl UploadManager {
                     thumbnail_path: thumb_path_buf
                         .as_ref()
                         .map(|p| p.to_string_lossy().into_owned()),
+                    account_id: rec.account_id,
                 },
                 file_path,
                 mime_type: rec.mime_type,
@@ -284,8 +290,28 @@ impl UploadManager {
             yt,
             sem: Arc::new(Semaphore::new(MAX_CONCURRENT_UPLOADS)),
             jobs: Arc::new(RwLock::new(map)),
+            active_account_id: RwLock::new(active_account_id),
             self_ref: weak.clone(),
         })
+    }
+
+    pub fn on_account_changed(&self, new_account_id: Option<&str>) {
+        let next_id = new_account_id.unwrap_or("").trim().to_string();
+        *self.active_account_id.write() = next_id.clone();
+
+        let records_to_persist: Vec<UploadRecord> = {
+            let mut jobs = self.jobs.write();
+            let now = yt_core::json::now_unix();
+            jobs.values_mut()
+                .filter(|entry| {
+                    !entry.snapshot.account_id.is_empty() && entry.snapshot.account_id != next_id
+                })
+                .filter_map(|entry| pause_entry_locked(entry, now))
+                .collect()
+        };
+        for rec in records_to_persist {
+            self.store.upload_upsert(&rec);
+        }
     }
 
     pub fn enqueue(&self, req: UploadRequest) -> std::result::Result<UploadJobSnapshot, String> {
@@ -341,6 +367,7 @@ impl UploadManager {
         let thumbnail_staged = thumbnail_path.is_some() && req.thumbnail_staged;
 
         let now = yt_core::json::now_unix();
+        let account_id = self.active_account_id.read().clone();
         let cancel = Arc::new(AtomicBool::new(false));
         let paused = Arc::new(AtomicBool::new(false));
 
@@ -371,6 +398,7 @@ impl UploadManager {
                 thumbnail_path: thumbnail_path
                     .as_ref()
                     .map(|p| p.to_string_lossy().into_owned()),
+                account_id,
             };
             let entry = JobEntry {
                 snapshot: snapshot.clone(),
@@ -399,28 +427,7 @@ impl UploadManager {
             let Some(entry) = jobs.get_mut(id) else {
                 return false;
             };
-            if !matches!(
-                entry.snapshot.status,
-                UploadStatus::Queued | UploadStatus::Uploading
-            ) {
-                return false;
-            }
-            entry.paused.store(true, Ordering::SeqCst);
-            entry.cancel.store(true, Ordering::SeqCst);
-            entry.cancel = Arc::new(AtomicBool::new(false));
-            if let Some(handle) = entry.abort_handle.take() {
-                handle.abort();
-            }
-            entry.snapshot.status = UploadStatus::Paused;
-            entry.snapshot.speed_bps = 0;
-            entry.snapshot.error = None;
-            entry.snapshot.updated_at = yt_core::json::now_unix();
-            entry.snapshot.can_resume = compute_can_resume(
-                entry.snapshot.status,
-                entry.session_uri.as_deref(),
-                &entry.file_path,
-            );
-            Some(entry.to_record())
+            pause_entry_locked(entry, yt_core::json::now_unix())
         };
         if let Some(rec) = maybe_rec {
             self.store.upload_upsert(&rec);
@@ -430,28 +437,47 @@ impl UploadManager {
     }
 
     pub fn resume(&self, id: &str) -> bool {
-        if !self.yt.has_studio_oauth() {
-            return false;
-        }
+        self.resume_checked(id).is_ok()
+    }
+
+    pub fn resume_checked(&self, id: &str) -> std::result::Result<(), String> {
+        let has_oauth = self.yt.has_studio_oauth();
+        let active_account = self.active_account_id.read().clone();
         let prepared = {
             let mut jobs = self.jobs.write();
             let Some(entry) = jobs.get_mut(id) else {
-                return false;
+                return Err(
+                    "Unable to resume upload; verify account connection and source file."
+                        .to_string(),
+                );
             };
+            if !entry.snapshot.account_id.is_empty() && entry.snapshot.account_id != active_account
+            {
+                return Err(
+                    "Switch back to the account that started this upload before resuming"
+                        .to_string(),
+                );
+            }
+            if !has_oauth {
+                return Err(
+                    "Unable to resume upload; verify account connection and source file."
+                        .to_string(),
+                );
+            }
             let allowed = entry.snapshot.status == UploadStatus::Paused
                 || (entry.snapshot.status == UploadStatus::Failed
                     && entry
                         .session_uri
                         .as_deref()
                         .is_some_and(|u| !u.trim().is_empty()));
-            if !allowed {
-                return false;
-            }
             let file_ok = std::fs::metadata(&entry.file_path)
                 .map(|m| m.is_file() && m.len() > 0)
                 .unwrap_or(false);
-            if !file_ok {
-                return false;
+            if !allowed || !file_ok {
+                return Err(
+                    "Unable to resume upload; verify account connection and source file."
+                        .to_string(),
+                );
             }
 
             entry.cancel.store(true, Ordering::SeqCst);
@@ -467,37 +493,63 @@ impl UploadManager {
             entry.snapshot.speed_bps = 0;
             entry.snapshot.can_resume = false;
             entry.snapshot.updated_at = yt_core::json::now_unix();
-            Some((entry.to_record(), cancel, paused))
+            (entry.to_record(), cancel, paused)
         };
 
-        let Some((rec, cancel, paused)) = prepared else {
-            return false;
-        };
+        let (rec, cancel, paused) = prepared;
         self.store.upload_upsert(&rec);
         self.spawn_worker(id.to_string(), cancel, paused);
-        true
+        Ok(())
     }
 
     pub fn retry(&self, id: &str) -> bool {
-        if !self.yt.has_studio_oauth() {
-            return false;
-        }
+        self.retry_checked(id).is_ok()
+    }
+
+    pub fn retry_checked(&self, id: &str) -> std::result::Result<(), String> {
+        let has_oauth = self.yt.has_studio_oauth();
+        let active_account = self.active_account_id.read().clone();
         let prepared = {
             let mut jobs = self.jobs.write();
             let Some(entry) = jobs.get_mut(id) else {
-                return false;
+                return Err(
+                    "Unable to retry upload; verify account connection and source file."
+                        .to_string(),
+                );
             };
+            if !entry.snapshot.account_id.is_empty() && entry.snapshot.account_id != active_account
+            {
+                return Err(
+                    "Switch back to the account that started this upload before resuming"
+                        .to_string(),
+                );
+            }
+            if !has_oauth {
+                return Err(
+                    "Unable to retry upload; verify account connection and source file."
+                        .to_string(),
+                );
+            }
             if !matches!(
                 entry.snapshot.status,
                 UploadStatus::Failed | UploadStatus::Cancelled
             ) {
-                return false;
+                return Err(
+                    "Unable to retry upload; verify account connection and source file."
+                        .to_string(),
+                );
             }
             let Ok(meta) = std::fs::metadata(&entry.file_path) else {
-                return false;
+                return Err(
+                    "Unable to retry upload; verify account connection and source file."
+                        .to_string(),
+                );
             };
             if !meta.is_file() || meta.len() == 0 {
-                return false;
+                return Err(
+                    "Unable to retry upload; verify account connection and source file."
+                        .to_string(),
+                );
             }
 
             entry.cancel.store(true, Ordering::SeqCst);
@@ -518,15 +570,13 @@ impl UploadManager {
             entry.snapshot.error = None;
             entry.snapshot.can_resume = false;
             entry.snapshot.updated_at = yt_core::json::now_unix();
-            Some((entry.to_record(), cancel, paused))
+            (entry.to_record(), cancel, paused)
         };
 
-        let Some((rec, cancel, paused)) = prepared else {
-            return false;
-        };
+        let (rec, cancel, paused) = prepared;
         self.store.upload_upsert(&rec);
         self.spawn_worker(id.to_string(), cancel, paused);
-        true
+        Ok(())
     }
 
     pub fn cancel(&self, id: &str) -> bool {
@@ -1124,6 +1174,31 @@ impl UploadManager {
     }
 }
 
+fn pause_entry_locked(entry: &mut JobEntry, now: i64) -> Option<UploadRecord> {
+    if !matches!(
+        entry.snapshot.status,
+        UploadStatus::Queued | UploadStatus::Uploading
+    ) {
+        return None;
+    }
+    entry.paused.store(true, Ordering::SeqCst);
+    entry.cancel.store(true, Ordering::SeqCst);
+    entry.cancel = Arc::new(AtomicBool::new(false));
+    if let Some(handle) = entry.abort_handle.take() {
+        handle.abort();
+    }
+    entry.snapshot.status = UploadStatus::Paused;
+    entry.snapshot.speed_bps = 0;
+    entry.snapshot.error = None;
+    entry.snapshot.updated_at = now;
+    entry.snapshot.can_resume = compute_can_resume(
+        entry.snapshot.status,
+        entry.session_uri.as_deref(),
+        &entry.file_path,
+    );
+    Some(entry.to_record())
+}
+
 async fn read_chunk_at(
     file: &mut tokio::fs::File,
     offset: u64,
@@ -1256,6 +1331,7 @@ mod tests {
             error: None,
             created_at: 100,
             updated_at: 100,
+            account_id: String::new(),
         }
     }
 
@@ -1837,5 +1913,165 @@ mod tests {
         assert!(retried.session_uri.is_none());
         assert!(retried.error.is_none());
         assert_eq!(retried.uploaded_bytes, 0);
+    }
+
+    #[tokio::test]
+    async fn upload_account_isolation_persists_pauses_on_switch_and_blocks_cross_account_resume_retry() {
+        let dir = TempDir::new("upload_account_isolation");
+        let store = Store::open(dir.path().to_path_buf()).unwrap();
+        let desktop = dir.path().join("desktop");
+        std::fs::create_dir_all(&desktop).unwrap();
+        let src_file = desktop.join("isolated.mp4");
+        std::fs::write(&src_file, vec![0x7Au8; 4096]).unwrap();
+
+        let acc_a_sess = yt_core::AuthSession {
+            web: Some(yt_core::WebCookieSession {
+                user_session_id: Some("uid_a".into()),
+                ..Default::default()
+            }),
+            account: Some(yt_core::AccountInfo {
+                name: "Account A".into(),
+                email: Some("a@example.com".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let (acc_a, _) = store.account_upsert_and_activate(acc_a_sess, None, false);
+
+        let acc_b_sess = yt_core::AuthSession {
+            web: Some(yt_core::WebCookieSession {
+                user_session_id: Some("uid_b".into()),
+                ..Default::default()
+            }),
+            account: Some(yt_core::AccountInfo {
+                name: "Account B".into(),
+                email: Some("b@example.com".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let (acc_b, _) = store.account_upsert_and_activate(acc_b_sess, None, false);
+        store.account_switch(&acc_a).unwrap();
+
+        // Slow server to keep an in-flight upload active when switching accounts.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (chunk_seen_tx, chunk_seen_rx) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            let mut tx_opt = Some(chunk_seen_tx);
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut raw = Vec::new();
+                let mut tmp = [0u8; 4096];
+                let header_end = loop {
+                    let n = sock.read(&mut tmp).await.unwrap();
+                    if n == 0 {
+                        break raw.len();
+                    }
+                    raw.extend_from_slice(&tmp[..n]);
+                    if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break pos + 4;
+                    }
+                };
+                let hdrs = String::from_utf8_lossy(&raw[..header_end]);
+                if hdrs.contains("bytes */") {
+                    let resp = "HTTP/1.1 308 Resume Incomplete\r\nRange: bytes=0-511\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    sock.write_all(resp.as_bytes()).await.unwrap();
+                    continue;
+                }
+                if let Some(tx) = tx_opt.take() {
+                    let _ = tx.send(());
+                }
+                tokio::time::sleep(Duration::from_secs(10)).await;
+                break;
+            }
+        });
+
+        // 1) Enqueue stamps active account_id and persists it.
+        let mgr = UploadManager::new(Arc::clone(&store), authed_yt_client());
+        let enqueued = mgr
+            .enqueue(UploadRequest {
+                file_path: src_file.clone(),
+                staged_file: false,
+                file_name: "isolated.mp4".into(),
+                mime_type: "video/mp4".into(),
+                thumbnail_path: None,
+                thumbnail_staged: false,
+                title: "Account A Upload".into(),
+                description: String::new(),
+                tags: vec![],
+                category_id: "22".into(),
+                privacy: StudioPrivacy::Private,
+                made_for_kids: false,
+                publish_at: None,
+            })
+            .unwrap();
+        assert_eq!(enqueued.account_id, acc_a);
+        assert!(mgr.pause(&enqueued.id));
+        let persisted_enqueued = store
+            .uploads_list()
+            .into_iter()
+            .find(|r| r.id == enqueued.id)
+            .unwrap();
+        assert_eq!(persisted_enqueued.account_id, acc_a);
+
+        // 2) Active upload belonging to Account A is paused automatically on switch to Account B.
+        let mut active_rec = make_upload_record("up_inflight_a", &src_file, "paused");
+        active_rec.account_id = acc_a.clone();
+        active_rec.file_size = 4096;
+        active_rec.uploaded_bytes = 512;
+        active_rec.session_uri = Some(format!("http://{addr}/upload/session/acc_a"));
+        store.upload_upsert(&active_rec);
+
+        let mut failed_rec = make_upload_record("up_failed_a", &src_file, "failed");
+        failed_rec.account_id = acc_a.clone();
+        failed_rec.file_size = 4096;
+        store.upload_upsert(&failed_rec);
+
+        let mgr2 = UploadManager::new(Arc::clone(&store), authed_yt_client());
+        assert!(mgr2.resume(&active_rec.id));
+        chunk_seen_rx.await.unwrap();
+
+        store.account_switch(&acc_b).unwrap();
+        mgr2.on_account_changed(Some(&acc_b));
+
+        let snap_after_switch = mgr2
+            .snapshot()
+            .into_iter()
+            .find(|s| s.id == active_rec.id)
+            .unwrap();
+        assert_eq!(snap_after_switch.status, UploadStatus::Paused);
+        assert_eq!(snap_after_switch.account_id, acc_a);
+        assert_eq!(
+            store
+                .uploads_list()
+                .into_iter()
+                .find(|r| r.id == active_rec.id)
+                .unwrap()
+                .status,
+            "paused"
+        );
+
+        // 3) Under Account B, resume & retry for Account A jobs are rejected.
+        assert!(!mgr2.resume(&active_rec.id));
+        assert_eq!(
+            mgr2.resume_checked(&active_rec.id).unwrap_err(),
+            "Switch back to the account that started this upload before resuming"
+        );
+        assert!(!mgr2.retry(&failed_rec.id));
+        assert_eq!(
+            mgr2.retry_checked(&failed_rec.id).unwrap_err(),
+            "Switch back to the account that started this upload before resuming"
+        );
+
+        // 4) Switching back to Account A re-enables resume.
+        store.account_switch(&acc_a).unwrap();
+        mgr2.on_account_changed(Some(&acc_a));
+        assert!(mgr2.resume_checked(&active_rec.id).is_ok());
+        assert!(mgr2.pause(&active_rec.id));
+
+        server.abort();
     }
 }

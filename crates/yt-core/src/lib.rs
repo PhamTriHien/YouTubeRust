@@ -31,6 +31,7 @@ pub use types::*;
 use parking_lot::{Mutex, RwLock};
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Instant;
 
 pub(crate) struct YtClientInner {
@@ -45,10 +46,11 @@ pub(crate) struct YtClientInner {
     pub(crate) sts_cache: tokio::sync::Mutex<Option<(u64, Instant)>>,
     pub(crate) history_removal_tokens: Mutex<HashMap<String, String>>,
     pub(crate) tv_refresh_lock: tokio::sync::Mutex<()>,
-    pub(crate) auth_dirty: std::sync::atomic::AtomicBool,
+    pub(crate) auth_dirty: AtomicBool,
+    pub(crate) auth_generation: AtomicU64,
     pub(crate) studio_oauth: RwLock<Option<studio::StudioOAuthTokens>>,
     pub(crate) studio_refresh_lock: tokio::sync::Mutex<()>,
-    pub(crate) studio_oauth_dirty: std::sync::atomic::AtomicBool,
+    pub(crate) studio_oauth_dirty: AtomicBool,
     pub(crate) studio_bootstrap: RwLock<Option<(Instant, studio::StudioWebBootstrap)>>,
 }
 
@@ -62,12 +64,12 @@ impl YtClient {
         Self::with_po_provider(config, Arc::new(ColdStartPoTokenProvider))
     }
 
-    pub fn with_po_provider(
+    fn from_parts(
         config: ClientConfig,
+        http: reqwest::Client,
         po_provider: Arc<dyn PoTokenProvider>,
-    ) -> Result<Self> {
-        let http = build_http_client(&config)?;
-        Ok(Self {
+    ) -> Self {
+        Self {
             inner: Arc::new(YtClientInner {
                 http: RwLock::new(http),
                 config: RwLock::new(config),
@@ -80,37 +82,69 @@ impl YtClient {
                 sts_cache: tokio::sync::Mutex::new(None),
                 history_removal_tokens: Mutex::new(HashMap::new()),
                 tv_refresh_lock: tokio::sync::Mutex::new(()),
-                auth_dirty: std::sync::atomic::AtomicBool::new(false),
+                auth_dirty: AtomicBool::new(false),
+                auth_generation: AtomicU64::new(1),
                 studio_oauth: RwLock::new(None),
                 studio_refresh_lock: tokio::sync::Mutex::new(()),
-                studio_oauth_dirty: std::sync::atomic::AtomicBool::new(false),
+                studio_oauth_dirty: AtomicBool::new(false),
                 studio_bootstrap: RwLock::new(None),
             }),
-        })
+        }
+    }
+
+    pub fn with_po_provider(
+        config: ClientConfig,
+        po_provider: Arc<dyn PoTokenProvider>,
+    ) -> Result<Self> {
+        let http = build_http_client(&config)?;
+        Ok(Self::from_parts(config, http, po_provider))
+    }
+
+    pub fn auth_generation(&self) -> u64 {
+        self.inner.auth_generation.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn bump_auth_generation(&self) -> u64 {
+        self.inner.auth_generation.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    pub fn detached_client(&self) -> Self {
+        let config = self.config();
+        let http = build_http_client(&config).unwrap_or_else(|_| self.http_client());
+        Self::from_parts(config, http, Arc::clone(&self.inner.po_provider))
+    }
+
+    pub fn swap_account_session(
+        &self,
+        session: Option<auth::AuthSession>,
+        studio_oauth: Option<studio::StudioOAuthTokens>,
+    ) {
+        self.bump_auth_generation();
+        *self.inner.auth.write() = session.unwrap_or_default();
+        *self.inner.studio_oauth.write() = studio_oauth;
+        self.clear_stream_cache();
+        self.inner.history_removal_tokens.lock().clear();
+        *self.inner.studio_bootstrap.write() = None;
+        self.inner.auth_dirty.store(false, Ordering::SeqCst);
+        self.inner.studio_oauth_dirty.store(false, Ordering::SeqCst);
     }
 
     pub fn take_auth_dirty(&self) -> bool {
-        self.inner
-            .auth_dirty
-            .swap(false, std::sync::atomic::Ordering::AcqRel)
+        self.inner.auth_dirty.swap(false, Ordering::AcqRel)
     }
 
     pub(crate) fn set_auth_dirty(&self, dirty: bool) {
-        self.inner
-            .auth_dirty
-            .store(dirty, std::sync::atomic::Ordering::Release);
+        self.inner.auth_dirty.store(dirty, Ordering::Release);
     }
 
     pub fn take_studio_oauth_dirty(&self) -> bool {
-        self.inner
-            .studio_oauth_dirty
-            .swap(false, std::sync::atomic::Ordering::AcqRel)
+        self.inner.studio_oauth_dirty.swap(false, Ordering::AcqRel)
     }
 
     pub(crate) fn set_studio_oauth_dirty(&self, dirty: bool) {
         self.inner
             .studio_oauth_dirty
-            .store(dirty, std::sync::atomic::Ordering::Release);
+            .store(dirty, Ordering::Release);
     }
 
     pub fn http_client(&self) -> reqwest::Client {
@@ -138,5 +172,156 @@ impl YtClient {
 
     pub fn po_provider(&self) -> &Arc<dyn PoTokenProvider> {
         &self.inner.po_provider
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn detached_client_is_isolated_from_active_session() {
+        let cfg = ClientConfig {
+            language: "vi".into(),
+            region: "VN".into(),
+            ipv4_only: true,
+            proxy_url: Some("http://127.0.0.1:9".into()),
+            timeout_secs: 15,
+        };
+        let active = YtClient::new(cfg.clone()).unwrap();
+        active.load_auth_session(AuthSession {
+            tv: Some(TvOAuthTokens {
+                access_token: "tv_a".into(),
+                refresh_token: "tv_ref_a".into(),
+                expires_at: 9_999_999_999,
+            }),
+            web: Some(WebCookieSession {
+                cookies: BTreeMap::from([
+                    ("SAPISID".into(), "sap_a".into()),
+                    ("SID".into(), "sid_a".into()),
+                ]),
+                ..Default::default()
+            }),
+            account: Some(AccountInfo {
+                name: "Account A".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        active.load_studio_oauth(Some(StudioOAuthTokens {
+            client_id: "cid_a".into(),
+            access_token: "st_a".into(),
+            refresh_token: "st_ref_a".into(),
+            expires_at: 9_999_999_999,
+            ..Default::default()
+        }));
+
+        let detached = active.detached_client();
+        assert_eq!(detached.config(), cfg);
+        assert_eq!(detached.auth_generation(), 1);
+        assert!(!detached.is_signed_in());
+        assert!(detached.studio_oauth().is_none());
+        assert_eq!(detached.auth_session(), AuthSession::default());
+
+        detached.load_auth_session(AuthSession {
+            tv: Some(TvOAuthTokens {
+                access_token: "tv_b".into(),
+                refresh_token: "tv_ref_b".into(),
+                expires_at: 9_999_999_999,
+            }),
+            ..Default::default()
+        });
+        detached.load_studio_oauth(Some(StudioOAuthTokens {
+            client_id: "cid_b".into(),
+            access_token: "st_b".into(),
+            refresh_token: "st_ref_b".into(),
+            expires_at: 9_999_999_999,
+            ..Default::default()
+        }));
+        detached.set_auth_dirty(true);
+        detached.set_studio_oauth_dirty(true);
+
+        assert_eq!(
+            active.auth_session().tv.as_ref().map(|t| t.access_token.as_str()),
+            Some("tv_a")
+        );
+        assert_eq!(
+            active.studio_oauth().as_ref().map(|t| t.access_token.as_str()),
+            Some("st_a")
+        );
+        assert!(!active.take_auth_dirty());
+        assert!(!active.take_studio_oauth_dirty());
+    }
+
+    #[test]
+    fn swap_account_session_clears_caches_resets_dirty_and_bumps_generation() {
+        let client = YtClient::new(ClientConfig {
+            proxy_url: Some("http://127.0.0.1:9".into()),
+            ..Default::default()
+        })
+        .unwrap();
+        let initial_gen = client.auth_generation();
+        assert_eq!(initial_gen, 1);
+
+        client.inner.stream_cache.lock().insert(
+            "dQw4w9WgXcQ".into(),
+            (StreamInfo::default(), Instant::now()),
+        );
+        client
+            .inner
+            .history_removal_tokens
+            .lock()
+            .insert("dQw4w9WgXcQ".into(), "rem_tok".into());
+        *client.inner.studio_bootstrap.write() = Some((
+            Instant::now(),
+            studio::StudioWebBootstrap {
+                channel_id: "UCold".into(),
+                ..Default::default()
+            },
+        ));
+        client.set_auth_dirty(true);
+        client.set_studio_oauth_dirty(true);
+
+        let next_auth = AuthSession {
+            tv: Some(TvOAuthTokens {
+                access_token: "next_tv".into(),
+                refresh_token: "next_tv_ref".into(),
+                expires_at: 9_999_999_999,
+            }),
+            account: Some(AccountInfo {
+                name: "Account B".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let next_studio = StudioOAuthTokens {
+            client_id: "cid_b".into(),
+            access_token: "next_studio".into(),
+            refresh_token: "next_studio_ref".into(),
+            expires_at: 9_999_999_999,
+            ..Default::default()
+        };
+
+        client.swap_account_session(Some(next_auth.clone()), Some(next_studio.clone()));
+
+        assert_eq!(client.auth_generation(), initial_gen + 1);
+        assert_eq!(client.auth_session(), next_auth);
+        assert_eq!(client.studio_oauth(), Some(next_studio));
+        assert!(client.inner.stream_cache.lock().is_empty());
+        assert!(client.inner.history_removal_tokens.lock().is_empty());
+        assert!(client.inner.studio_bootstrap.read().is_none());
+        assert!(!client.take_auth_dirty());
+        assert!(!client.take_studio_oauth_dirty());
+
+        client.set_auth_dirty(true);
+        client.set_studio_oauth_dirty(true);
+        client.swap_account_session(None, None);
+
+        assert_eq!(client.auth_generation(), initial_gen + 2);
+        assert_eq!(client.auth_session(), AuthSession::default());
+        assert!(client.studio_oauth().is_none());
+        assert!(!client.take_auth_dirty());
+        assert!(!client.take_studio_oauth_dirty());
     }
 }

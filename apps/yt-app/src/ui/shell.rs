@@ -1063,7 +1063,7 @@ pub fn TopBar() -> Element {
                             show_suggest.set(false);
                             show_notifs.set(false);
                             show_account_menu.set(false);
-                            auth.show_auth_modal.set(true);
+                            auth.open_add_account();
                         },
                         {crate::i18n::tr(&ui_lang, "Sign in")}
                     }
@@ -1091,39 +1091,125 @@ pub fn TopBar() -> Element {
 
                     if show_account_menu() {
                         div { class: "dropdown-panel",
-                            div {
-                                style: "display: flex; align-items: center; gap: 10px; padding: 6px 6px 10px; border-bottom: 1px solid var(--border); margin-bottom: 8px;",
-                                if let Some(av) = account.as_ref().and_then(|a| a.avatar.as_ref()).filter(|s| !s.is_empty()) {
-                                    img { class: "avatar-sm", src: "{av}", alt: "Account" }
-                                } else {
+                            {
+                                let saved_accounts = (auth.accounts)();
+                                let active_acc_id = (auth.active_account_id)();
+                                rsx! {
                                     div {
-                                        class: "avatar-btn",
-                                        style: "flex-shrink: 0;",
-                                        "{account_initial}"
-                                    }
-                                }
-                                div { style: "flex: 1; min-width: 0;",
-                                    div {
-                                        style: "font-weight: 700; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;",
-                                        "{account_name}"
-                                    }
-                                    if let Some(handle) = account.as_ref().and_then(|a| a.handle.as_ref()).filter(|h| !h.is_empty()) {
-                                        div { class: "card-sub", "{handle}" }
-                                    }
-                                    if let Some(email) = account.as_ref().and_then(|a| a.email.as_ref()).filter(|e| !e.is_empty()) {
-                                        div { class: "card-sub", "{email}" }
-                                    }
-                                    div { class: "row-gap", style: "gap: 6px; margin-top: 6px;",
-                                        if has_web {
-                                            span {
-                                                style: "font-size: 11px; padding: 2px 8px; border-radius: 999px; background: var(--bg-card); border: 1px solid var(--border); color: var(--text-muted);",
-                                                {crate::i18n::tr(&ui_lang, "Browser session")}
+                                        style: "display: flex; align-items: center; gap: 10px; padding: 6px 6px 10px; border-bottom: 1px solid var(--border); margin-bottom: 8px;",
+                                        if let Some(av) = account.as_ref().and_then(|a| a.avatar.as_ref()).filter(|s| !s.is_empty()) {
+                                            img { class: "avatar-sm", src: "{av}", alt: "Account" }
+                                        } else {
+                                            div {
+                                                class: "avatar-btn",
+                                                style: "flex-shrink: 0;",
+                                                "{account_initial}"
                                             }
                                         }
-                                        if has_tv {
-                                            span {
-                                                style: "font-size: 11px; padding: 2px 8px; border-radius: 999px; background: var(--bg-card); border: 1px solid var(--border); color: var(--text-muted);",
-                                                {crate::i18n::tr(&ui_lang, "Device link")}
+                                        div { style: "flex: 1; min-width: 0;",
+                                            div {
+                                                style: "font-weight: 700; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;",
+                                                "{account_name}"
+                                            }
+                                            if let Some(handle) = account.as_ref().and_then(|a| a.handle.as_ref()).filter(|h| !h.is_empty()) {
+                                                div { class: "card-sub", "{handle}" }
+                                            }
+                                            if let Some(email) = account.as_ref().and_then(|a| a.email.as_ref()).filter(|e| !e.is_empty()) {
+                                                div { class: "card-sub", "{email}" }
+                                            }
+                                            div { class: "row-gap", style: "gap: 6px; margin-top: 6px;",
+                                                if has_web {
+                                                    span {
+                                                        class: "account-badge",
+                                                        {crate::i18n::tr(&ui_lang, "Browser session")}
+                                                    }
+                                                }
+                                                if has_tv {
+                                                    span {
+                                                        class: "account-badge",
+                                                        {crate::i18n::tr(&ui_lang, "Device link")}
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    if saved_accounts.len() > 1 {
+                                        div {
+                                            style: "padding: 0 4px 8px; border-bottom: 1px solid var(--border); margin-bottom: 8px;",
+                                            div {
+                                                class: "sidebar-section-title",
+                                                style: "padding: 2px 6px 6px;",
+                                                {crate::i18n::tr(&ui_lang, "Switch account")}
+                                            }
+                                            for acc in saved_accounts.iter().cloned() {
+                                                {
+                                                    let acc_id = acc.id.clone();
+                                                    let is_current = active_acc_id.as_deref() == Some(acc_id.as_str());
+                                                    let (disp_name, disp_sub, disp_av, disp_init) =
+                                                        crate::account_ops::saved_account_display(&acc);
+                                                    let ctx_sw = ctx.clone();
+                                                    rsx! {
+                                                        button {
+                                                            class: "popover-item",
+                                                            r#type: "button",
+                                                            disabled: account_busy(),
+                                                            onclick: move |_| {
+                                                                if is_current {
+                                                                    show_account_menu.set(false);
+                                                                    return;
+                                                                }
+                                                                account_busy.set(true);
+                                                                account_error.set(None);
+                                                                let next_nseq = *notif_req_seq.peek() + 1;
+                                                                notif_req_seq.set(next_nseq);
+                                                                notifs.set(Vec::new());
+                                                                notifs_cont.set(None);
+                                                                notifs_error.set(None);
+                                                                notifs_loading.set(false);
+                                                                notifs_loading_more.set(false);
+                                                                let ctx_sw = ctx_sw.clone();
+                                                                let target_id = acc_id.clone();
+                                                                spawn(async move {
+                                                                    match crate::account_ops::switch_to_account(
+                                                                        &ctx_sw,
+                                                                        auth,
+                                                                        nav,
+                                                                        &target_id,
+                                                                    )
+                                                                    .await
+                                                                    {
+                                                                        Ok(()) => show_account_menu.set(false),
+                                                                        Err(e) => account_error.set(Some(e)),
+                                                                    }
+                                                                    account_busy.set(false);
+                                                                });
+                                                            },
+                                                            div { style: "display: flex; align-items: center; gap: 8px; min-width: 0;",
+                                                                if let Some(av) = &disp_av {
+                                                                    img { class: "avatar-xs", src: "{av}", loading: "lazy" }
+                                                                } else {
+                                                                    div {
+                                                                        class: "avatar-xs",
+                                                                        style: "display: inline-flex; align-items: center; justify-content: center; font-size: 11px; font-weight: 700;",
+                                                                        "{disp_init}"
+                                                                    }
+                                                                }
+                                                                div { style: "min-width: 0; text-align: left;",
+                                                                    div { style: "font-size: 13px; font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;", "{disp_name}" }
+                                                                    if let Some(sub) = &disp_sub {
+                                                                        div { class: "card-sub", style: "font-size: 11px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;", "{sub}" }
+                                                                    }
+                                                                }
+                                                            }
+                                                            if is_current {
+                                                                span { style: "color: var(--info); display: inline-flex; align-items: center;",
+                                                                    IconCheck { size: 16 }
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
                                             }
                                         }
                                     }
@@ -1366,9 +1452,23 @@ pub fn TopBar() -> Element {
                                     disabled: account_busy(),
                                     onclick: move |_| {
                                         show_account_menu.set(false);
-                                        auth.show_auth_modal.set(true);
+                                        auth.open_connect_method();
                                     },
                                     span { {crate::i18n::tr(&ui_lang, "Connect another method")} }
+                                }
+                            }
+
+                            button {
+                                class: "popover-item",
+                                r#type: "button",
+                                disabled: account_busy(),
+                                onclick: move |_| {
+                                    show_account_menu.set(false);
+                                    auth.open_add_account();
+                                },
+                                span { style: "display: inline-flex; align-items: center; gap: 6px;",
+                                    IconPlus { size: 15 }
+                                    span { {crate::i18n::tr(&ui_lang, "Add account")} }
                                 }
                             }
 
@@ -1449,31 +1549,65 @@ pub fn TopBar() -> Element {
                                 r#type: "button",
                                 disabled: account_busy(),
                                 onclick: {
-                                    let yt = ctx.yt.clone();
-                                    let store = ctx.store.clone();
+                                    let ctx_out = ctx.clone();
                                     move |_| {
                                         account_busy.set(true);
                                         account_error.set(None);
-                                        let yt = yt.clone();
-                                        let store = store.clone();
+                                        let next_nseq = *notif_req_seq.peek() + 1;
+                                        notif_req_seq.set(next_nseq);
+                                        notifs.set(Vec::new());
+                                        notifs_cont.set(None);
+                                        notifs_error.set(None);
+                                        notifs_loading.set(false);
+                                        notifs_loading_more.set(false);
+                                        let ctx_out = ctx_out.clone();
+                                        let active_id = auth.active_account_id.peek().clone();
                                         spawn(async move {
-                                            let _ = yt.sign_out().await;
-                                            let next_nseq = *notif_req_seq.peek() + 1;
-                                            notif_req_seq.set(next_nseq);
-                                            yt.clear_stream_cache();
-                                            store.clear_caches();
-                                            notifs.set(Vec::new());
-                                            notifs_cont.set(None);
-                                            notifs_error.set(None);
-                                            auth.sync_status.set(None);
-                                            auth.refresh_from_client(&yt, &store);
-                                            nav.bump_subs();
+                                            if let Some(id) = active_id {
+                                                crate::account_ops::sign_out_account(&ctx_out, auth, nav, &id).await;
+                                            } else {
+                                                let _ = ctx_out.yt.sign_out().await;
+                                                ctx_out.yt.clear_stream_cache();
+                                                ctx_out.store.clear_caches();
+                                                ctx_out.proxy.clear_remote_entries();
+                                                auth.sync_status.set(None);
+                                                auth.refresh_from_client(&ctx_out.yt, &ctx_out.store);
+                                                nav.bump_subs();
+                                            }
                                             account_busy.set(false);
                                             show_account_menu.set(false);
                                         });
                                     }
                                 },
                                 span { {crate::i18n::tr(&ui_lang, "Sign out")} }
+                            }
+                            if auth.accounts.read().len() > 1 {
+                                button {
+                                    class: "popover-item",
+                                    r#type: "button",
+                                    disabled: account_busy(),
+                                    onclick: {
+                                        let ctx_out = ctx.clone();
+                                        move |_| {
+                                            account_busy.set(true);
+                                            account_error.set(None);
+                                            let next_nseq = *notif_req_seq.peek() + 1;
+                                            notif_req_seq.set(next_nseq);
+                                            notifs.set(Vec::new());
+                                            notifs_cont.set(None);
+                                            notifs_error.set(None);
+                                            notifs_loading.set(false);
+                                            notifs_loading_more.set(false);
+                                            let ctx_out = ctx_out.clone();
+                                            spawn(async move {
+                                                crate::account_ops::sign_out_all_accounts(&ctx_out, auth, nav).await;
+                                                account_busy.set(false);
+                                                show_account_menu.set(false);
+                                            });
+                                        }
+                                    },
+                                    span { {crate::i18n::tr(&ui_lang, "Sign out all")} }
+                                }
                             }
                         }
                     }

@@ -74,11 +74,15 @@ pub struct Settings {
     pub window_maximized: bool,
     #[serde(default)]
     pub history_max_days: u32,
-    #[serde(default = "default_infinite_scroll")]
+    #[serde(default = "default_true")]
     pub infinite_scroll: bool,
+    #[serde(default = "default_true")]
+    pub auto_check_updates: bool,
+    #[serde(default)]
+    pub skipped_update_version: Option<String>,
 }
 
-fn default_infinite_scroll() -> bool {
+fn default_true() -> bool {
     true
 }
 
@@ -134,6 +138,8 @@ impl Default for Settings {
             window_maximized: false,
             history_max_days: 0,
             infinite_scroll: true,
+            auto_check_updates: true,
+            skipped_update_version: None,
         }
     }
 }
@@ -309,7 +315,8 @@ const TABLES: &str = "
         video_id TEXT,
         error TEXT,
         created_at INTEGER NOT NULL,
-        updated_at INTEGER NOT NULL
+        updated_at INTEGER NOT NULL,
+        account_id TEXT NOT NULL DEFAULT ''
     );
 ";
 
@@ -473,6 +480,7 @@ impl Store {
             "ALTER TABLE downloads ADD COLUMN subtitle_lang TEXT",
             "ALTER TABLE downloads ADD COLUMN audio_lang TEXT",
             "ALTER TABLE uploads ADD COLUMN thumbnail_staged INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE uploads ADD COLUMN account_id TEXT NOT NULL DEFAULT ''",
         ] {
             if let Err(err) = conn.execute(alter, []) {
                 let msg = err.to_string();
@@ -545,6 +553,10 @@ impl Store {
 
     pub fn upload_staging_dir(&self) -> PathBuf {
         self.data_dir.join("upload_staging")
+    }
+
+    pub fn updates_dir(&self) -> PathBuf {
+        self.data_dir.join("updates")
     }
 
     pub fn export_to_file(
@@ -1554,18 +1566,7 @@ impl Store {
 
     pub fn auth_session_save(&self, session: Option<&yt_core::AuthSession>) {
         let conn = self.db.lock();
-        match session {
-            Some(s) => {
-                if let Err(err) = save_kv_json(&conn, "auth_session", s) {
-                    tracing::warn!(error = %err, "failed to save auth session");
-                }
-            }
-            None => {
-                if let Err(err) = conn.execute("DELETE FROM kv WHERE key='auth_session'", []) {
-                    tracing::warn!(error = %err, "failed to clear auth session");
-                }
-            }
-        }
+        save_auth_session_conn(&conn, session);
     }
 
     pub fn studio_oauth_load(&self) -> Option<yt_core::StudioOAuthTokens> {
@@ -1575,18 +1576,121 @@ impl Store {
 
     pub fn studio_oauth_save(&self, tokens: Option<&yt_core::StudioOAuthTokens>) {
         let conn = self.db.lock();
-        match tokens {
-            Some(t) => {
-                if let Err(err) = save_kv_json(&conn, "studio_oauth", t) {
-                    tracing::warn!(error = %err, "failed to save studio oauth tokens");
+        save_studio_oauth_conn(&conn, tokens);
+    }
+
+    pub fn accounts_vault_load(&self) -> AccountsVault {
+        let conn = self.db.lock();
+        load_accounts_vault_conn(&conn)
+    }
+
+    pub fn accounts_vault_save(&self, vault: &AccountsVault) {
+        let conn = self.db.lock();
+        save_accounts_vault_conn(&conn, vault);
+    }
+
+    pub fn sessions_match_same_account(
+        a: &yt_core::AuthSession,
+        b: &yt_core::AuthSession,
+    ) -> bool {
+        sessions_match_same_account_impl(a, b)
+    }
+
+    pub fn account_upsert_and_activate(
+        &self,
+        session: yt_core::AuthSession,
+        studio_oauth: Option<yt_core::StudioOAuthTokens>,
+        merge_into_active: bool,
+    ) -> (String, AccountsVault) {
+        let _guard = self.write_lock.lock();
+        let conn = self.db.lock();
+        let mut vault = load_accounts_vault_conn(&conn);
+        let res = upsert_and_activate_in_vault(&mut vault, session, studio_oauth, merge_into_active);
+        save_accounts_vault_conn(&conn, &vault);
+        (res, vault)
+    }
+
+    pub fn account_sync_active(
+        &self,
+        session: Option<&yt_core::AuthSession>,
+        studio_oauth: Option<&yt_core::StudioOAuthTokens>,
+    ) -> AccountsVault {
+        let _guard = self.write_lock.lock();
+        let conn = self.db.lock();
+        let mut vault = load_accounts_vault_conn(&conn);
+        match session.filter(|s| session_has_credentials(s)) {
+            Some(s) => {
+                if let Some(active_id) = vault.active_id.as_deref()
+                    && let Some(pos) = vault.accounts.iter().position(|a| a.id == active_id)
+                {
+                    let now_ms = monotonic_now_ms(&vault.accounts);
+                    let acc = &mut vault.accounts[pos];
+                    acc.session = s.clone();
+                    acc.studio_oauth = studio_oauth.cloned();
+                    acc.last_used_at = now_ms;
+                } else {
+                    upsert_and_activate_in_vault(
+                        &mut vault,
+                        s.clone(),
+                        studio_oauth.cloned(),
+                        false,
+                    );
                 }
             }
             None => {
-                if let Err(err) = conn.execute("DELETE FROM kv WHERE key='studio_oauth'", []) {
-                    tracing::warn!(error = %err, "failed to clear studio oauth tokens");
-                }
+                vault.active_id = None;
             }
         }
+        save_accounts_vault_conn(&conn, &vault);
+        vault
+    }
+
+    pub fn account_switch(&self, account_id: &str) -> Option<(SavedAccount, AccountsVault)> {
+        let _guard = self.write_lock.lock();
+        let conn = self.db.lock();
+        let mut vault = load_accounts_vault_conn(&conn);
+        let idx = vault.accounts.iter().position(|a| a.id == account_id)?;
+        let now_ms = monotonic_now_ms(&vault.accounts);
+        vault.accounts[idx].last_used_at = now_ms;
+        vault.active_id = Some(account_id.to_string());
+        let chosen = vault.accounts[idx].clone();
+        save_accounts_vault_conn(&conn, &vault);
+        Some((chosen, vault))
+    }
+
+    pub fn account_remove(
+        &self,
+        account_id: &str,
+    ) -> (Option<SavedAccount>, Option<SavedAccount>, AccountsVault) {
+        let _guard = self.write_lock.lock();
+        let conn = self.db.lock();
+        let mut vault = load_accounts_vault_conn(&conn);
+        let Some(pos) = vault.accounts.iter().position(|a| a.id == account_id) else {
+            let active = active_account_cloned(&vault);
+            return (None, active, vault);
+        };
+        let removed = vault.accounts.remove(pos);
+        if vault.active_id.as_deref() == Some(account_id) {
+            vault.active_id = vault
+                .accounts
+                .iter()
+                .enumerate()
+                .max_by_key(|(idx, acc)| (acc.last_used_at, std::cmp::Reverse(*idx)))
+                .map(|(_, acc)| acc.id.clone());
+        }
+        save_accounts_vault_conn(&conn, &vault);
+        let new_active = active_account_cloned(&vault);
+        (Some(removed), new_active, vault)
+    }
+
+    pub fn account_clear_all(&self) -> (Vec<SavedAccount>, AccountsVault) {
+        let _guard = self.write_lock.lock();
+        let conn = self.db.lock();
+        let mut vault = load_accounts_vault_conn(&conn);
+        let removed = std::mem::take(&mut vault.accounts);
+        vault.active_id = None;
+        save_accounts_vault_conn(&conn, &vault);
+        (removed, vault)
     }
 
     pub fn import_history_entry(&self, v: &VideoItem, watched_at: i64, progress: f64, duration: f64) {
@@ -1927,7 +2031,8 @@ impl Store {
             "SELECT id, file_path, staged_file, file_name, file_size, mime_type,
                     thumbnail_path, thumbnail_staged, title, description, tags_json,
                     category_id, privacy, made_for_kids, publish_at, session_uri,
-                    uploaded_bytes, status, video_id, error, created_at, updated_at
+                    uploaded_bytes, status, video_id, error, created_at, updated_at,
+                    account_id
              FROM uploads
              ORDER BY created_at DESC",
         ) else {
@@ -1957,6 +2062,7 @@ impl Store {
                 error: r.get(19)?,
                 created_at: r.get(20)?,
                 updated_at: r.get(21)?,
+                account_id: r.get(22)?,
             })
         }) else {
             return Vec::new();
@@ -1970,9 +2076,10 @@ impl Store {
                  id, file_path, staged_file, file_name, file_size, mime_type,
                  thumbnail_path, thumbnail_staged, title, description, tags_json,
                  category_id, privacy, made_for_kids, publish_at, session_uri,
-                 uploaded_bytes, status, video_id, error, created_at, updated_at
+                 uploaded_bytes, status, video_id, error, created_at, updated_at,
+                 account_id
              )
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23)
              ON CONFLICT(id) DO UPDATE SET
                  file_path=excluded.file_path,
                  staged_file=excluded.staged_file,
@@ -1994,7 +2101,8 @@ impl Store {
                  video_id=excluded.video_id,
                  error=excluded.error,
                  created_at=excluded.created_at,
-                 updated_at=excluded.updated_at",
+                 updated_at=excluded.updated_at,
+                 account_id=excluded.account_id",
             params![
                 rec.id,
                 rec.file_path,
@@ -2018,6 +2126,7 @@ impl Store {
                 rec.error,
                 rec.created_at,
                 rec.updated_at,
+                rec.account_id,
             ],
         ) {
             tracing::warn!(upload_id = %rec.id, error = %err, "failed to upsert upload record");
@@ -2101,6 +2210,273 @@ impl Store {
             }
         }
     }
+}
+
+const AUTH_ACCOUNTS_KV_KEY: &str = "auth_accounts_v1";
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct SavedAccount {
+    pub id: String,
+    pub session: yt_core::AuthSession,
+    #[serde(default)]
+    pub studio_oauth: Option<yt_core::StudioOAuthTokens>,
+    pub added_at: i64,
+    pub last_used_at: i64,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct AccountsVault {
+    pub active_id: Option<String>,
+    pub accounts: Vec<SavedAccount>,
+}
+
+pub(crate) fn session_has_credentials(s: &yt_core::AuthSession) -> bool {
+    s.web.is_some() || s.tv.is_some()
+}
+
+pub(crate) fn next_account_id(now_ms: i64) -> String {
+    static ACCOUNT_SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let seq = ACCOUNT_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    format!("acc_{now_ms}_{seq:08x}")
+}
+
+pub(crate) fn monotonic_now_ms(accounts: &[SavedAccount]) -> i64 {
+    let wall = chrono::Utc::now().timestamp_millis();
+    let max_seen = accounts
+        .iter()
+        .map(|a| a.last_used_at.max(a.added_at))
+        .max()
+        .unwrap_or(0);
+    wall.max(max_seen.saturating_add(1))
+}
+
+fn non_empty_trimmed(s: Option<&str>) -> Option<&str> {
+    s.map(str::trim).filter(|v| !v.is_empty())
+}
+
+fn sessions_match_same_account_impl(
+    a: &yt_core::AuthSession,
+    b: &yt_core::AuthSession,
+) -> bool {
+    if let (Some(ea), Some(eb)) = (
+        non_empty_trimmed(a.account.as_ref().and_then(|acc| acc.email.as_deref())),
+        non_empty_trimmed(b.account.as_ref().and_then(|acc| acc.email.as_deref())),
+    ) {
+        return ea.eq_ignore_ascii_case(eb);
+    }
+    if let (Some(ua), Some(ub)) = (
+        non_empty_trimmed(a.web.as_ref().and_then(|w| w.user_session_id.as_deref())),
+        non_empty_trimmed(b.web.as_ref().and_then(|w| w.user_session_id.as_deref())),
+    ) {
+        return ua == ub;
+    }
+    if let (Some(ha), Some(hb)) = (
+        non_empty_trimmed(a.account.as_ref().and_then(|acc| acc.handle.as_deref())),
+        non_empty_trimmed(b.account.as_ref().and_then(|acc| acc.handle.as_deref())),
+    ) {
+        return ha.eq_ignore_ascii_case(hb);
+    }
+    if let (Some(ra), Some(rb)) = (
+        non_empty_trimmed(a.tv.as_ref().map(|t| t.refresh_token.as_str())),
+        non_empty_trimmed(b.tv.as_ref().map(|t| t.refresh_token.as_str())),
+    ) {
+        return ra == rb;
+    }
+    false
+}
+
+pub(crate) fn merge_same_account_credentials(
+    existing: &mut yt_core::AuthSession,
+    existing_studio: &mut Option<yt_core::StudioOAuthTokens>,
+    incoming: yt_core::AuthSession,
+    incoming_studio: Option<yt_core::StudioOAuthTokens>,
+) {
+    if incoming.web.is_some() {
+        existing.web = incoming.web;
+    }
+    if incoming.tv.is_some() {
+        existing.tv = incoming.tv;
+    }
+    if let Some(mut inc_acc) = incoming.account {
+        if let Some(prev_acc) = existing.account.take() {
+            if inc_acc.name.trim().is_empty() {
+                inc_acc.name = prev_acc.name;
+            }
+            inc_acc.handle = inc_acc.handle.or(prev_acc.handle);
+            inc_acc.email = inc_acc.email.or(prev_acc.email);
+            inc_acc.avatar = inc_acc.avatar.or(prev_acc.avatar);
+        }
+        existing.account = Some(inc_acc);
+    }
+    if !incoming.channels.is_empty() {
+        existing.channels = incoming.channels;
+    }
+    if incoming.active_page_id.is_some() {
+        existing.active_page_id = incoming.active_page_id;
+    }
+    if incoming_studio.is_some() {
+        *existing_studio = incoming_studio;
+    }
+}
+
+fn active_account_cloned(vault: &AccountsVault) -> Option<SavedAccount> {
+    vault
+        .active_id
+        .as_deref()
+        .and_then(|aid| vault.accounts.iter().find(|a| a.id == aid))
+        .cloned()
+}
+
+pub(crate) fn save_auth_session_conn(conn: &Connection, session: Option<&yt_core::AuthSession>) {
+    match session {
+        Some(s) => {
+            if let Err(err) = save_kv_json(conn, "auth_session", s) {
+                tracing::warn!(error = %err, "failed to save auth session");
+            }
+        }
+        None => {
+            if let Err(err) = conn.execute("DELETE FROM kv WHERE key='auth_session'", []) {
+                tracing::warn!(error = %err, "failed to clear auth session");
+            }
+        }
+    }
+}
+
+pub(crate) fn save_studio_oauth_conn(
+    conn: &Connection,
+    tokens: Option<&yt_core::StudioOAuthTokens>,
+) {
+    match tokens {
+        Some(t) => {
+            if let Err(err) = save_kv_json(conn, "studio_oauth", t) {
+                tracing::warn!(error = %err, "failed to save studio oauth tokens");
+            }
+        }
+        None => {
+            if let Err(err) = conn.execute("DELETE FROM kv WHERE key='studio_oauth'", []) {
+                tracing::warn!(error = %err, "failed to clear studio oauth tokens");
+            }
+        }
+    }
+}
+
+pub(crate) fn load_accounts_vault_conn(conn: &Connection) -> AccountsVault {
+    let raw_present: Option<String> = conn
+        .query_row(
+            "SELECT value FROM kv WHERE key=?1",
+            [AUTH_ACCOUNTS_KV_KEY],
+            |r| r.get(0),
+        )
+        .optional()
+        .ok()
+        .flatten();
+
+    if let Some(raw_json) = raw_present {
+        let mut vault = serde_json::from_str::<AccountsVault>(&raw_json).unwrap_or_default();
+        let mut seen_ids = HashSet::new();
+        vault.accounts.retain(|acc| {
+            !acc.id.trim().is_empty()
+                && session_has_credentials(&acc.session)
+                && seen_ids.insert(acc.id.clone())
+        });
+        if let Some(ref active_id) = vault.active_id
+            && !vault.accounts.iter().any(|a| &a.id == active_id)
+        {
+            vault.active_id = None;
+        }
+        return vault;
+    }
+
+    let legacy_session: Option<yt_core::AuthSession> = load_kv_json(conn, "auth_session");
+    let legacy_studio: Option<yt_core::StudioOAuthTokens> = load_kv_json(conn, "studio_oauth");
+    if let Some(session) = legacy_session.filter(session_has_credentials) {
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let id = next_account_id(now_ms);
+        let vault = AccountsVault {
+            active_id: Some(id.clone()),
+            accounts: vec![SavedAccount {
+                id,
+                session,
+                studio_oauth: legacy_studio,
+                added_at: now_ms,
+                last_used_at: now_ms,
+            }],
+        };
+        if let Err(err) = save_kv_json(conn, AUTH_ACCOUNTS_KV_KEY, &vault) {
+            tracing::warn!(error = %err, "failed to persist migrated accounts vault");
+        }
+        return vault;
+    }
+
+    AccountsVault::default()
+}
+
+pub(crate) fn save_accounts_vault_conn(conn: &Connection, vault: &AccountsVault) {
+    if let Err(err) = save_kv_json(conn, AUTH_ACCOUNTS_KV_KEY, vault) {
+        tracing::warn!(error = %err, "failed to save accounts vault");
+    }
+    match active_account_cloned(vault) {
+        Some(active) => {
+            save_auth_session_conn(conn, Some(&active.session));
+            save_studio_oauth_conn(conn, active.studio_oauth.as_ref());
+        }
+        None => {
+            save_auth_session_conn(conn, None);
+            save_studio_oauth_conn(conn, None);
+        }
+    }
+}
+
+pub(crate) fn upsert_and_activate_in_vault(
+    vault: &mut AccountsVault,
+    session: yt_core::AuthSession,
+    studio_oauth: Option<yt_core::StudioOAuthTokens>,
+    merge_into_active: bool,
+) -> String {
+    let now_ms = monotonic_now_ms(&vault.accounts);
+    if merge_into_active
+        && let Some(active_id) = vault.active_id.as_deref()
+        && let Some(pos) = vault.accounts.iter().position(|a| a.id == active_id)
+    {
+        let acc = &mut vault.accounts[pos];
+        acc.session = session;
+        if studio_oauth.is_some() {
+            acc.studio_oauth = studio_oauth;
+        }
+        acc.last_used_at = now_ms;
+        return acc.id.clone();
+    }
+
+    if let Some(pos) = vault
+        .accounts
+        .iter()
+        .position(|a| sessions_match_same_account_impl(&a.session, &session))
+    {
+        let acc = &mut vault.accounts[pos];
+        merge_same_account_credentials(
+            &mut acc.session,
+            &mut acc.studio_oauth,
+            session,
+            studio_oauth,
+        );
+        acc.last_used_at = now_ms;
+        let id = acc.id.clone();
+        vault.active_id = Some(id.clone());
+        return id;
+    }
+
+    let id = next_account_id(now_ms);
+    vault.accounts.push(SavedAccount {
+        id: id.clone(),
+        session,
+        studio_oauth,
+        added_at: now_ms,
+        last_used_at: now_ms,
+    });
+    vault.active_id = Some(id.clone());
+    id
 }
 
 pub(crate) fn upsert_subscription_tx(
@@ -2257,6 +2633,8 @@ pub struct UploadRecord {
     pub error: Option<String>,
     pub created_at: i64,
     pub updated_at: i64,
+    #[serde(default)]
+    pub account_id: String,
 }
 
 impl Eq for UploadRecord {}
@@ -3208,6 +3586,7 @@ pub(crate) mod tests {
             error: None,
             created_at: 100,
             updated_at: 100,
+            account_id: String::new(),
         };
         let mut rec_staged = UploadRecord {
             id: "up_staged".into(),
@@ -3232,6 +3611,7 @@ pub(crate) mod tests {
             error: None,
             created_at: 200,
             updated_at: 205,
+            account_id: "acc_1".into(),
         };
         let rec_spoofed_staged = UploadRecord {
             id: "up_spoofed".into(),
@@ -3263,6 +3643,7 @@ pub(crate) mod tests {
             error: Some("err".into()),
             created_at: 50,
             updated_at: 50,
+            account_id: String::new(),
         };
 
         store.upload_upsert(&rec_non_staged);
@@ -3352,6 +3733,7 @@ pub(crate) mod tests {
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].id, "legacy1");
         assert!(!rows[0].thumbnail_staged);
+        assert!(rows[0].account_id.is_empty());
     }
 
     #[test]
@@ -3424,5 +3806,266 @@ pub(crate) mod tests {
         store.playlist_delete_by_yt_id("PL_NEW_2");
         assert_eq!(store.playlist_by_yt_id("PL_NEW_2"), None);
         assert!(store.playlist_items(fresh_id).is_empty());
+    }
+
+    #[test]
+    fn settings_update_fields_defaults_and_updates_dir() {
+        let dir = TempDir::new("settings_updates");
+        let store = Store::open(dir.path().to_path_buf()).unwrap();
+        assert_eq!(store.updates_dir(), dir.path().join("updates"));
+
+        let snap = store.settings_snapshot();
+        assert!(snap.auto_check_updates);
+        assert!(snap.skipped_update_version.is_none());
+
+        let legacy = settings_from_value(serde_json::json!({
+            "hide_shorts": true
+        }));
+        assert!(legacy.hide_shorts);
+        assert!(legacy.auto_check_updates);
+        assert!(legacy.skipped_update_version.is_none());
+
+        let updated = store
+            .update_settings(|s| {
+                s.auto_check_updates = false;
+                s.skipped_update_version = Some("0.2.0".into());
+            })
+            .unwrap();
+        assert!(!updated.auto_check_updates);
+        assert_eq!(updated.skipped_update_version.as_deref(), Some("0.2.0"));
+
+        drop(store);
+        let reopened = Store::open(dir.path().to_path_buf()).unwrap();
+        let reloaded = reopened.settings_snapshot();
+        assert!(!reloaded.auto_check_updates);
+        assert_eq!(reloaded.skipped_update_version.as_deref(), Some("0.2.0"));
+    }
+
+    #[test]
+    fn accounts_vault_migration_and_sanitization() {
+        let dir = TempDir::new("vault_migrate");
+        let store = Store::open(dir.path().to_path_buf()).unwrap();
+
+        let legacy_sess = yt_core::AuthSession {
+            web: Some(yt_core::WebCookieSession {
+                user_session_id: Some("legacy_uid".into()),
+                ..Default::default()
+            }),
+            account: Some(yt_core::AccountInfo {
+                name: "Legacy".into(),
+                email: Some("legacy@example.com".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let legacy_studio = yt_core::StudioOAuthTokens {
+            client_id: "cid".into(),
+            client_secret: "csec".into(),
+            access_token: "acc".into(),
+            refresh_token: "ref".into(),
+            expires_at: 9_999_999_999,
+            ..Default::default()
+        };
+        store.auth_session_save(Some(&legacy_sess));
+        store.studio_oauth_save(Some(&legacy_studio));
+
+        let migrated = store.accounts_vault_load();
+        assert_eq!(migrated.accounts.len(), 1);
+        assert_eq!(migrated.active_id.as_deref(), Some(migrated.accounts[0].id.as_str()));
+        assert_eq!(migrated.accounts[0].session, legacy_sess);
+        assert_eq!(migrated.accounts[0].studio_oauth, Some(legacy_studio));
+
+        let raw_migrated: AccountsVault =
+            load_kv_json(&store.db.lock(), AUTH_ACCOUNTS_KV_KEY).unwrap();
+        assert_eq!(raw_migrated, migrated);
+
+        // Corrupted/invalid entries and dangling active_id are stripped on load.
+        let mut dirty = migrated.clone();
+        dirty.accounts.push(SavedAccount {
+            id: "   ".into(),
+            session: legacy_sess.clone(),
+            ..Default::default()
+        });
+        dirty.accounts.push(SavedAccount {
+            id: "empty_creds".into(),
+            session: yt_core::AuthSession::default(),
+            ..Default::default()
+        });
+        dirty.active_id = Some("nonexistent_id".into());
+        save_kv_json(&store.db.lock(), AUTH_ACCOUNTS_KV_KEY, &dirty).unwrap();
+
+        let sanitized = store.accounts_vault_load();
+        assert_eq!(sanitized.accounts.len(), 1);
+        assert!(sanitized.active_id.is_none());
+    }
+
+    #[test]
+    fn accounts_vault_multi_account_dedup_switch_remove_and_sync_active() {
+        let dir = TempDir::new("vault_multi");
+        let store = Store::open(dir.path().to_path_buf()).unwrap();
+
+        let acc_a_web = yt_core::AuthSession {
+            web: Some(yt_core::WebCookieSession {
+                user_session_id: Some("uid_a".into()),
+                ..Default::default()
+            }),
+            account: Some(yt_core::AccountInfo {
+                name: "Alice".into(),
+                email: Some("Alice@Example.com".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let studio_a = yt_core::StudioOAuthTokens {
+            client_id: "cid_a".into(),
+            client_secret: "sec_a".into(),
+            access_token: "tok_a".into(),
+            refresh_token: "ref_a".into(),
+            expires_at: 1000,
+            ..Default::default()
+        };
+        let (id_a, v1) = store.account_upsert_and_activate(acc_a_web, Some(studio_a.clone()), false);
+        assert_eq!(v1.accounts.len(), 1);
+        assert_eq!(v1.active_id.as_deref(), Some(id_a.as_str()));
+
+        let acc_b = yt_core::AuthSession {
+            tv: Some(yt_core::TvOAuthTokens {
+                access_token: "tv_b".into(),
+                refresh_token: "tv_ref_b".into(),
+                expires_at: 2000,
+            }),
+            account: Some(yt_core::AccountInfo {
+                name: "Bob".into(),
+                email: Some("bob@example.com".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let (id_b, v2) = store.account_upsert_and_activate(acc_b, None, false);
+        assert_ne!(id_a, id_b);
+        assert_eq!(v2.accounts.len(), 2);
+        assert_eq!(v2.active_id.as_deref(), Some(id_b.as_str()));
+        assert!(store.studio_oauth_load().is_none());
+
+        // Re-login to Alice with TV-only and trimmed/lowercase email merges into Alice without losing web or studio_oauth.
+        let acc_a_tv = yt_core::AuthSession {
+            tv: Some(yt_core::TvOAuthTokens {
+                access_token: "tv_a".into(),
+                refresh_token: "tv_ref_a".into(),
+                expires_at: 3000,
+            }),
+            account: Some(yt_core::AccountInfo {
+                name: "Alice".into(),
+                email: Some("  alice@example.com ".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let (id_a_again, v3) = store.account_upsert_and_activate(acc_a_tv, None, false);
+        assert_eq!(id_a_again, id_a);
+        assert_eq!(v3.accounts.len(), 2);
+        let alice = v3.accounts.iter().find(|a| a.id == id_a).unwrap();
+        assert!(alice.session.web.is_some());
+        assert!(alice.session.tv.is_some());
+        assert_eq!(alice.studio_oauth, Some(studio_a.clone()));
+        assert_eq!(store.studio_oauth_load(), Some(studio_a.clone()));
+
+        // Switch to Bob, verify Bob's tokens are mirrored and Alice's studio_oauth stays intact in vault.
+        let (switched_b, v4) = store.account_switch(&id_b).unwrap();
+        assert_eq!(switched_b.id, id_b);
+        assert_eq!(v4.active_id.as_deref(), Some(id_b.as_str()));
+        assert_eq!(
+            store.auth_session_load().and_then(|s| s.account).and_then(|a| a.email),
+            Some("bob@example.com".into())
+        );
+        assert!(store.studio_oauth_load().is_none());
+        assert_eq!(
+            v4.accounts.iter().find(|a| a.id == id_a).unwrap().studio_oauth,
+            Some(studio_a.clone())
+        );
+
+        // Sign out active session via account_sync_active(None, None) preserves both accounts in vault.
+        let v_signed_out = store.account_sync_active(None, None);
+        assert!(v_signed_out.active_id.is_none());
+        assert_eq!(v_signed_out.accounts.len(), 2);
+        assert!(store.auth_session_load().is_none());
+        assert!(store.studio_oauth_load().is_none());
+
+        // Add third account C, switch to A (making A and C recent, A newest, B older), then remove A -> picks C (most recent).
+        let acc_c = yt_core::AuthSession {
+            web: Some(yt_core::WebCookieSession {
+                user_session_id: Some("uid_c".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let (id_c, _) = store.account_upsert_and_activate(acc_c, None, false);
+        store.account_switch(&id_a).unwrap();
+        let (removed_a, fallback, v_after_rm) = store.account_remove(&id_a);
+        assert_eq!(removed_a.unwrap().id, id_a);
+        assert_eq!(fallback.as_ref().map(|a| a.id.as_str()), Some(id_c.as_str()));
+        assert_eq!(v_after_rm.active_id.as_deref(), Some(id_c.as_str()));
+        assert_eq!(v_after_rm.accounts.len(), 2);
+
+        let (cleared, v_empty) = store.account_clear_all();
+        assert_eq!(cleared.len(), 2);
+        assert!(v_empty.active_id.is_none());
+        assert!(v_empty.accounts.is_empty());
+        assert!(store.auth_session_load().is_none());
+    }
+
+    #[test]
+    fn sessions_match_same_account_precedence() {
+        let a = yt_core::AuthSession {
+            account: Some(yt_core::AccountInfo {
+                email: Some("one@example.com".into()),
+                handle: Some("@same".into()),
+                ..Default::default()
+            }),
+            web: Some(yt_core::WebCookieSession {
+                user_session_id: Some("same_uid".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let b = yt_core::AuthSession {
+            account: Some(yt_core::AccountInfo {
+                email: Some("two@example.com".into()),
+                handle: Some("@same".into()),
+                ..Default::default()
+            }),
+            web: Some(yt_core::WebCookieSession {
+                user_session_id: Some("same_uid".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert!(!Store::sessions_match_same_account(&a, &b));
+
+        let c = yt_core::AuthSession {
+            account: Some(yt_core::AccountInfo {
+                handle: Some("  @SAME ".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert!(Store::sessions_match_same_account(&a, &c));
+
+        let d = yt_core::AuthSession {
+            tv: Some(yt_core::TvOAuthTokens {
+                refresh_token: "rt_shared".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let e = yt_core::AuthSession {
+            tv: Some(yt_core::TvOAuthTokens {
+                refresh_token: "rt_shared".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert!(Store::sessions_match_same_account(&d, &e));
+        assert!(!Store::sessions_match_same_account(&a, &d));
     }
 }

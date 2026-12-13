@@ -4,10 +4,10 @@ use yt_core::{
     AccountInfo, ChannelAccount, SearchFilter, StreamInfo, VideoItem, WatchInfo, YtClient,
 };
 use yt_proxy::StreamProxy;
-use yt_services::{RydVotes, ServicesClient, SponsorSegment};
+use yt_services::{ReleaseInfo, RydVotes, ServicesClient, SponsorSegment, UpdateProgress};
 use yt_store::downloads::DownloadManager;
 use yt_store::uploads::UploadManager;
-use yt_store::{Settings, Store, settings_to_client_config};
+use yt_store::{AccountsVault, SavedAccount, Settings, Store, settings_to_client_config};
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Route {
@@ -195,6 +195,13 @@ impl NavState {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub enum AuthModalMode {
+    #[default]
+    AddAccount,
+    ConnectActive,
+}
+
 #[derive(Clone, Copy)]
 pub struct AuthState {
     pub signed_in: Signal<bool>,
@@ -204,14 +211,31 @@ pub struct AuthState {
     pub active_uploads: Signal<usize>,
     pub account: Signal<Option<AccountInfo>>,
     pub channels: Signal<Vec<ChannelAccount>>,
+    pub accounts: Signal<Vec<SavedAccount>>,
+    pub active_account_id: Signal<Option<String>>,
     pub unseen_notifs: Signal<u64>,
     pub show_auth_modal: Signal<bool>,
+    pub auth_modal_mode: Signal<AuthModalMode>,
     pub sync_status: Signal<Option<String>>,
     pub version: Signal<u64>,
 }
 
 impl AuthState {
-    pub fn refresh_from_client(&mut self, yt: &YtClient, store: &Store) {
+    pub fn open_add_account(&mut self) {
+        self.auth_modal_mode.set(AuthModalMode::AddAccount);
+        self.show_auth_modal.set(true);
+    }
+
+    pub fn open_connect_method(&mut self) {
+        if *self.signed_in.peek() {
+            self.auth_modal_mode.set(AuthModalMode::ConnectActive);
+        } else {
+            self.auth_modal_mode.set(AuthModalMode::AddAccount);
+        }
+        self.show_auth_modal.set(true);
+    }
+
+    pub fn apply_vault(&mut self, vault: AccountsVault, yt: &YtClient) {
         let sess = yt.auth_session();
         let signed = yt.is_signed_in();
         let has_web = yt.has_web_auth();
@@ -222,14 +246,34 @@ impl AuthState {
         self.has_studio_oauth.set(has_studio);
         self.account.set(sess.account.clone());
         self.channels.set(sess.channels.clone());
+        self.accounts.set(vault.accounts);
+        self.active_account_id.set(vault.active_id);
         if !has_web {
             self.unseen_notifs.set(0);
         }
-        store.auth_session_save(if signed { Some(&sess) } else { None });
-        store.studio_oauth_save(yt.studio_oauth().as_ref());
         let next_ver = *self.version.peek() + 1;
         self.version.set(next_ver);
     }
+
+    pub fn refresh_from_client(&mut self, yt: &YtClient, store: &Store) {
+        let sess = yt.auth_session();
+        let signed = yt.is_signed_in();
+        let studio = yt.studio_oauth();
+        let vault = store.account_sync_active(if signed { Some(&sess) } else { None }, studio.as_ref());
+        self.apply_vault(vault, yt);
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct UpdateState {
+    pub checking: Signal<bool>,
+    pub available: Signal<Option<ReleaseInfo>>,
+    pub banner_dismissed: Signal<bool>,
+    pub downloading: Signal<bool>,
+    pub progress: Signal<Option<UpdateProgress>>,
+    pub status_message: Signal<Option<String>>,
+    pub error: Signal<Option<String>>,
+    pub last_checked: Signal<Option<String>>,
 }
 
 #[derive(Clone, Debug, PartialEq)]

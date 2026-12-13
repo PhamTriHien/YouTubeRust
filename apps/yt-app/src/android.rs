@@ -118,6 +118,24 @@ pub fn share_file(path: &Path, mime: &str) {
     });
 }
 
+pub fn install_apk(path: &Path) -> Result<(), String> {
+    let path_str = path.to_str().ok_or_else(|| "Invalid APK path".to_string())?;
+    if path_str.is_empty() {
+        return Err("Invalid APK path".to_string());
+    }
+    with_activity(|env, activity| {
+        let jpath = env.new_string(path_str)?;
+        env.call_method(
+            activity,
+            "installApk",
+            "(Ljava/lang/String;)V",
+            &[JValue::Object(&jpath)],
+        )?;
+        Ok(())
+    })
+    .ok_or_else(|| "Failed to launch Android APK installer".to_string())
+}
+
 pub fn set_fullscreen(enabled: bool) {
     with_activity(|env, activity| {
         env.call_method(

@@ -1,4 +1,4 @@
-use crate::state::{AppContext, AuthState, NavState};
+use crate::state::{AppContext, AuthModalMode, AuthState, NavState};
 use crate::ui::icons::*;
 use dioxus::prelude::*;
 use std::sync::{
@@ -6,7 +6,7 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 use std::time::{Duration, Instant};
-use yt_core::{DeviceCode, DevicePollResult};
+use yt_core::{AuthSession, DeviceCode, DevicePollResult};
 
 #[cfg(feature = "desktop")]
 fn cleanup_stale_browser_profiles(data_dir: &std::path::Path) {
@@ -25,8 +25,14 @@ fn cleanup_stale_browser_profiles(data_dir: &std::path::Path) {
 }
 
 #[cfg(feature = "desktop")]
-fn persistent_browser_profile_dir(data_dir: &std::path::Path) -> std::path::PathBuf {
-    data_dir.join("browser-profile")
+fn ephemeral_browser_profile_dir(data_dir: &std::path::Path) -> std::path::PathBuf {
+    static PROFILE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let seq = PROFILE_SEQ.fetch_add(1, Ordering::Relaxed);
+    data_dir.join(format!("signin-browser-{ts}-{seq}"))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -37,8 +43,8 @@ enum AuthTab {
     Cookies,
 }
 
-fn default_tab(has_web: bool, has_tv: bool) -> AuthTab {
-    if has_web && !has_tv {
+fn default_tab(add_mode: bool, has_web: bool, has_tv: bool) -> AuthTab {
+    if !add_mode && has_web && !has_tv {
         return AuthTab::TvCode;
     }
     #[cfg(any(feature = "desktop", target_os = "android"))]
@@ -101,16 +107,26 @@ pub fn AuthModal() -> Element {
 
     let on_success = {
         let ctx = ctx.clone();
-        move |_| {
+        move |new_session: Option<AuthSession>| {
+            auth.show_auth_modal.set(false);
+            auth.auth_modal_mode.set(AuthModalMode::AddAccount);
+            if let Some(sess) = new_session {
+                let ctx = ctx.clone();
+                spawn(async move {
+                    crate::account_ops::activate_new_account(&ctx, auth, nav, sess).await;
+                });
+                return;
+            }
             ctx.yt.clear_stream_cache();
             auth.refresh_from_client(&ctx.yt, &ctx.store);
-            auth.show_auth_modal.set(false);
             let yt = ctx.yt.clone();
             let store = ctx.store.clone();
             let mut nav_sync = nav;
+            let expected_gen = yt.auth_generation();
             spawn(async move {
                 if yt.has_web_auth()
                     && let Ok(cnt) = yt.unseen_notification_count().await
+                    && yt.auth_generation() == expected_gen
                 {
                     auth.unseen_notifs.set(cnt);
                 }
@@ -118,10 +134,11 @@ pub fn AuthModal() -> Element {
                     && crate::playlist_sync::sync_playlists_with_cloud(
                         &yt,
                         &store,
-                        yt.has_web_auth(),
+                        false,
                     )
                     .await
                     .is_ok()
+                    && yt.auth_generation() == expected_gen
                 {
                     nav_sync.bump_playlists();
                 }
@@ -137,14 +154,16 @@ pub fn AuthModal() -> Element {
 }
 
 #[component]
-fn AuthModalDialog(on_success: EventHandler<()>) -> Element {
+fn AuthModalDialog(on_success: EventHandler<Option<AuthSession>>) -> Element {
     let _ctx = use_context::<AppContext>();
     let mut auth = use_context::<AuthState>();
     let nav = use_context::<NavState>();
     let ui_lang = nav.settings.read().ui_language.clone();
+    let signed_in = (auth.signed_in)();
+    let add_mode = matches!((auth.auth_modal_mode)(), AuthModalMode::AddAccount) || !signed_in;
     let has_web = (auth.has_web)();
     let has_tv = (auth.has_tv)();
-    let mut tab = use_signal(|| default_tab(has_web, has_tv));
+    let mut tab = use_signal(|| default_tab(add_mode, has_web, has_tv));
     let mut busy = use_signal(|| false);
     let mut error = use_signal(|| None::<String>);
     let mut modal_epoch = use_signal(|| 0u64);
@@ -162,6 +181,7 @@ fn AuthModalDialog(on_success: EventHandler<()>) -> Element {
             let next_ep = *modal_epoch.peek() + 1;
             modal_epoch.set(next_ep);
             busy.set(false);
+            auth.auth_modal_mode.set(AuthModalMode::AddAccount);
             auth.show_auth_modal.set(false);
         }
     };
@@ -181,7 +201,7 @@ fn AuthModalDialog(on_success: EventHandler<()>) -> Element {
                 tab.set(AuthTab::Browser);
             },
             {crate::i18n::tr(&ui_lang, "Browser")}
-            if has_web {
+            if !add_mode && has_web {
                 IconCheck { size: 13 }
             }
         }
@@ -196,6 +216,7 @@ fn AuthModalDialog(on_success: EventHandler<()>) -> Element {
                 busy,
                 error,
                 modal_epoch,
+                add_mode,
                 cancel_registry: cancel_registry.clone(),
                 on_success,
             }
@@ -205,6 +226,7 @@ fn AuthModalDialog(on_success: EventHandler<()>) -> Element {
                 busy,
                 error,
                 modal_epoch,
+                add_mode,
                 cancel_registry: cancel_registry.clone(),
                 on_success,
             }
@@ -214,10 +236,17 @@ fn AuthModalDialog(on_success: EventHandler<()>) -> Element {
                 busy,
                 error,
                 modal_epoch,
+                add_mode,
                 cancel_registry: cancel_registry.clone(),
                 on_success,
             }
         },
+    };
+
+    let heading = if add_mode && signed_in {
+        crate::i18n::tr(&ui_lang, "Add account")
+    } else {
+        crate::i18n::tr(&ui_lang, "Sign in to YouTube")
     };
 
     rsx! {
@@ -232,7 +261,7 @@ fn AuthModalDialog(on_success: EventHandler<()>) -> Element {
                 class: "modal-dialog",
                 onclick: move |e: MouseEvent| e.stop_propagation(),
                 div { class: "modal-header",
-                    h2 { style: "font-size: 18px; font-weight: 700;", {crate::i18n::tr(&ui_lang, "Sign in to YouTube")} }
+                    h2 { style: "font-size: 18px; font-weight: 700;", "{heading}" }
                     button {
                         class: "icon-btn",
                         r#type: "button",
@@ -255,7 +284,7 @@ fn AuthModalDialog(on_success: EventHandler<()>) -> Element {
                             tab.set(AuthTab::TvCode);
                         },
                         {crate::i18n::tr(&ui_lang, "TV Code")}
-                        if has_tv {
+                        if !add_mode && has_tv {
                             IconCheck { size: 13 }
                         }
                     }
@@ -269,7 +298,7 @@ fn AuthModalDialog(on_success: EventHandler<()>) -> Element {
                             tab.set(AuthTab::Cookies);
                         },
                         {crate::i18n::tr(&ui_lang, "Cookies")}
-                        if has_web {
+                        if !add_mode && has_web {
                             IconCheck { size: 13 }
                         }
                     }
@@ -295,8 +324,9 @@ fn BrowserAuthTab(
     mut busy: Signal<bool>,
     mut error: Signal<Option<String>>,
     modal_epoch: Signal<u64>,
+    add_mode: bool,
     cancel_registry: CancelRegistry,
-    on_success: EventHandler<()>,
+    on_success: EventHandler<Option<AuthSession>>,
 ) -> Element {
     let ctx = use_context::<AppContext>();
     let nav = use_context::<NavState>();
@@ -361,17 +391,29 @@ fn BrowserAuthTab(
                                     busy.set(true);
                                     error.set(None);
                                     let epoch = *modal_epoch.peek();
-                                    let yt = yt.clone();
-                                    let profile_dir = persistent_browser_profile_dir(store.data_dir());
+                                    let target_yt = if add_mode {
+                                        yt.detached_client()
+                                    } else {
+                                        yt.clone()
+                                    };
+                                    let profile_dir = ephemeral_browser_profile_dir(store.data_dir());
                                     spawn(async move {
-                                        let res = yt.browser_sign_in(profile_dir, Arc::clone(&flag)).await;
+                                        let res = target_yt.browser_sign_in(profile_dir.clone(), Arc::clone(&flag)).await;
+                                        let _ = std::fs::remove_dir_all(&profile_dir);
                                         if *modal_epoch.peek() != epoch || flag.load(Ordering::SeqCst) {
                                             return;
                                         }
                                         busy.set(false);
                                         local_cancel.set(None);
                                         match res {
-                                            Ok(_) => on_success.call(()),
+                                            Ok(_) => {
+                                                let next = if add_mode {
+                                                    Some(target_yt.auth_session())
+                                                } else {
+                                                    None
+                                                };
+                                                on_success.call(next);
+                                            }
                                             Err(e) => error.set(Some(e.to_string())),
                                         }
                                     });
@@ -452,14 +494,28 @@ fn BrowserAuthTab(
                                         }
                                         match cookie_res {
                                             Ok(cookie_header) => {
-                                                let res = yt.connect_web_cookie_header_with_cancel(&cookie_header, Some(&flag)).await;
+                                                let target_yt = if add_mode {
+                                                    yt.detached_client()
+                                                } else {
+                                                    yt.clone()
+                                                };
+                                                let res = target_yt
+                                                    .connect_web_cookie_header_with_cancel(&cookie_header, Some(&flag))
+                                                    .await;
                                                 if *modal_epoch.peek() != epoch || flag.load(Ordering::SeqCst) {
                                                     return;
                                                 }
                                                 busy.set(false);
                                                 local_cancel.set(None);
                                                 match res {
-                                                    Ok(_) => on_success.call(()),
+                                                    Ok(_) => {
+                                                        let next = if add_mode {
+                                                            Some(target_yt.auth_session())
+                                                        } else {
+                                                            None
+                                                        };
+                                                        on_success.call(next);
+                                                    }
                                                     Err(e) => error.set(Some(e.to_string())),
                                                 }
                                             }
@@ -488,8 +544,9 @@ fn TvCodeAuthTab(
     mut busy: Signal<bool>,
     mut error: Signal<Option<String>>,
     modal_epoch: Signal<u64>,
+    add_mode: bool,
     cancel_registry: CancelRegistry,
-    on_success: EventHandler<()>,
+    on_success: EventHandler<Option<AuthSession>>,
 ) -> Element {
     let ctx = use_context::<AppContext>();
     let auth = use_context::<AuthState>();
@@ -536,10 +593,14 @@ fn TvCodeAuthTab(
             status_text.set(None);
             copied.set(false);
 
-            let yt = yt.clone();
+            let target_yt = if add_mode {
+                yt.detached_client()
+            } else {
+                yt.clone()
+            };
             let lang_async = lang_wait.clone();
             spawn(async move {
-                match yt.start_tv_device_auth().await {
+                match target_yt.start_tv_device_auth().await {
                     Ok(dc) => {
                         if *tv_epoch.peek() != next_tv_ep
                             || *modal_epoch.peek() != cur_modal_ep
@@ -572,7 +633,7 @@ fn TvCodeAuthTab(
                                 busy.set(false);
                                 break;
                             }
-                            match yt.poll_tv_device_auth_with_cancel(&dc, Some(&flag)).await {
+                            match target_yt.poll_tv_device_auth_with_cancel(&dc, Some(&flag)).await {
                                 Ok(DevicePollResult::Pending) => {}
                                 Ok(DevicePollResult::SlowDown) => {
                                     wait_secs = wait_secs.saturating_add(2);
@@ -583,7 +644,12 @@ fn TvCodeAuthTab(
                                         && !flag.load(Ordering::SeqCst)
                                     {
                                         busy.set(false);
-                                        on_success.call(());
+                                        let next = if add_mode {
+                                            Some(target_yt.auth_session())
+                                        } else {
+                                            None
+                                        };
+                                        on_success.call(next);
                                     }
                                     break;
                                 }
@@ -734,8 +800,9 @@ fn CookiesAuthTab(
     mut busy: Signal<bool>,
     mut error: Signal<Option<String>>,
     modal_epoch: Signal<u64>,
+    add_mode: bool,
     cancel_registry: CancelRegistry,
-    on_success: EventHandler<()>,
+    on_success: EventHandler<Option<AuthSession>>,
 ) -> Element {
     let ctx = use_context::<AppContext>();
     let nav = use_context::<NavState>();
@@ -805,11 +872,21 @@ fn CookiesAuthTab(
                                     return;
                                 }
                                 if let Some(text) = text_opt {
-                                    match yt.connect_web_cookies_txt_with_cancel(&text, Some(&flag)).await {
+                                    let target_yt = if add_mode {
+                                        yt.detached_client()
+                                    } else {
+                                        yt.clone()
+                                    };
+                                    match target_yt.connect_web_cookies_txt_with_cancel(&text, Some(&flag)).await {
                                         Ok(_) => {
                                             if *modal_epoch.peek() == epoch && !flag.load(Ordering::SeqCst) {
                                                 busy.set(false);
-                                                on_success.call(());
+                                                let next = if add_mode {
+                                                    Some(target_yt.auth_session())
+                                                } else {
+                                                    None
+                                                };
+                                                on_success.call(next);
                                             }
                                         }
                                         Err(e) => {
@@ -863,16 +940,27 @@ fn CookiesAuthTab(
                             registry.register(Arc::clone(&flag));
                             busy.set(true);
                             error.set(None);
-                            let yt = yt.clone();
+                            let target_yt = if add_mode {
+                                yt.detached_client()
+                            } else {
+                                yt.clone()
+                            };
                             let epoch = *modal_epoch.peek();
                             spawn(async move {
-                                let res = yt.connect_web_cookie_header_with_cancel(&raw, Some(&flag)).await;
+                                let res = target_yt.connect_web_cookie_header_with_cancel(&raw, Some(&flag)).await;
                                 if *modal_epoch.peek() != epoch || flag.load(Ordering::SeqCst) {
                                     return;
                                 }
                                 busy.set(false);
                                 match res {
-                                    Ok(_) => on_success.call(()),
+                                    Ok(_) => {
+                                        let next = if add_mode {
+                                            Some(target_yt.auth_session())
+                                        } else {
+                                            None
+                                        };
+                                        on_success.call(next);
+                                    }
                                     Err(e) => error.set(Some(e.to_string())),
                                 }
                             });
