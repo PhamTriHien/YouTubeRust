@@ -527,7 +527,9 @@ pub fn SubscriptionsPage() -> Element {
             }
         }
 
-        if cur_source == "manage" {
+        {
+            let tab_panel_body = rsx! {
+                if cur_source == "manage" {
             crate::ui::pages::subs_manager::SubscriptionsManager {}
         } else {
         div { class: "subs-strip",
@@ -702,6 +704,17 @@ pub fn SubscriptionsPage() -> Element {
                 }
             }
         }
+        }
+            };
+            rsx! {
+                for (tk, body) in std::iter::once((cur_source, tab_panel_body)) {
+                    div {
+                        key: "{tk}",
+                        class: "tab-panel-enter",
+                        {body}
+                    }
+                }
+            }
         }
     }
 }

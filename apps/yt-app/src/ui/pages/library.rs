@@ -410,7 +410,9 @@ pub fn LibraryPage(initial_tab: String) -> Element {
             }
         }
 
-        if active_tab() == "history" {
+        {
+            let tab_panel_body = rsx! {
+                if active_tab() == "history" {
             if !settings.history_enabled {
                 div {
                     class: "status-box",
@@ -1289,6 +1291,17 @@ pub fn LibraryPage(initial_tab: String) -> Element {
                                 }
                             }
                         }
+                    }
+                }
+            }
+        }
+            };
+            rsx! {
+                for (tk, body) in std::iter::once((active_tab(), tab_panel_body)) {
+                    div {
+                        key: "{tk}",
+                        class: "tab-panel-enter",
+                        {body}
                     }
                 }
             }

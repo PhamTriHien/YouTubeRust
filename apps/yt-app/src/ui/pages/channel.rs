@@ -380,6 +380,7 @@ pub fn ChannelPage(channel_id: String) -> Element {
     let cur_sort_title = active_sort_title();
     let ch_info_for_sort = ch.info.clone();
     let channel_url = format!("https://www.youtube.com/channel/{}", ch.info.id);
+    let tab_panel_key = format!("{cur_params:?}-{cur_search:?}");
 
     rsx! {
         if let Some(banner) = &ch.banner {
@@ -867,7 +868,9 @@ pub fn ChannelPage(channel_id: String) -> Element {
         } else if loading() {
             div { class: "status-box", {crate::i18n::tr(&ui_lang, "Loading...")} }
         } else {
-            if !has_visible {
+            {
+                let tab_panel_body = rsx! {
+                    if !has_visible {
                 if !raw_items.is_empty() && settings.hide_shorts && !is_shorts_tab {
                     div { class: "status-box",
                         {crate::i18n::tr(&ui_lang, "All loaded items are Shorts (hidden by your Hide Shorts setting).")}
@@ -1084,6 +1087,17 @@ pub fn ChannelPage(channel_id: String) -> Element {
                             {crate::i18n::tr(&ui_lang, "Retry")}
                         } else {
                             {crate::i18n::tr(&ui_lang, "Load more")}
+                        }
+                    }
+                }
+            }
+                };
+                rsx! {
+                    for (tk, body) in std::iter::once((tab_panel_key, tab_panel_body)) {
+                        div {
+                            key: "{tk}",
+                            class: "tab-panel-enter",
+                            {body}
                         }
                     }
                 }

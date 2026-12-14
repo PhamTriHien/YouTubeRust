@@ -34,95 +34,68 @@ pub fn RouteView() -> Element {
         );
     });
 
-    match current {
-        Route::Home => rsx! { home::HomePage {} },
-        Route::Shorts { video_id } => {
-            let route_key = format!("shorts-{video_id:?}");
-            rsx! {
-                for k in std::iter::once(route_key) {
-                    shorts::ShortsPage {
-                        key: "{k}",
-                        initial_id: video_id.clone(),
-                    }
-                }
-            }
-        }
-        Route::Search { query, filter } => {
-            let route_key = format!("search-{query}");
-            rsx! {
-                for k in std::iter::once(route_key) {
-                    search::SearchPage {
-                        key: "{k}",
-                        query: query.clone(),
-                        initial_filter: filter,
-                    }
-                }
-            }
-        }
+    let page_class = if matches!(current, Route::Watch { .. } | Route::Shorts { .. }) {
+        "route-view route-view-fade"
+    } else {
+        "route-view route-view-enter"
+    };
+
+    let (page_key, page_el) = match current {
+        Route::Home => ("home".to_string(), rsx! { home::HomePage {} }),
+        Route::Shorts { video_id } => (
+            format!("shorts-{video_id:?}"),
+            rsx! { shorts::ShortsPage { initial_id: video_id } },
+        ),
+        Route::Search { query, filter } => (
+            format!("search-{query}"),
+            rsx! { search::SearchPage { query, initial_filter: filter } },
+        ),
         Route::Watch {
             video_id,
             playlist_id,
             start_secs,
-        } => {
-            let route_key = format!("watch-{video_id}-{playlist_id:?}");
+        } => (
+            format!("watch-{video_id}-{playlist_id:?}"),
             rsx! {
-                for k in std::iter::once(route_key) {
-                    watch::WatchPage {
-                        key: "{k}",
-                        video_id: video_id.clone(),
-                        playlist_id: playlist_id.clone(),
-                        start_secs,
-                    }
+                watch::WatchPage {
+                    video_id,
+                    playlist_id,
+                    start_secs,
                 }
+            },
+        ),
+        Route::Channel { channel_id } => (
+            format!("chan-{channel_id}"),
+            rsx! { channel::ChannelPage { channel_id } },
+        ),
+        Route::Playlist { playlist_id } => (
+            format!("pl-{playlist_id}"),
+            rsx! { playlist::PlaylistPage { playlist_id } },
+        ),
+        Route::Subscriptions => (
+            "subscriptions".to_string(),
+            rsx! { subscriptions::SubscriptionsPage {} },
+        ),
+        Route::Library { tab } => (
+            format!("lib-{tab}"),
+            rsx! { library::LibraryPage { initial_tab: tab } },
+        ),
+        Route::Downloads => ("downloads".to_string(), rsx! { downloads::DownloadsPage {} }),
+        Route::Studio { tab } => (
+            format!("studio-{tab}"),
+            rsx! { studio::StudioPage { initial_tab: tab } },
+        ),
+        Route::Settings => ("settings".to_string(), rsx! { settings::SettingsPage {} }),
+    };
+
+    rsx! {
+        for (k, el) in std::iter::once((page_key, page_el)) {
+            div {
+                key: "{k}",
+                class: "{page_class}",
+                {el}
             }
         }
-        Route::Channel { channel_id } => {
-            let route_key = format!("chan-{channel_id}");
-            rsx! {
-                for k in std::iter::once(route_key) {
-                    channel::ChannelPage {
-                        key: "{k}",
-                        channel_id: channel_id.clone(),
-                    }
-                }
-            }
-        }
-        Route::Playlist { playlist_id } => {
-            let route_key = format!("pl-{playlist_id}");
-            rsx! {
-                for k in std::iter::once(route_key) {
-                    playlist::PlaylistPage {
-                        key: "{k}",
-                        playlist_id: playlist_id.clone(),
-                    }
-                }
-            }
-        }
-        Route::Subscriptions => rsx! { subscriptions::SubscriptionsPage {} },
-        Route::Library { tab } => {
-            let route_key = format!("lib-{tab}");
-            rsx! {
-                for k in std::iter::once(route_key) {
-                    library::LibraryPage {
-                        key: "{k}",
-                        initial_tab: tab.clone(),
-                    }
-                }
-            }
-        }
-        Route::Downloads => rsx! { downloads::DownloadsPage {} },
-        Route::Studio { tab } => {
-            let route_key = format!("studio-{tab}");
-            rsx! {
-                for k in std::iter::once(route_key) {
-                    studio::StudioPage {
-                        key: "{k}",
-                        initial_tab: tab.clone(),
-                    }
-                }
-            }
-        }
-        Route::Settings => rsx! { settings::SettingsPage {} },
     }
 }
 

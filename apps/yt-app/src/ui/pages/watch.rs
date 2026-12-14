@@ -214,7 +214,7 @@ fn TranscriptSidebarPanel(
         last_scrolled_cue.set(active_cue_idx);
         if active_cue_idx.is_some() {
             let _ = document::eval(
-                "requestAnimationFrame(() => { const box = document.querySelector('.transcript-cues'); const el = box && box.querySelector('.transcript-cue.active'); if (box && el) { const br = box.getBoundingClientRect(); const er = el.getBoundingClientRect(); const top = box.scrollTop + (er.top - br.top) - (box.clientHeight - el.offsetHeight) / 2; box.scrollTo({ top: Math.max(0, top), behavior: 'smooth' }); } });",
+                "requestAnimationFrame(() => { const box = document.querySelector('.transcript-cues'); const el = box && box.querySelector('.transcript-cue.active'); if (box && el) { const br = box.getBoundingClientRect(); const er = el.getBoundingClientRect(); const top = box.scrollTop + (er.top - br.top) - (box.clientHeight - el.offsetHeight) / 2; const behavior = (window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches) ? 'auto' : 'smooth'; box.scrollTo({ top: Math.max(0, top), behavior }); } });",
             );
         }
     }
@@ -2246,7 +2246,9 @@ pub fn WatchPage(
                 }
             }
 
-            if effective_side_tab == "chat" && has_live_chat {
+            {
+                let side_tab_body = rsx! {
+                    if effective_side_tab == "chat" && has_live_chat {
                 div { class: "chat-panel",
                     div { class: "chat-header",
                         span { style: "font-weight: 700;", {tr(&ui_lang, "Live Chat")} }
@@ -2693,6 +2695,17 @@ pub fn WatchPage(
                         div { id: "yt-inf-watch-related", class: "infinite-sentinel" }
                     }
                 }
+                    }
+                };
+                rsx! {
+                    for (tk, body) in std::iter::once((effective_side_tab, side_tab_body)) {
+                        div {
+                            key: "{tk}",
+                            class: "tab-panel-enter",
+                            {body}
+                        }
+                    }
+                }
             }
         }
     };
@@ -2723,67 +2736,43 @@ pub fn WatchPage(
         && !poster_url.contains('\'')
         && !poster_url.contains('"');
 
-    if theater {
-        rsx! {
-            div {
-                class: "watch-layout theater-mode",
-                tabindex: "-1",
-                onkeydown: move |e: KeyboardEvent| {
-                    if e.key() == Key::Escape {
-                        show_download_menu.set(false);
-                        show_playlist_menu.set(false);
-                        show_share_menu.set(false);
-                        show_notif_menu.set(false);
-                    }
-                },
-                div { class: "watch-theater-slot",
-                    div { class: "watch-player-wrap",
-                        if show_ambient {
-                            div {
-                                class: "ambient-glow",
-                                style: "background-image: url('{poster_url}');",
-                            }
-                        }
-                        div { id: "yt-watch-player-slot", class: "player-slot slot-theater",
-                            {mini_banner}
-                        }
-                    }
-                }
-                div { class: "watch-main-grid",
-                    div { {meta_panel} }
-                    {sidebar_panel}
-                }
-            }
-        }
+    let layout_class = if theater {
+        "watch-layout theater-mode"
     } else {
-        rsx! {
-            div {
-                class: "watch-layout",
-                tabindex: "-1",
-                onkeydown: move |e: KeyboardEvent| {
-                    if e.key() == Key::Escape {
-                        show_download_menu.set(false);
-                        show_playlist_menu.set(false);
-                        show_share_menu.set(false);
-                        show_notif_menu.set(false);
-                    }
-                },
-                div {
-                    div { class: "watch-player-wrap",
-                        if show_ambient {
-                            div {
-                                class: "ambient-glow",
-                                style: "background-image: url('{poster_url}');",
-                            }
-                        }
-                        div { id: "yt-watch-player-slot", class: "player-slot",
-                            {mini_banner}
-                        }
-                    }
-                    {meta_panel}
+        "watch-layout"
+    };
+    let slot_class = if theater {
+        "player-slot slot-theater"
+    } else {
+        "player-slot"
+    };
+    rsx! {
+        div {
+            class: "{layout_class}",
+            tabindex: "-1",
+            onkeydown: move |e: KeyboardEvent| {
+                if e.key() == Key::Escape {
+                    show_download_menu.set(false);
+                    show_playlist_menu.set(false);
+                    show_share_menu.set(false);
+                    show_notif_menu.set(false);
                 }
-                {sidebar_panel}
+            },
+            div { class: "watch-player-wrap",
+                if show_ambient {
+                    div {
+                        class: "ambient-glow",
+                        style: "background-image: url('{poster_url}');",
+                    }
+                }
+                div { id: "yt-watch-player-slot", class: "{slot_class}",
+                    {mini_banner}
+                }
             }
+            div { class: "watch-meta-col",
+                {meta_panel}
+            }
+            {sidebar_panel}
         }
     }
 }

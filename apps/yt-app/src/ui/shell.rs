@@ -1741,7 +1741,6 @@ pub fn Sidebar() -> Element {
                             button {
                                 key: "{cid}",
                                 class: if is_active { "sidebar-sub-item active" } else { "sidebar-sub-item" },
-                                style: if is_active { "background: var(--btn-bg); font-weight: 600;" } else { "" },
                                 title: "{sub.name}",
                                 onclick: move |_| nav.navigate(Route::Channel { channel_id: cid_click.clone() }),
                                 if let Some(av) = &sub.avatar {

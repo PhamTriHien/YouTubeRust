@@ -141,16 +141,35 @@ pub fn AuthModal() -> Element {
         }
     };
 
-    if !(auth.show_auth_modal)() {
+    let mut mounted = use_signal(|| *(auth.show_auth_modal.peek()));
+    let mut close_seq = use_signal(|| 0u64);
+
+    use_effect(move || {
+        let open = (auth.show_auth_modal)();
+        let next_seq = *close_seq.peek() + 1;
+        close_seq.set(next_seq);
+        if open {
+            mounted.set(true);
+        } else if *mounted.peek() {
+            spawn(async move {
+                tokio::time::sleep(Duration::from_millis(165)).await;
+                if *close_seq.peek() == next_seq && !*auth.show_auth_modal.peek() {
+                    mounted.set(false);
+                }
+            });
+        }
+    });
+
+    let open = (auth.show_auth_modal)();
+    if !mounted() && !open {
         return rsx! {};
     }
 
-    rsx! { AuthModalDialog { on_success } }
+    rsx! { AuthModalDialog { on_success, closing: !open } }
 }
 
 #[component]
-fn AuthModalDialog(on_success: EventHandler<Option<AuthSession>>) -> Element {
-    let _ctx = use_context::<AppContext>();
+fn AuthModalDialog(on_success: EventHandler<Option<AuthSession>>, closing: bool) -> Element {
     let mut auth = use_context::<AuthState>();
     let nav = use_context::<NavState>();
     let ui_lang = nav.settings.read().ui_language.clone();
@@ -165,9 +184,14 @@ fn AuthModalDialog(on_success: EventHandler<Option<AuthSession>>) -> Element {
 
     let cancel_registry = use_hook(CancelRegistry::new);
     #[cfg(feature = "desktop")]
-    use_hook(|| {
-        cleanup_stale_browser_profiles(_ctx.store.data_dir());
-    });
+    {
+        let ctx = use_context::<AppContext>();
+        use_hook(|| {
+            let data_dir = ctx.store.data_dir().to_path_buf();
+            ctx.rt
+                .spawn_blocking(move || cleanup_stale_browser_profiles(&data_dir));
+        });
+    }
 
     let close_modal = {
         let registry = cancel_registry.clone();
@@ -238,6 +262,13 @@ fn AuthModalDialog(on_success: EventHandler<Option<AuthSession>>) -> Element {
         },
     };
 
+    let tab_key = match tab() {
+        #[cfg(any(feature = "desktop", target_os = "android"))]
+        AuthTab::Browser => "browser",
+        AuthTab::TvCode => "tv",
+        AuthTab::Cookies => "cookies",
+    };
+
     let heading = if add_mode && signed_in {
         crate::i18n::tr(&ui_lang, "Add account")
     } else {
@@ -246,9 +277,9 @@ fn AuthModalDialog(on_success: EventHandler<Option<AuthSession>>) -> Element {
 
     rsx! {
         div {
-            class: "modal-backdrop",
+            class: if closing { "modal-backdrop is-closing" } else { "modal-backdrop" },
             onclick: move |_| {
-                if !*busy.peek() {
+                if !closing && !*busy.peek() {
                     close_backdrop();
                 }
             },
@@ -307,7 +338,13 @@ fn AuthModalDialog(on_success: EventHandler<Option<AuthSession>>) -> Element {
                     }
                 }
 
-                {tab_body}
+                for (tk, body) in std::iter::once((tab_key, tab_body)) {
+                    div {
+                        key: "{tk}",
+                        class: "tab-panel-enter",
+                        {body}
+                    }
+                }
             }
         }
     }

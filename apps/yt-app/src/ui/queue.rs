@@ -11,14 +11,34 @@ use yt_core::PlaylistPrivacy;
 #[component]
 pub fn QueueDrawer() -> Element {
     let player = use_context::<PlayerState>();
-    if !(player.show_queue)() {
+    let mut mounted = use_signal(|| *(player.show_queue.peek()));
+    let mut close_seq = use_signal(|| 0u64);
+
+    use_effect(move || {
+        let open = (player.show_queue)();
+        let next_seq = *close_seq.peek() + 1;
+        close_seq.set(next_seq);
+        if open {
+            mounted.set(true);
+        } else if *mounted.peek() {
+            spawn(async move {
+                tokio::time::sleep(Duration::from_millis(165)).await;
+                if *close_seq.peek() == next_seq && !*player.show_queue.peek() {
+                    mounted.set(false);
+                }
+            });
+        }
+    });
+
+    let open = (player.show_queue)();
+    if !mounted() && !open {
         return rsx! {};
     }
-    rsx! { QueueDrawerPanel {} }
+    rsx! { QueueDrawerPanel { closing: !open } }
 }
 
 #[component]
-fn QueueDrawerPanel() -> Element {
+fn QueueDrawerPanel(closing: bool) -> Element {
     let ctx = use_context::<AppContext>();
     let mut auth = use_context::<AuthState>();
     let mut player = use_context::<PlayerState>();
@@ -49,8 +69,12 @@ fn QueueDrawerPanel() -> Element {
 
     rsx! {
         div {
-            class: "queue-backdrop",
-            onclick: move |_| player.show_queue.set(false),
+            class: if closing { "queue-backdrop is-closing" } else { "queue-backdrop" },
+            onclick: move |_| {
+                if !closing {
+                    player.show_queue.set(false);
+                }
+            },
             aside {
                 class: "queue-drawer",
                 onclick: move |e: MouseEvent| e.stop_propagation(),

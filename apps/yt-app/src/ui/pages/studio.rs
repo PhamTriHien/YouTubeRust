@@ -873,49 +873,55 @@ pub fn StudioPage(initial_tab: String) -> Element {
             }
         }
 
-        match cur_tab {
-            "upload" => rsx! {
-                UploadTab {
-                    active_tab,
-                    upload_jobs,
-                    categories,
-                    studio_banner,
-                    staged_tracker: staged_tracker.clone(),
-                    oauth_cancel_slot: ArcProp(Arc::clone(&oauth_cancel_slot)),
-                    alive: ArcProp(Arc::clone(&alive)),
+        for tk in std::iter::once(cur_tab) {
+            div {
+                key: "{tk}",
+                class: "tab-panel-enter",
+                match cur_tab {
+                    "upload" => rsx! {
+                        UploadTab {
+                            active_tab,
+                            upload_jobs,
+                            categories,
+                            studio_banner,
+                            staged_tracker: staged_tracker.clone(),
+                            oauth_cancel_slot: ArcProp(Arc::clone(&oauth_cancel_slot)),
+                            alive: ArcProp(Arc::clone(&alive)),
+                        }
+                    },
+                    "queue" => rsx! {
+                        QueueTab {
+                            active_tab,
+                            upload_jobs,
+                            categories,
+                            videos,
+                            edit_modal,
+                            staged_tracker: staged_tracker.clone(),
+                            studio_banner,
+                            alive: ArcProp(Arc::clone(&alive)),
+                        }
+                    },
+                    _ => rsx! {
+                        VideosTab {
+                            active_tab,
+                            videos,
+                            videos_next_token,
+                            videos_loading,
+                            videos_loading_more,
+                            videos_err,
+                            videos_more_err,
+                            videos_reload_tick,
+                            videos_load_seq,
+                            confirm_delete_id,
+                            categories,
+                            edit_modal,
+                            staged_tracker: staged_tracker.clone(),
+                            studio_banner,
+                            alive: ArcProp(Arc::clone(&alive)),
+                        }
+                    },
                 }
-            },
-            "queue" => rsx! {
-                QueueTab {
-                    active_tab,
-                    upload_jobs,
-                    categories,
-                    videos,
-                    edit_modal,
-                    staged_tracker: staged_tracker.clone(),
-                    studio_banner,
-                    alive: ArcProp(Arc::clone(&alive)),
-                }
-            },
-            _ => rsx! {
-                VideosTab {
-                    active_tab,
-                    videos,
-                    videos_next_token,
-                    videos_loading,
-                    videos_loading_more,
-                    videos_err,
-                    videos_more_err,
-                    videos_reload_tick,
-                    videos_load_seq,
-                    confirm_delete_id,
-                    categories,
-                    edit_modal,
-                    staged_tracker: staged_tracker.clone(),
-                    studio_banner,
-                    alive: ArcProp(Arc::clone(&alive)),
-                }
-            },
+            }
         }
 
         if (edit_modal.open)() {

@@ -380,7 +380,7 @@ pub fn App() -> Element {
     use_context_provider(|| player);
 
     #[cfg(all(feature = "desktop", target_os = "windows"))]
-    let mut native_glass = use_signal(|| {
+    let native_glass = use_signal(|| {
         use dioxus_desktop::tao::platform::windows::WindowExtWindows;
         let win = dioxus_desktop::window();
         win_glass::apply_acrylic(win.window.hwnd(), initial_is_light)
@@ -575,60 +575,68 @@ pub fn App() -> Element {
         });
 
         let store_win = ctx.store.clone();
+        let rt_win = ctx.rt.clone();
+        type WinPersistSnap = (bool, Option<(u32, u32)>, Option<(i32, i32)>);
+        let win_persist_pending: Arc<std::sync::Mutex<Option<WinPersistSnap>>> =
+            Arc::new(std::sync::Mutex::new(None));
+        let win_persist_gen = Arc::new(std::sync::atomic::AtomicU64::new(0));
         dioxus_desktop::use_wry_event_handler(move |ev, _| {
             use dioxus_desktop::tao::event::{Event, WindowEvent};
-            if let Event::WindowEvent {
-                event:
-                    WindowEvent::Resized(_) | WindowEvent::Moved(_) | WindowEvent::CloseRequested,
-                ..
-            } = ev
-            {
-                if *player.is_fullscreen.peek() || *player.pip_window.peek() {
+            use std::sync::atomic::Ordering;
+            let Event::WindowEvent { event, .. } = ev else {
+                return;
+            };
+            let is_close = matches!(event, WindowEvent::CloseRequested);
+            if !is_close && !matches!(event, WindowEvent::Resized(_) | WindowEvent::Moved(_)) {
+                return;
+            }
+            if *player.is_fullscreen.peek() || *player.pip_window.peek() {
+                return;
+            }
+            let win = dioxus_desktop::window();
+            let maximized = win.is_maximized();
+            let factor = win.scale_factor().max(1.0);
+            let log = win.inner_size().to_logical::<f64>(factor);
+            let pos = win.outer_position().ok();
+            let dims = if !maximized && log.width >= 640.0 && log.height >= 480.0 {
+                Some((log.width.round() as u32, log.height.round() as u32))
+            } else {
+                None
+            };
+            let xy = if !maximized {
+                pos.map(|p| (p.x, p.y))
+            } else {
+                None
+            };
+            if is_close {
+                win_persist_gen.fetch_add(1, Ordering::SeqCst);
+                if let Ok(mut pending) = win_persist_pending.lock() {
+                    *pending = None;
+                }
+                persist_window_geometry(&store_win, maximized, dims, xy);
+                return;
+            }
+            if let Ok(mut pending) = win_persist_pending.lock() {
+                *pending = Some((maximized, dims, xy));
+            }
+            let my_gen = win_persist_gen.fetch_add(1, Ordering::SeqCst) + 1;
+            let pending = Arc::clone(&win_persist_pending);
+            let gen_ctr = Arc::clone(&win_persist_gen);
+            let store_task = Arc::clone(&store_win);
+            rt_win.spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                if gen_ctr.load(Ordering::SeqCst) != my_gen {
                     return;
                 }
-                let win = dioxus_desktop::window();
-                let maximized = win.is_maximized();
-                let factor = win.scale_factor().max(1.0);
-                let log = win.inner_size().to_logical::<f64>(factor);
-                let pos = win.outer_position().ok();
-                let _ = store_win.update_settings(|st| {
-                    st.window_maximized = maximized;
-                    if !maximized && log.width >= 640.0 && log.height >= 480.0 {
-                        st.window_width = log.width.round() as u32;
-                        st.window_height = log.height.round() as u32;
-                    }
-                    if let Some(p) = pos && !maximized {
-                        st.window_x = Some(p.x);
-                        st.window_y = Some(p.y);
-                    }
-                });
-            }
-        });
-
-        let settings_snap = nav.settings.read().clone();
-        let is_light_eff = settings_snap.theme == "light";
-        let min_tray = settings_snap.minimize_to_tray;
-        use_effect(use_reactive((&is_light_eff, &min_tray), move |(light, tray)| {
-            let win = dioxus_desktop::window();
-            win.set_theme(Some(if light {
-                dioxus_desktop::tao::window::Theme::Light
-            } else {
-                dioxus_desktop::tao::window::Theme::Dark
-            }));
-            win.set_close_behavior(if tray {
-                dioxus_desktop::WindowCloseBehaviour::WindowHides
-            } else {
-                dioxus_desktop::WindowCloseBehaviour::WindowCloses
-            });
-            #[cfg(target_os = "windows")]
-            {
-                use dioxus_desktop::tao::platform::windows::WindowExtWindows;
-                let applied = win_glass::apply_acrylic(win.window.hwnd(), light);
-                if *native_glass.peek() != applied {
-                    native_glass.set(applied);
+                let snap = pending.lock().ok().and_then(|mut guard| guard.take());
+                if let Some((max, dims, xy)) = snap {
+                    let _ = tokio::task::spawn_blocking(move || {
+                        persist_window_geometry(&store_task, max, dims, xy);
+                    })
+                    .await;
                 }
-            }
-        }));
+            });
+        });
 
         let ctx_zoom = ctx.clone();
         use_hook(move || {
@@ -672,6 +680,74 @@ pub fn App() -> Element {
                 }
             });
         });
+    }
+
+    rsx! {
+        StaticAppAssets { hls_js_url }
+        AppShell { native_glass }
+    }
+}
+
+#[cfg(feature = "desktop")]
+fn persist_window_geometry(
+    store: &Store,
+    maximized: bool,
+    dims: Option<(u32, u32)>,
+    xy: Option<(i32, i32)>,
+) {
+    let _ = store.update_settings(|st| {
+        st.window_maximized = maximized;
+        if let Some((w, h)) = dims {
+            st.window_width = w;
+            st.window_height = h;
+        }
+        if let Some((x, y)) = xy {
+            st.window_x = Some(x);
+            st.window_y = Some(y);
+        }
+    });
+}
+
+#[component]
+fn StaticAppAssets(hls_js_url: String) -> Element {
+    rsx! {
+        style { dangerous_inner_html: "{STYLE_CSS}" }
+        script { src: "{hls_js_url}" }
+    }
+}
+
+#[component]
+fn AppShell(native_glass: Signal<bool>) -> Element {
+    let nav = use_context::<NavState>();
+    let player = use_context::<PlayerState>();
+
+    #[cfg(feature = "desktop")]
+    {
+        let settings_snap = nav.settings.read().clone();
+        let is_light_eff = settings_snap.theme == "light";
+        let min_tray = settings_snap.minimize_to_tray;
+        use_effect(use_reactive((&is_light_eff, &min_tray), move |(light, tray)| {
+            let win = dioxus_desktop::window();
+            win.set_theme(Some(if light {
+                dioxus_desktop::tao::window::Theme::Light
+            } else {
+                dioxus_desktop::tao::window::Theme::Dark
+            }));
+            win.set_close_behavior(if tray {
+                dioxus_desktop::WindowCloseBehaviour::WindowHides
+            } else {
+                dioxus_desktop::WindowCloseBehaviour::WindowCloses
+            });
+            #[cfg(target_os = "windows")]
+            {
+                use dioxus_desktop::tao::platform::windows::WindowExtWindows;
+                let mut native_glass = native_glass;
+                let applied = win_glass::apply_acrylic(win.window.hwnd(), light);
+                if *native_glass.peek() != applied {
+                    native_glass.set(applied);
+                }
+            }
+        }));
     }
 
     let ui_scale_eff = nav.settings.read().ui_scale;
@@ -724,8 +800,6 @@ pub fn App() -> Element {
     let shell_style = format!("--cap-font-size: {cap_font}%; --cap-bg-opacity: {cap_op:.2};");
 
     rsx! {
-        style { dangerous_inner_html: "{STYLE_CSS}" }
-        script { src: "{hls_js_url}" }
         div { class: "{shell_class}", style: "{shell_style}",
             ui::shell::TopBar {}
             div { class: "{body_class}",

@@ -4293,7 +4293,7 @@ pub fn PersistentPlayer() -> Element {
                             }
                         }
                         div {
-                            style: "position: relative; z-index: 2; display: inline-flex; align-items: center; gap: 8px; padding: 9px 18px; border-radius: 999px; background: rgba(12, 22, 39, 0.64); backdrop-filter: blur(14px) saturate(175%); border: 1px solid rgba(255, 255, 255, 0.26); box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.32), 0 8px 24px rgba(0, 0, 0, 0.36); color: #fff; font-weight: 600;",
+                            class: "audio-only-pill",
                             IconAudioOnly { size: 22 }
                             span { {tr(&ui_lang, "Audio only mode")} }
                         }
@@ -4363,12 +4363,10 @@ pub fn PersistentPlayer() -> Element {
                         rsx! {
                             div {
                                 class: "upnext-overlay",
-                                style: "position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; padding: 14px; background: rgba(6, 12, 22, 0.74); backdrop-filter: blur(16px) saturate(170%); -webkit-backdrop-filter: blur(16px) saturate(170%); color: #fff; z-index: 6;",
                                 onclick: move |e: MouseEvent| e.stop_propagation(),
                                 ondoubleclick: move |e: MouseEvent| e.stop_propagation(),
                                 div {
                                     class: "upnext-card",
-                                    style: "display: flex; flex-direction: column; gap: 10px; max-width: 360px; width: 100%; padding: 14px; border-radius: 16px; background: rgba(255, 255, 255, 0.08); border: 1px solid rgba(255, 255, 255, 0.22); box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45);",
                                     div {
                                         style: "font-size: 12px; font-weight: 600; opacity: 0.85;",
                                         {format!("{} · {} {}s", tr(&ui_lang, "Up next"), tr(&ui_lang, "Playing next in"), secs)}
@@ -4448,8 +4446,8 @@ pub fn PersistentPlayer() -> Element {
                         style: "display: inline-flex; align-items: center; gap: 8px;",
                         onclick: move |e: MouseEvent| e.stop_propagation(),
                         button {
+                            class: "sb-skip-btn",
                             r#type: "button",
-                            style: "background: none; border: none; color: inherit; font: inherit; cursor: pointer; padding: 0;",
                             onclick: move |_| player.request_seek(seg_end),
                             {format!("{} {cat_name}", tr(&ui_lang, "Skip"))}
                         }

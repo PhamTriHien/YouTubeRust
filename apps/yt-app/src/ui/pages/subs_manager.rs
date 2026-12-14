@@ -957,7 +957,7 @@ pub fn SubscriptionsManager() -> Element {
                                     }
                                     div { class: "sub-mgr-row-actions",
                                         button {
-                                            class: if is_protected { "btn active" } else { "btn" },
+                                            class: if is_protected { "btn btn-active" } else { "btn" },
                                             title: if is_protected { tr(&ui_lang, "Unprotect") } else { tr(&ui_lang, "Protect") },
                                             onclick: {
                                                 let store = ctx.store.clone();
