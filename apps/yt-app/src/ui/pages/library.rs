@@ -22,10 +22,10 @@ fn trigger_cloud_reload(
     remote_pl_reload.set(n);
 }
 
-fn render_cloud_signin_box(mut auth: AuthState, ui_lang: &str) -> Element {
+fn render_cloud_signin_box(mut auth: AuthState, ui_lang: &str, msg_key: &'static str) -> Element {
     rsx! {
         div { class: "status-box",
-            p { {crate::i18n::tr(ui_lang, "Sign in to sync your YouTube playlists")} }
+            p { {crate::i18n::tr(ui_lang, msg_key)} }
             button {
                 class: "btn btn-primary",
                 style: "margin-top: 10px;",
@@ -95,10 +95,7 @@ pub fn LibraryPage(initial_tab: String) -> Element {
         active_tab.set(normalize_tab(&initial_tab));
     }
 
-    let mut history_source = use_signal(|| "local");
     let mut filter_q = use_signal(String::new);
-    let mut history_limit = use_signal(|| 100usize);
-    let mut confirm_clear = use_signal(|| false);
 
     let mut new_playlist_name = use_signal(String::new);
     let mut new_pl_privacy = use_signal(|| PlaylistPrivacy::Private);
@@ -109,7 +106,6 @@ pub fn LibraryPage(initial_tab: String) -> Element {
     let mut rename_draft = use_signal(String::new);
     let mut busy_pl_id = use_signal(|| None::<String>);
 
-    let mut refresh_ver = use_signal(|| 0u64);
     let mut status_msg = use_signal(|| None::<(bool, String)>);
 
     let mut remote_hist_items = use_signal(Vec::<VideoItem>::new);
@@ -125,8 +121,6 @@ pub fn LibraryPage(initial_tab: String) -> Element {
     let mut confirm_clear_remote = use_signal(|| false);
     let mut clearing_remote = use_signal(|| false);
 
-    let mut syncing_history = use_signal(|| false);
-
     let remote_pl_reload = use_signal(|| 0u64);
     let mut last_pl_key = use_signal(|| None::<(u64, u64)>);
     let mut inf_epoch = use_signal(|| 0u64);
@@ -140,10 +134,23 @@ pub fn LibraryPage(initial_tab: String) -> Element {
     use_effect(move || {
         let signed = *auth.signed_in.read();
         let ver = *auth.version.read();
-        if !signed && *history_source.peek() == "youtube" {
-            history_source.set("local");
+        if !signed {
+            if last_hist_key.peek().is_some() {
+                last_hist_key.set(None);
+                let seq = *remote_hist_seq.peek() + 1;
+                remote_hist_seq.set(seq);
+                remote_hist_items.set(Vec::new());
+                remote_hist_cont.set(None);
+                remote_hist_search_q.set(None);
+                remote_hist_loading.set(false);
+                remote_hist_loading_more.set(false);
+                remote_hist_err.set(None);
+                remote_hist_more_err.set(None);
+                inf_triggered.set(None);
+            }
+            return;
         }
-        if active_tab() != "history" || history_source() != "youtube" || !signed {
+        if active_tab() != "history" {
             return;
         }
         let tick = *remote_hist_reload.read();
@@ -260,7 +267,6 @@ pub fn LibraryPage(initial_tab: String) -> Element {
         let enabled = nav.settings.read().infinite_scroll;
         let signed = *auth.signed_in.read();
         let tab = active_tab();
-        let hsrc = history_source();
         let is_loading = remote_hist_loading();
         let is_loading_more = remote_hist_loading_more();
         let has_err = remote_hist_more_err().is_some();
@@ -269,7 +275,6 @@ pub fn LibraryPage(initial_tab: String) -> Element {
         inf_epoch.set(next_ep);
 
         if tab != "history"
-            || hsrc != "youtube"
             || !signed
             || !enabled
             || is_loading
@@ -293,7 +298,6 @@ pub fn LibraryPage(initial_tab: String) -> Element {
             if let Ok(true) = eval.recv::<bool>().await {
                 if *inf_epoch.peek() != next_ep
                     || *active_tab.peek() != "history"
-                    || *history_source.peek() != "youtube"
                     || !*auth.signed_in.peek()
                     || *remote_hist_loading.peek()
                     || *remote_hist_loading_more.peek()
@@ -309,23 +313,12 @@ pub fn LibraryPage(initial_tab: String) -> Element {
         });
     });
 
-    let _ = refresh_ver();
     let signed_in = *auth.signed_in.read();
     let has_web = *auth.has_web.read();
-    let cur_hist_source = if signed_in { history_source() } else { "local" };
     let settings = nav.settings.read().clone();
     let ui_lang = settings.ui_language.clone();
 
-    let cur_limit = history_limit();
     let cur_filter = filter_q();
-    let mut history = ctx.store.history_list(&cur_filter, cur_limit + 1);
-    let has_more_local_hist = history.len() > cur_limit;
-    if has_more_local_hist {
-        history.truncate(cur_limit);
-    }
-
-    let progress_map = ctx.store.progress_map();
-
     let q_lower = cur_filter.trim().to_lowercase();
     let skip_client_filter = remote_hist_search_q()
         .as_deref()
@@ -413,31 +406,18 @@ pub fn LibraryPage(initial_tab: String) -> Element {
         {
             let tab_panel_body = rsx! {
                 if active_tab() == "history" {
-            if !settings.history_enabled {
-                div {
-                    class: "status-box",
-                    style: "border: 1px solid var(--warn); color: var(--warn); padding: 10px 14px; margin-bottom: 12px;",
-                    {crate::i18n::tr(&ui_lang, "Watch history is paused. New videos will not be saved locally.")}
-                }
-            }
-
-            div { class: "row-gap", style: "justify-content: space-between; margin-bottom: 14px;",
-                div { class: "row-gap",
-                    if signed_in {
-                        button {
-                            class: if cur_hist_source == "local" { "chip active" } else { "chip" },
-                            onclick: move |_| history_source.set("local"),
-                            {crate::i18n::tr(&ui_lang, "Local")}
-                        }
-                        button {
-                            class: if cur_hist_source == "youtube" { "chip active" } else { "chip" },
-                            onclick: move |_| {
-                                history_source.set("youtube");
-                                confirm_clear.set(false);
-                            },
-                            "YouTube"
-                        }
+            if !signed_in {
+                {render_cloud_signin_box(auth, &ui_lang, "Sign in to sync your YouTube watch history")}
+            } else {
+                if !settings.history_enabled {
+                    div {
+                        class: "status-box",
+                        style: "border: 1px solid var(--warn); color: var(--warn); padding: 10px 14px; margin-bottom: 12px;",
+                        {crate::i18n::tr(&ui_lang, "Watch history is paused. New videos will not be reported to YouTube.")}
                     }
+                }
+
+                div { class: "row-gap", style: "justify-content: space-between; margin-bottom: 14px;",
                     form {
                         class: "row-gap",
                         style: "gap: 4px;",
@@ -445,9 +425,6 @@ pub fn LibraryPage(initial_tab: String) -> Element {
                             let yt = ctx.yt.clone();
                             move |e| {
                                 e.prevent_default();
-                                if cur_hist_source != "youtube" {
-                                    return;
-                                }
                                 let q = filter_q().trim().to_string();
                                 if q.is_empty() {
                                     remote_hist_search_q.set(None);
@@ -498,19 +475,16 @@ pub fn LibraryPage(initial_tab: String) -> Element {
                             value: "{cur_filter}",
                             oninput: move |e| {
                                 filter_q.set(e.value());
-                                history_limit.set(100);
                             },
                         }
-                        if cur_hist_source == "youtube" {
-                            button {
-                                class: "btn",
-                                r#type: "submit",
-                                disabled: remote_hist_loading() || cur_filter.trim().is_empty(),
-                                IconSearch { size: 15 }
-                                span { {crate::i18n::tr(&ui_lang, "Search")} }
-                            }
+                        button {
+                            class: "btn",
+                            r#type: "submit",
+                            disabled: remote_hist_loading() || cur_filter.trim().is_empty(),
+                            IconSearch { size: 15 }
+                            span { {crate::i18n::tr(&ui_lang, "Search")} }
                         }
-                        if !cur_filter.is_empty() || (cur_hist_source == "youtube" && remote_hist_search_q().is_some()) {
+                        if !cur_filter.is_empty() || remote_hist_search_q().is_some() {
                             button {
                                 class: "btn",
                                 r#type: "button",
@@ -519,8 +493,7 @@ pub fn LibraryPage(initial_tab: String) -> Element {
                                 style: "padding: 5px 10px;",
                                 onclick: move |_| {
                                     filter_q.set(String::new());
-                                    history_limit.set(100);
-                                    if cur_hist_source == "youtube" && remote_hist_search_q().is_some() {
+                                    if remote_hist_search_q().is_some() {
                                         remote_hist_search_q.set(None);
                                         last_hist_key.set(None);
                                         let n = *remote_hist_reload.peek() + 1;
@@ -531,142 +504,25 @@ pub fn LibraryPage(initial_tab: String) -> Element {
                             }
                         }
                     }
-                }
-                div { class: "row-gap",
-                    button {
-                        class: "btn",
-                        onclick: {
-                            let ctx = ctx.clone();
-                            move |_| {
-                                let cur_enabled = nav.settings.peek().history_enabled;
-                                let next = ctx.apply_settings(|st| st.history_enabled = !cur_enabled);
-                                nav.settings.set(next);
-                            }
-                        },
-                        if settings.history_enabled {
-                            IconPauseCircle { size: 16 }
-                            span { {crate::i18n::tr(&ui_lang, "Pause watch history")} }
-                        } else {
-                            IconPlay { size: 16 }
-                            span { {crate::i18n::tr(&ui_lang, "Resume watch history")} }
-                        }
-                    }
-                    if signed_in {
+                    div { class: "row-gap",
                         button {
                             class: "btn",
-                            disabled: syncing_history(),
                             onclick: {
-                                let store = ctx.store.clone();
-                                let yt = ctx.yt.clone();
+                                let ctx = ctx.clone();
                                 move |_| {
-                                    syncing_history.set(true);
-                                    status_msg.set(None);
-                                    let store = store.clone();
-                                    let yt = yt.clone();
-                                    spawn(async move {
-                                        match yt.remote_history().await {
-                                            Ok(page) => {
-                                                let vids: Vec<VideoItem> = page
-                                                    .items
-                                                    .into_iter()
-                                                    .filter_map(|it| match it {
-                                                        Item::Video(v) => Some(v),
-                                                        _ => None,
-                                                    })
-                                                    .collect();
-                                                let added = store.merge_remote_history(&vids);
-                                                let n = *refresh_ver.peek() + 1;
-                                                refresh_ver.set(n);
-                                                status_msg.set(Some((false, format!("Synced history ({added} new)"))));
-                                            }
-                                            Err(e) => {
-                                                status_msg.set(Some((true, format!("Sync failed: {e}"))));
-                                            }
-                                        }
-                                        syncing_history.set(false);
-                                    });
+                                    let cur_enabled = nav.settings.peek().history_enabled;
+                                    let next = ctx.apply_settings(|st| st.history_enabled = !cur_enabled);
+                                    nav.settings.set(next);
                                 }
                             },
-                            IconRefresh { size: 15 }
-                            span { {if syncing_history() { crate::i18n::tr(&ui_lang, "Syncing...") } else { crate::i18n::tr(&ui_lang, "Sync History") }} }
-                        }
-                    }
-                    if cur_hist_source == "local" {
-                        button {
-                            class: "btn",
-                            onclick: {
-                                let store = ctx.store.clone();
-                                let saved_lbl = crate::i18n::tr(&ui_lang, "Saved").to_string();
-                                move |_| match store
-                                    .export_history_json()
-                                    .map_err(|e| e.to_string())
-                                    .and_then(|json| store.export_to_file("watch-history.json", json.as_bytes()))
-                                {
-                                    Ok(path) => {
-                                        status_msg.set(Some((false, format!("{saved_lbl}: {}", path.display()))));
-                                    }
-                                    Err(e) => {
-                                        status_msg.set(Some((true, e)));
-                                    }
-                                }
-                            },
-                            IconDownload { size: 15 }
-                            span { {crate::i18n::tr(&ui_lang, "Export JSON")} }
-                        }
-                        button {
-                            class: "btn",
-                            onclick: {
-                                let store = ctx.store.clone();
-                                let saved_lbl = crate::i18n::tr(&ui_lang, "Saved").to_string();
-                                move |_| match store
-                                    .export_history_csv()
-                                    .map_err(|e| e.to_string())
-                                    .and_then(|csv| store.export_to_file("watch-history.csv", csv.as_bytes()))
-                                {
-                                    Ok(path) => {
-                                        status_msg.set(Some((false, format!("{saved_lbl}: {}", path.display()))));
-                                    }
-                                    Err(e) => {
-                                        status_msg.set(Some((true, e)));
-                                    }
-                                }
-                            },
-                            IconDownload { size: 15 }
-                            span { {crate::i18n::tr(&ui_lang, "Export CSV")} }
-                        }
-                    }
-                    if cur_hist_source == "local" && !history.is_empty() {
-                        if confirm_clear() {
-                            div { class: "confirm-inline",
-                                span { style: "font-size: 13px;", {crate::i18n::tr(&ui_lang, "Clear all?")} }
-                                button {
-                                    class: "btn btn-accent",
-                                    onclick: {
-                                        let store = ctx.store.clone();
-                                        move |_| {
-                                            store.history_clear();
-                                            confirm_clear.set(false);
-                                            let n = *refresh_ver.peek() + 1;
-                                            refresh_ver.set(n);
-                                        }
-                                    },
-                                    {crate::i18n::tr(&ui_lang, "Confirm")}
-                                }
-                                button {
-                                    class: "btn",
-                                    onclick: move |_| confirm_clear.set(false),
-                                    {crate::i18n::tr(&ui_lang, "Cancel")}
-                                }
-                            }
-                        } else {
-                            button {
-                                class: "btn",
-                                onclick: move |_| confirm_clear.set(true),
-                                IconTrash { size: 15 }
-                                span { {crate::i18n::tr(&ui_lang, "Clear History")} }
+                            if settings.history_enabled {
+                                IconPauseCircle { size: 16 }
+                                span { {crate::i18n::tr(&ui_lang, "Pause watch history")} }
+                            } else {
+                                IconPlay { size: 16 }
+                                span { {crate::i18n::tr(&ui_lang, "Resume watch history")} }
                             }
                         }
-                    } else if cur_hist_source == "youtube" {
                         if has_web {
                             if confirm_clear_remote() {
                                 div { class: "confirm-inline",
@@ -729,9 +585,7 @@ pub fn LibraryPage(initial_tab: String) -> Element {
                         }
                     }
                 }
-            }
 
-            if cur_hist_source == "youtube" {
                 if let Some(err) = remote_hist_err() {
                     div { class: "status-box status-err",
                         p { "{err}" }
@@ -759,12 +613,10 @@ pub fn LibraryPage(initial_tab: String) -> Element {
                         for v in filtered_remote_hist.into_iter() {
                             {
                                 let vid_id = v.id.clone();
-                                let prog = progress_map.get(&vid_id).copied();
                                 rsx! {
                                     div { key: "rh-{vid_id}",
                                         VideoCard {
                                             video: v,
-                                            progress: prog,
                                             on_open: move |vid: VideoItem| {
                                                 if vid.is_short {
                                                     nav.navigate(Route::Shorts { video_id: Some(vid.id) });
@@ -779,19 +631,14 @@ pub fn LibraryPage(initial_tab: String) -> Element {
                                             style: "margin-top: 6px; padding: 4px 10px; font-size: 12px;",
                                             onclick: {
                                                 let yt = ctx.yt.clone();
-                                                let store = ctx.store.clone();
                                                 let rm = vid_id.clone();
                                                 move |_| {
                                                     let yt = yt.clone();
-                                                    let store = store.clone();
                                                     let rm = rm.clone();
                                                     spawn(async move {
                                                         match yt.remove_from_remote_history(&rm).await {
                                                             Ok(()) => {
-                                                                store.history_remove(&rm);
                                                                 remote_hist_items.write().retain(|x| x.id != rm);
-                                                                let n = *refresh_ver.peek() + 1;
-                                                                refresh_ver.set(n);
                                                             }
                                                             Err(e) => {
                                                                 status_msg.set(Some((true, e.to_string())));
@@ -843,69 +690,10 @@ pub fn LibraryPage(initial_tab: String) -> Element {
                         }
                     }
                 }
-            } else if history.is_empty() {
-                if !q_lower.is_empty() {
-                    div { class: "status-box", {crate::i18n::tr(&ui_lang, "No matching videos.")} }
-                } else {
-                    div { class: "status-box", {crate::i18n::tr(&ui_lang, "Watch history is empty.")} }
-                }
-            } else {
-                div { class: "video-grid",
-                    for h in history.into_iter() {
-                        {
-                            let vid_id = h.video.id.clone();
-                            let prog = progress_map.get(&vid_id).copied();
-                            rsx! {
-                                div { key: "{vid_id}",
-                                    VideoCard {
-                                        video: h.video,
-                                        progress: prog,
-                                        on_open: move |vid: VideoItem| {
-                                            if vid.is_short {
-                                                nav.navigate(Route::Shorts { video_id: Some(vid.id) });
-                                            } else {
-                                                nav.navigate(Route::watch(vid.id, None));
-                                            }
-                                        },
-                                        on_channel: move |cid: String| nav.navigate(Route::Channel { channel_id: cid }),
-                                    }
-                                    button {
-                                        class: "btn",
-                                        style: "margin-top: 6px; padding: 4px 10px; font-size: 12px;",
-                                        onclick: {
-                                            let store = ctx.store.clone();
-                                            let rm = vid_id.clone();
-                                            move |_| {
-                                                store.history_remove(&rm);
-                                                let n = *refresh_ver.peek() + 1;
-                                                refresh_ver.set(n);
-                                            }
-                                        },
-                                        IconTrash { size: 14 }
-                                        span { {crate::i18n::tr(&ui_lang, "Remove")} }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                if has_more_local_hist {
-                    div { class: "center-actions",
-                        button {
-                            class: "btn",
-                            onclick: move |_| {
-                                let next = (*history_limit.peek()).saturating_mul(2);
-                                history_limit.set(next);
-                            },
-                            IconChevronDown { size: 16 }
-                            span { {crate::i18n::tr(&ui_lang, "Load more")} }
-                        }
-                    }
-                }
             }
         } else if active_tab() == "playlists" {
             if !signed_in {
-                {render_cloud_signin_box(auth, &ui_lang)}
+                {render_cloud_signin_box(auth, &ui_lang, "Sign in to sync your YouTube playlists")}
             } else {
                 if has_web {
                     form {
@@ -1216,7 +1004,7 @@ pub fn LibraryPage(initial_tab: String) -> Element {
             }
         } else {
             if !signed_in {
-                {render_cloud_signin_box(auth, &ui_lang)}
+                {render_cloud_signin_box(auth, &ui_lang, "Sign in to sync your YouTube playlists")}
             } else {
                 {
                     let cloud_loading = *auth.cloud_playlists_loading.read();

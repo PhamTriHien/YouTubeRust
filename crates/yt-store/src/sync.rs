@@ -1,12 +1,10 @@
 use crate::{
     AccountsVault, Result, SavedAccount, Settings, Store, StoreError, SubCleanupRules,
-    Subscription, load_kv_json, merge_same_account_credentials, monotonic_now_ms,
-    next_account_id, qr, save_kv_json, session_has_credentials, upsert_subscription_tx,
+    load_kv_json, merge_same_account_credentials, monotonic_now_ms, next_account_id, qr,
+    save_kv_json, session_has_credentials,
 };
 use rand::Rng;
-use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashSet};
 use std::io::ErrorKind;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -16,7 +14,6 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use url::Url;
-use yt_core::types::{PlaylistItem, VideoItem};
 
 const MAX_SYNC_BODY_BYTES: usize = 32 * 1024 * 1024;
 const MAX_HEADER_BYTES: usize = 64 * 1024;
@@ -25,36 +22,10 @@ const HOST_AUTO_STOP_SECS: u64 = 600;
 const CONN_IO_TIMEOUT_SECS: u64 = 15;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct SyncHistoryEntry {
-    pub video: VideoItem,
-    pub watched_at: i64,
-    pub progress: f64,
-    pub duration: f64,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct SyncPlaylist {
-    pub name: String,
-    #[serde(default)]
-    pub protected: bool,
-    #[serde(default)]
-    pub yt_id: Option<String>,
-    #[serde(default)]
-    pub videos: Vec<VideoItem>,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SyncPayload {
     pub version: u32,
-    pub subscriptions: Vec<Subscription>,
-    pub history: Vec<SyncHistoryEntry>,
-    pub playlists: Vec<SyncPlaylist>,
-    pub saved_playlists: Vec<PlaylistItem>,
-    pub search_history: Vec<(String, i64)>,
-    pub sub_manager_whitelist: Vec<String>,
     pub sub_manager_rules: SubCleanupRules,
-    pub ratings: BTreeMap<String, i8>,
     pub settings: Settings,
     pub auth_session: Option<yt_core::AuthSession>,
     #[serde(default)]
@@ -65,14 +36,7 @@ impl Default for SyncPayload {
     fn default() -> Self {
         Self {
             version: 1,
-            subscriptions: Vec::new(),
-            history: Vec::new(),
-            playlists: Vec::new(),
-            saved_playlists: Vec::new(),
-            search_history: Vec::new(),
-            sub_manager_whitelist: Vec::new(),
             sub_manager_rules: SubCleanupRules::default(),
-            ratings: BTreeMap::new(),
             settings: Settings::default(),
             auth_session: None,
             accounts_vault: None,
@@ -82,13 +46,7 @@ impl Default for SyncPayload {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SyncMergeStats {
-    pub subscriptions_added: usize,
-    pub history_merged: usize,
-    pub playlists_merged: usize,
-    pub playlist_videos_added: usize,
-    pub saved_playlists_added: usize,
-    pub search_history_added: usize,
-    pub ratings_merged: usize,
+    pub settings_updated: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -170,126 +128,6 @@ pub fn parse_sync_uri(target: &str) -> Result<ParsedSyncTarget> {
         base_url: format!("{}://{base_host}:{port}", url.scheme()),
         pin,
     })
-}
-
-fn sanitize_positive_f64(v: f64) -> f64 {
-    if v.is_finite() && v > 0.0 { v } else { 0.0 }
-}
-
-fn merge_sync_history_tx(tx: &Connection, entry: &SyncHistoryEntry) -> Result<bool> {
-    if entry.video.id.trim().is_empty() {
-        return Ok(false);
-    }
-    let inc_json = serde_json::to_string(&entry.video)?;
-    let inc_progress = sanitize_positive_f64(entry.progress);
-    let inc_duration = sanitize_positive_f64(entry.duration)
-        .max(entry.video.duration_secs.unwrap_or(0) as f64);
-
-    let existing: Option<(String, i64, f64, f64)> = tx
-        .query_row(
-            "SELECT json, watched_at, progress, duration FROM history WHERE video_id=?1",
-            [&entry.video.id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-        )
-        .optional()?;
-
-    match existing {
-        None => {
-            tx.execute(
-                "INSERT INTO history(video_id, json, watched_at, progress, duration)
-                 VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![
-                    entry.video.id,
-                    inc_json,
-                    entry.watched_at,
-                    inc_progress,
-                    inc_duration
-                ],
-            )?;
-            Ok(true)
-        }
-        Some((cur_json, cur_watched_at, cur_progress, cur_duration)) => {
-            let cur_p = sanitize_positive_f64(cur_progress);
-            let cur_d = sanitize_positive_f64(cur_duration);
-            let next_watched_at = cur_watched_at.max(entry.watched_at);
-            let next_duration = cur_d.max(inc_duration);
-            let next_progress = cur_p.max(inc_progress);
-            let next_json =
-                if entry.watched_at >= cur_watched_at && inc_json.len() >= cur_json.len() {
-                    inc_json
-                } else {
-                    cur_json
-                };
-
-            let changed = next_watched_at != cur_watched_at
-                || (next_progress - cur_p).abs() > f64::EPSILON
-                || (next_duration - cur_d).abs() > f64::EPSILON;
-
-            tx.execute(
-                "UPDATE history SET json=?2, watched_at=?3, progress=?4, duration=?5 WHERE video_id=?1",
-                params![
-                    entry.video.id,
-                    next_json,
-                    next_watched_at,
-                    next_progress,
-                    next_duration
-                ],
-            )?;
-            Ok(changed)
-        }
-    }
-}
-
-fn find_or_create_sync_playlist_tx(
-    tx: &Connection,
-    pl: &SyncPlaylist,
-    now: i64,
-) -> Result<i64> {
-    let clean_yt_id = pl
-        .yt_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-
-    if let Some(yid) = clean_yt_id
-        && let Some(id) = tx
-            .query_row(
-                "SELECT id FROM playlists WHERE yt_id=?1 LIMIT 1",
-                [yid],
-                |r| r.get::<_, i64>(0),
-            )
-            .optional()?
-    {
-        return Ok(id);
-    }
-
-    let name = pl.name.trim();
-    let effective_name = if name.is_empty() { "Synced" } else { name };
-    let existing: Option<(i64, Option<String>)> = tx
-        .query_row(
-            "SELECT id, yt_id FROM playlists
-             WHERE name=?1 OR (protected=1 AND lower(name)=lower(?1))
-             ORDER BY protected DESC, id ASC
-             LIMIT 1",
-            [effective_name],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .optional()?;
-
-    if let Some((id, cur_yt_id)) = existing {
-        if cur_yt_id.is_none()
-            && let Some(yid) = clean_yt_id
-        {
-            tx.execute("UPDATE playlists SET yt_id=?2 WHERE id=?1", params![id, yid])?;
-        }
-        return Ok(id);
-    }
-
-    tx.execute(
-        "INSERT INTO playlists(name, created_at, protected, yt_id) VALUES (?1, ?2, 0, ?3)",
-        params![effective_name, now, clean_yt_id],
-    )?;
-    Ok(tx.last_insert_rowid())
 }
 
 fn merge_sync_auth(store: &Store, incoming: &SyncPayload) -> bool {
@@ -408,34 +246,7 @@ fn merge_sync_auth(store: &Store, incoming: &SyncPayload) -> bool {
 
 impl Store {
     pub fn export_sync_payload(&self, include_auth: bool) -> SyncPayload {
-        let subscriptions = self.subscriptions();
-        let history = self
-            .history_list("", usize::MAX)
-            .into_iter()
-            .map(|h| SyncHistoryEntry {
-                video: h.video,
-                watched_at: h.watched_at,
-                progress: h.progress,
-                duration: h.duration,
-            })
-            .collect();
-        let playlists = self
-            .playlists()
-            .into_iter()
-            .map(|p| SyncPlaylist {
-                name: p.name,
-                protected: p.protected,
-                yt_id: p.yt_id,
-                videos: self.playlist_items(p.id),
-            })
-            .collect();
-        let saved_playlists = self.saved_playlists();
-        let search_history = self.search_history_entries();
-        let mut sub_manager_whitelist: Vec<String> =
-            self.subscription_whitelist().into_iter().collect();
-        sub_manager_whitelist.sort();
         let sub_manager_rules = self.sub_cleanup_rules();
-        let ratings = self.all_ratings();
         let settings = (*self.settings_snapshot()).clone();
         let (accounts_vault, auth_session) = if include_auth {
             let vault = self.accounts_vault_load();
@@ -447,14 +258,7 @@ impl Store {
 
         SyncPayload {
             version: 1,
-            subscriptions,
-            history,
-            playlists,
-            saved_playlists,
-            search_history,
-            sub_manager_whitelist,
             sub_manager_rules,
-            ratings,
             settings,
             auth_session,
             accounts_vault,
@@ -467,153 +271,25 @@ impl Store {
         accept_auth: bool,
     ) -> (SyncMergeStats, bool) {
         let mut stats = SyncMergeStats::default();
-        let now = yt_core::json::now_unix();
-
-        {
-            let mut conn = self.db.lock();
-            let Ok(tx) = conn.transaction() else {
-                return (stats, false);
-            };
-
-            for sub in &incoming.subscriptions {
-                if upsert_subscription_tx(
-                    &tx,
-                    &sub.channel_id,
-                    &sub.name,
-                    sub.avatar.as_deref(),
-                    now,
-                ) {
-                    stats.subscriptions_added += 1;
-                }
-            }
-
-            for entry in &incoming.history {
-                if matches!(merge_sync_history_tx(&tx, entry), Ok(true)) {
-                    stats.history_merged += 1;
-                }
-            }
-
-            for pl in &incoming.playlists {
-                let Ok(pid) = find_or_create_sync_playlist_tx(&tx, pl, now) else {
-                    continue;
-                };
-                stats.playlists_merged += 1;
-                let mut next_pos: i64 = tx
-                    .query_row(
-                        "SELECT COALESCE(MAX(position), -1) + 1 FROM playlist_items WHERE playlist_id=?1",
-                        [pid],
-                        |r| r.get(0),
-                    )
-                    .unwrap_or(0);
-                for v in &pl.videos {
-                    if v.id.trim().is_empty() {
-                        continue;
-                    }
-                    let Ok(json) = serde_json::to_string(v) else {
-                        continue;
-                    };
-                    if let Ok(n) = tx.execute(
-                        "INSERT OR IGNORE INTO playlist_items(playlist_id, video_id, json, added_at, position)
-                         VALUES (?1, ?2, ?3, ?4, ?5)",
-                        params![pid, v.id, json, now, next_pos],
-                    ) && n > 0
-                    {
-                        stats.playlist_videos_added += n;
-                        next_pos += 1;
+        let rules_updated = {
+            let conn = self.db.lock();
+            let cur_rules: SubCleanupRules =
+                load_kv_json(&conn, "sub_manager_rules").unwrap_or_default();
+            if cur_rules != incoming.sub_manager_rules {
+                match save_kv_json(&conn, "sub_manager_rules", &incoming.sub_manager_rules) {
+                    Ok(()) => true,
+                    Err(err) => {
+                        tracing::warn!(error = %err, "failed to persist synced cleanup rules");
+                        false
                     }
                 }
+            } else {
+                false
             }
+        };
 
-            for sp in &incoming.saved_playlists {
-                if sp.id.trim().is_empty() {
-                    continue;
-                }
-                let Ok(json) = serde_json::to_string(sp) else {
-                    continue;
-                };
-                if let Ok(n) = tx.execute(
-                    "INSERT OR IGNORE INTO saved_playlists(playlist_id, json, added_at)
-                     VALUES (?1, ?2, ?3)",
-                    params![sp.id, json, now],
-                ) {
-                    stats.saved_playlists_added += n;
-                }
-            }
-
-            for (raw_q, at) in &incoming.search_history {
-                let trimmed = raw_q.trim();
-                if trimmed.is_empty() {
-                    continue;
-                }
-                let existed = tx
-                    .query_row(
-                        "SELECT 1 FROM search_history WHERE query=?1",
-                        [trimmed],
-                        |_| Ok(()),
-                    )
-                    .optional()
-                    .ok()
-                    .flatten()
-                    .is_some();
-                if tx
-                    .execute(
-                        "INSERT INTO search_history(query, at) VALUES (?1, ?2)
-                         ON CONFLICT(query) DO UPDATE SET at = MAX(search_history.at, excluded.at)",
-                        params![trimmed, at],
-                    )
-                    .is_ok()
-                    && !existed
-                {
-                    stats.search_history_added += 1;
-                }
-            }
-
-            if !incoming.sub_manager_whitelist.is_empty() {
-                let mut merged: HashSet<String> =
-                    load_kv_json::<Vec<String>>(&tx, "sub_manager_whitelist")
-                        .unwrap_or_default()
-                        .into_iter()
-                        .map(|s| s.trim().to_string())
-                        .filter(|s| !s.is_empty())
-                        .collect();
-                for id in &incoming.sub_manager_whitelist {
-                    let trimmed = id.trim();
-                    if !trimmed.is_empty() {
-                        merged.insert(trimmed.to_string());
-                    }
-                }
-                let mut list: Vec<String> = merged.into_iter().collect();
-                list.sort();
-                let _ = save_kv_json(&tx, "sub_manager_whitelist", &list);
-            }
-
-            let _ = save_kv_json(&tx, "sub_manager_rules", &incoming.sub_manager_rules);
-
-            for (vid, &r) in &incoming.ratings {
-                let trimmed = vid.trim();
-                if trimmed.is_empty() {
-                    continue;
-                }
-                let key = format!("rating:{trimmed}");
-                let existing: Option<i8> = load_kv_json::<String>(&tx, &key)
-                    .and_then(|s| s.trim().parse::<i8>().ok());
-                let should_write = match existing {
-                    None => true,
-                    Some(0) => r != 0,
-                    Some(_) => false,
-                };
-                if should_write && save_kv_json(&tx, &key, &r.to_string()).is_ok() {
-                    stats.ratings_merged += 1;
-                }
-            }
-
-            if let Err(err) = tx.commit() {
-                tracing::warn!(error = %err, "failed to commit sync payload merge");
-                return (stats, false);
-            }
-        }
-
-        if let Err(err) = self.update_settings(|cur| {
+        let before = self.settings_snapshot();
+        match self.update_settings(|cur| {
             let window_width = cur.window_width;
             let window_height = cur.window_height;
             let window_x = cur.window_x;
@@ -628,7 +304,13 @@ impl Store {
             cur.window_maximized = window_maximized;
             cur.minimize_to_tray = minimize_to_tray;
         }) {
-            tracing::warn!(error = %err, "failed to persist synced settings");
+            Ok(after) => {
+                stats.settings_updated = rules_updated || *after != *before;
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "failed to persist synced settings");
+                stats.settings_updated = rules_updated;
+            }
         }
 
         let auth_updated = if accept_auth {
@@ -1014,7 +696,8 @@ pub async fn lan_sync_exchange(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tests::{TempDir, sample_video};
+    use crate::tests::TempDir;
+    use std::collections::BTreeMap;
     use std::sync::Mutex as StdMutex;
     use yt_core::{AuthSession, TvOAuthTokens, WebCookieSession};
 
@@ -1055,14 +738,6 @@ mod tests {
                 s.theme = "dark".into();
             })
             .unwrap();
-        let mut v1 = sample_video("v1", "Shared Video", false);
-        v1.duration_secs = Some(200);
-        host_store.import_history_entry(&v1, 1000, 25.0, 200.0);
-        host_store.subscribe("UC_HOST", "Host Channel", None);
-        host_store.set_subscription_whitelisted("UC_HOST", true);
-        let h_pid = host_store.playlist_create("Mix");
-        host_store.playlist_set_yt_id(h_pid, Some("PL_MIX"));
-        host_store.playlist_add(h_pid, &v1);
 
         // Host has TV auth; client has Web auth
         host_store.auth_session_save(Some(&AuthSession {
@@ -1074,7 +749,6 @@ mod tests {
             ..Default::default()
         }));
 
-        // Client has newer resume progress, different preferences, and different window geometry
         client_store
             .update_settings(|s| {
                 s.window_width = 800;
@@ -1087,12 +761,6 @@ mod tests {
                 s.language = "vi".into();
             })
             .unwrap();
-        let mut v2 = sample_video("v2", "Client Video", false);
-        v2.duration_secs = Some(300);
-        client_store.import_history_entry(&v1, 2000, 120.0, 200.0);
-        client_store.import_history_entry(&v2, 2100, 60.0, 300.0);
-        client_store.subscribe("UC_CLIENT", "Client Channel", None);
-        client_store.set_subscription_whitelisted("UC_CLIENT", true);
         let custom_rules = SubCleanupRules {
             remove_banned: false,
             remove_low_interaction: true,
@@ -1102,11 +770,6 @@ mod tests {
             inactive_upload_days: 120,
         };
         client_store.save_sub_cleanup_rules(&custom_rules);
-        client_store.search_history_add("client search");
-        client_store.set_rating("v2", 1);
-        let c_pid = client_store.playlist_create("Mix");
-        client_store.playlist_set_yt_id(c_pid, Some("PL_MIX"));
-        client_store.playlist_add(c_pid, &v2);
 
         let mut cookies = BTreeMap::new();
         cookies.insert("SAPISID".into(), "client_sapisid".into());
@@ -1148,11 +811,9 @@ mod tests {
                 .unwrap();
 
         assert!(!client_auth_updated);
-        assert_eq!(client_stats.subscriptions_added, 1);
-        assert!(client_store.is_subscribed("UC_HOST"));
-        assert!(host_store.is_subscribed("UC_CLIENT"));
+        assert!(!client_stats.settings_updated);
+        assert!(callback_log.lock().unwrap()[0].0.settings_updated);
 
-        // Host must preserve its desktop window geometry while applying non-window prefs
         let host_snap = host_store.settings_snapshot();
         assert_eq!(host_snap.window_width, 1600);
         assert_eq!(host_snap.window_height, 900);
@@ -1162,27 +823,23 @@ mod tests {
         assert!(host_snap.minimize_to_tray);
         assert!(host_snap.hide_shorts);
         assert_eq!(host_snap.language, "vi");
-
-        // History resume progress merged to furthest (120.0) on both sides
-        assert_eq!(host_store.progress_map().get("v1"), Some(&(120.0, 200.0)));
-        assert_eq!(host_store.progress_map().get("v2"), Some(&(60.0, 300.0)));
-        assert_eq!(client_store.progress_map().get("v1"), Some(&(120.0, 200.0)));
-
-        // Whitelist, rules, search history, ratings, playlists merged
-        assert!(host_store.subscription_whitelist().contains("UC_CLIENT"));
-        assert!(client_store.subscription_whitelist().contains("UC_HOST"));
         assert_eq!(host_store.sub_cleanup_rules(), custom_rules);
-        assert_eq!(host_store.rating("v2"), 1);
-        assert_eq!(
-            host_store.playlist_items(h_pid).len(),
-            2,
-            "playlist Mix should union v1 and v2"
-        );
-        assert_eq!(
-            client_store.playlist_items(c_pid).len(),
-            2,
-            "client Mix should union v1 and v2"
-        );
+
+        let legacy_json = serde_json::json!({
+            "version": 1,
+            "subscriptions": [{ "channel_id": "UC_OLD", "name": "Old" }],
+            "history": [],
+            "playlists": [],
+            "saved_playlists": [],
+            "search_history": [["q", 1]],
+            "sub_manager_whitelist": ["UC_OLD"],
+            "ratings": { "v1": 1 },
+            "sub_manager_rules": custom_rules,
+            "settings": { "language": "de", "search_history_enabled": false, "history_max_days": 14 }
+        });
+        let legacy_parsed: SyncPayload = serde_json::from_value(legacy_json).unwrap();
+        assert_eq!(legacy_parsed.settings.language, "de");
+        assert_eq!(legacy_parsed.sub_manager_rules, custom_rules);
 
         // Auth must NOT have crossed when include_auth = false
         assert!(host_store.auth_session_load().unwrap().web.is_none());

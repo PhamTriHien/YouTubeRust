@@ -203,7 +203,6 @@ pub fn SearchPage(query: String, initial_filter: SearchFilter) -> Element {
 
     let cur_filter = filter();
     let video_filters_disabled = matches!(cur_filter.kind, 2 | 3);
-    let progress_map = ctx.store.progress_map();
     let settings = nav.settings.read().clone();
     let ui_lang = settings.ui_language.clone();
     let raw_items = items.read().clone();
@@ -476,24 +475,20 @@ pub fn SearchPage(query: String, initial_filter: SearchFilter) -> Element {
                             div { key: "run-grid-{ridx}", class: "video-grid", style: "margin-bottom: 16px;",
                                 for item in grid_items.into_iter() {
                                     match item {
-                                        Item::Video(v) => {
-                                            let prog = progress_map.get(&v.id).copied();
-                                            rsx! {
-                                                VideoCard {
-                                                    key: "vid-{v.id}",
-                                                    video: v,
-                                                    progress: prog,
-                                                    on_open: move |vid: VideoItem| {
-                                                        if vid.is_short {
-                                                            nav.navigate(Route::Shorts { video_id: Some(vid.id) });
-                                                        } else {
-                                                            nav.navigate(Route::watch(vid.id, None));
-                                                        }
-                                                    },
-                                                    on_channel: move |cid: String| nav.navigate(Route::Channel { channel_id: cid }),
-                                                }
+                                        Item::Video(v) => rsx! {
+                                            VideoCard {
+                                                key: "vid-{v.id}",
+                                                video: v,
+                                                on_open: move |vid: VideoItem| {
+                                                    if vid.is_short {
+                                                        nav.navigate(Route::Shorts { video_id: Some(vid.id) });
+                                                    } else {
+                                                        nav.navigate(Route::watch(vid.id, None));
+                                                    }
+                                                },
+                                                on_channel: move |cid: String| nav.navigate(Route::Channel { channel_id: cid }),
                                             }
-                                        }
+                                        },
                                         Item::Playlist(p) => rsx! {
                                             PlaylistCard {
                                                 key: "pl-{p.id}",

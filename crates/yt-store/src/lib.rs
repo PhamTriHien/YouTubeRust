@@ -1,9 +1,7 @@
 pub mod downloads;
-pub mod feed;
 pub mod fmp4_muxer;
 pub mod portability;
 pub mod qr;
-pub mod recommend;
 pub mod sync;
 pub mod uploads;
 
@@ -12,11 +10,10 @@ pub use uploads::{UploadJobSnapshot, UploadManager, UploadRequest, UploadStatus}
 use parking_lot::{Mutex, RwLock};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Instant;
-use yt_core::types::{Item, PlaylistItem, VideoItem};
+use yt_core::types::VideoItem;
 
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
@@ -52,7 +49,6 @@ pub struct Settings {
     pub ryd: bool,
     pub hide_shorts: bool,
     pub history_enabled: bool,
-    pub search_history_enabled: bool,
     pub ipv4_only: bool,
     pub proxy: String,
     pub original_audio: bool,
@@ -72,8 +68,6 @@ pub struct Settings {
     pub window_x: Option<i32>,
     pub window_y: Option<i32>,
     pub window_maximized: bool,
-    #[serde(default)]
-    pub history_max_days: u32,
     #[serde(default = "default_true")]
     pub infinite_scroll: bool,
     #[serde(default = "default_true")]
@@ -118,7 +112,6 @@ impl Default for Settings {
             ryd: true,
             hide_shorts: false,
             history_enabled: true,
-            search_history_enabled: true,
             ipv4_only: false,
             proxy: String::new(),
             original_audio: true,
@@ -136,7 +129,6 @@ impl Default for Settings {
             window_x: None,
             window_y: None,
             window_maximized: false,
-            history_max_days: 0,
             infinite_scroll: true,
             auto_check_updates: true,
             skipped_update_version: None,
@@ -285,13 +277,6 @@ fn write_settings_file(path: &Path, s: &Settings) -> Result<()> {
 
 const TABLES: &str = "
     CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY, value TEXT NOT NULL);
-    CREATE TABLE IF NOT EXISTS subscriptions (channel_id TEXT PRIMARY KEY, name TEXT NOT NULL, avatar TEXT, added_at INTEGER NOT NULL);
-    CREATE TABLE IF NOT EXISTS history (video_id TEXT PRIMARY KEY, json TEXT NOT NULL, watched_at INTEGER NOT NULL, progress REAL NOT NULL DEFAULT 0, duration REAL NOT NULL DEFAULT 0);
-    CREATE TABLE IF NOT EXISTS playlists (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, created_at INTEGER NOT NULL, protected INTEGER NOT NULL DEFAULT 0, yt_id TEXT);
-    CREATE TABLE IF NOT EXISTS playlist_items (playlist_id INTEGER NOT NULL, video_id TEXT NOT NULL, json TEXT NOT NULL, added_at INTEGER NOT NULL, position INTEGER NOT NULL, PRIMARY KEY(playlist_id, video_id));
-    CREATE TABLE IF NOT EXISTS search_history (query TEXT PRIMARY KEY, at INTEGER NOT NULL);
-    CREATE TABLE IF NOT EXISTS feed_cache (channel_id TEXT PRIMARY KEY, json TEXT NOT NULL, fetched_at INTEGER NOT NULL);
-    CREATE TABLE IF NOT EXISTS saved_playlists (playlist_id TEXT PRIMARY KEY, json TEXT NOT NULL, added_at INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS downloads (id TEXT PRIMARY KEY, video_json TEXT NOT NULL, mode TEXT NOT NULL, quality_label TEXT NOT NULL, path TEXT NOT NULL, is_hls_bundle INTEGER NOT NULL DEFAULT 0, size_bytes INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL, error TEXT, created_at INTEGER NOT NULL, subtitle_path TEXT, subtitle_lang TEXT, audio_lang TEXT);
     CREATE TABLE IF NOT EXISTS uploads (
         id TEXT PRIMARY KEY,
@@ -451,7 +436,6 @@ pub struct Store {
     db: Mutex<Connection>,
     settings: RwLock<Arc<Settings>>,
     write_lock: Mutex<()>,
-    pub(crate) recommend_cache: Mutex<Option<(Vec<Item>, Instant, u64)>>,
 }
 
 impl Store {
@@ -490,23 +474,23 @@ impl Store {
             }
         }
 
-        let protected_count: i64 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM playlists WHERE protected=1",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap_or(0);
-        if protected_count == 0 {
-            let now = yt_core::json::now_unix();
-            conn.execute(
-                "INSERT INTO playlists(name, created_at, protected) VALUES ('Watch later', ?1, 1)",
-                [now],
-            )?;
-            conn.execute(
-                "INSERT INTO playlists(name, created_at, protected) VALUES ('Favorites', ?1, 1)",
-                [now + 1],
-            )?;
+        let had_legacy: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN ('playlists','playlist_items','saved_playlists','subscriptions','history','search_history','feed_cache')",
+            [],
+            |r| r.get(0),
+        )?;
+        conn.execute_batch(
+            "DROP TABLE IF EXISTS playlists;
+             DROP TABLE IF EXISTS playlist_items;
+             DROP TABLE IF EXISTS saved_playlists;
+             DROP TABLE IF EXISTS subscriptions;
+             DROP TABLE IF EXISTS history;
+             DROP TABLE IF EXISTS search_history;
+             DROP TABLE IF EXISTS feed_cache;
+             DELETE FROM kv WHERE key LIKE 'rating:%' OR key LIKE 'recommend%' OR key = 'sub_manager_whitelist';",
+        )?;
+        if had_legacy > 0 {
+            let _ = conn.execute_batch("VACUUM;");
         }
 
         let settings_path = data_dir.join("settings.json");
@@ -535,7 +519,6 @@ impl Store {
             db: Mutex::new(conn),
             settings: RwLock::new(Arc::new(settings)),
             write_lock: Mutex::new(()),
-            recommend_cache: Mutex::new(None),
         }))
     }
 
@@ -584,13 +567,9 @@ impl Store {
     }
 
     pub fn clear_caches(&self) {
-        *self.recommend_cache.lock() = None;
         let conn = self.db.lock();
-        if let Err(err) = conn.execute("DELETE FROM feed_cache", []) {
-            tracing::warn!(error = %err, "failed to clear feed cache");
-        }
         if let Err(err) = conn.execute(
-            "DELETE FROM kv WHERE key LIKE 'recommend%' OR key LIKE 'cache:%'",
+            "DELETE FROM kv WHERE key LIKE 'cache:%' OR key LIKE 'recommend%'",
             [],
         ) {
             tracing::warn!(error = %err, "failed to clear cached kv entries");
@@ -628,190 +607,6 @@ impl Store {
         }
     }
 
-    pub fn subscriptions(&self) -> Vec<Subscription> {
-        let conn = self.db.lock();
-        let Ok(mut st) =
-            conn.prepare("SELECT channel_id, name, avatar FROM subscriptions ORDER BY name COLLATE NOCASE")
-        else {
-            return Vec::new();
-        };
-        let Ok(rows) = st.query_map([], |r| {
-            Ok(Subscription {
-                channel_id: r.get(0)?,
-                name: r.get(1)?,
-                avatar: r.get(2)?,
-            })
-        }) else {
-            return Vec::new();
-        };
-        rows.filter_map(std::result::Result::ok).collect()
-    }
-
-    pub fn is_subscribed(&self, channel_id: &str) -> bool {
-        self.db
-            .lock()
-            .query_row(
-                "SELECT 1 FROM subscriptions WHERE channel_id=?1",
-                [channel_id],
-                |_| Ok(()),
-            )
-            .optional()
-            .ok()
-            .flatten()
-            .is_some()
-    }
-
-    pub fn subscribe(&self, channel_id: &str, name: &str, avatar: Option<&str>) {
-        if let Err(err) = self.db.lock().execute(
-            "INSERT INTO subscriptions(channel_id, name, avatar, added_at) VALUES (?1, ?2, ?3, ?4)
-             ON CONFLICT(channel_id) DO UPDATE SET name=excluded.name, avatar=COALESCE(excluded.avatar, avatar)",
-            params![channel_id, name, avatar, yt_core::json::now_unix()],
-        ) {
-            tracing::warn!(channel_id, error = %err, "failed to save subscription");
-        }
-    }
-
-    pub fn unsubscribe(&self, channel_id: &str) {
-        let conn = self.db.lock();
-        if let Err(err) = conn.execute("DELETE FROM subscriptions WHERE channel_id=?1", [channel_id])
-        {
-            tracing::warn!(channel_id, error = %err, "failed to delete subscription");
-        }
-        if let Err(err) = conn.execute("DELETE FROM feed_cache WHERE channel_id=?1", [channel_id]) {
-            tracing::warn!(channel_id, error = %err, "failed to clear feed cache for channel");
-        }
-    }
-
-    pub fn subscriptions_with_added_at(&self) -> Vec<(Subscription, i64)> {
-        let conn = self.db.lock();
-        let Ok(mut st) = conn.prepare(
-            "SELECT channel_id, name, avatar, added_at FROM subscriptions ORDER BY name COLLATE NOCASE",
-        ) else {
-            return Vec::new();
-        };
-        let Ok(rows) = st.query_map([], |r| {
-            Ok((
-                Subscription {
-                    channel_id: r.get(0)?,
-                    name: r.get(1)?,
-                    avatar: r.get(2)?,
-                },
-                r.get::<_, i64>(3)?,
-            ))
-        }) else {
-            return Vec::new();
-        };
-        rows.filter_map(std::result::Result::ok).collect()
-    }
-
-    pub fn history_count(&self) -> usize {
-        self.db
-            .lock()
-            .query_row("SELECT COUNT(*) FROM history", [], |r| r.get::<_, i64>(0))
-            .unwrap_or(0)
-            .max(0) as usize
-    }
-
-    pub fn channel_interaction_stats(&self) -> HashMap<String, ChannelInteractionStats> {
-        let subs = self.subscriptions_with_added_at();
-        let mut stats: HashMap<String, ChannelInteractionStats> = HashMap::with_capacity(subs.len());
-        let mut name_to_id: HashMap<String, String> = HashMap::with_capacity(subs.len());
-        for (sub, added_at) in subs {
-            let trimmed_name = sub.name.trim().to_lowercase();
-            if !trimmed_name.is_empty() {
-                name_to_id
-                    .entry(trimmed_name)
-                    .or_insert_with(|| sub.channel_id.clone());
-            }
-            stats.insert(
-                sub.channel_id.clone(),
-                ChannelInteractionStats {
-                    channel_id: sub.channel_id,
-                    watched_videos: 0,
-                    total_watch_secs: 0.0,
-                    last_watched_at: None,
-                    subscribed_at: added_at,
-                },
-            );
-        }
-        if stats.is_empty() {
-            return stats;
-        }
-
-        let rows: Vec<(String, i64, f64)> = {
-            let conn = self.db.lock();
-            let Ok(mut st) = conn.prepare("SELECT json, watched_at, progress FROM history") else {
-                return stats;
-            };
-            let Ok(mapped) = st.query_map([], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, i64>(1)?,
-                    r.get::<_, f64>(2)?,
-                ))
-            }) else {
-                return stats;
-            };
-            mapped.filter_map(std::result::Result::ok).collect()
-        };
-
-        for (json_str, watched_at, progress) in rows {
-            let Ok(v) = serde_json::from_str::<VideoItem>(&json_str) else {
-                continue;
-            };
-            let target_id = v
-                .channel_id
-                .as_deref()
-                .map(str::trim)
-                .filter(|cid| !cid.is_empty() && stats.contains_key(*cid))
-                .map(str::to_string)
-                .or_else(|| {
-                    let key = v.channel_name.trim().to_lowercase();
-                    name_to_id.get(&key).cloned()
-                });
-            let Some(cid) = target_id else {
-                continue;
-            };
-            if let Some(entry) = stats.get_mut(&cid) {
-                entry.watched_videos += 1;
-                if progress.is_finite() && progress > 0.0 {
-                    entry.total_watch_secs += progress;
-                }
-                entry.last_watched_at =
-                    Some(entry.last_watched_at.map_or(watched_at, |cur| cur.max(watched_at)));
-            }
-        }
-        stats
-    }
-
-    pub fn subscription_whitelist(&self) -> std::collections::HashSet<String> {
-        let conn = self.db.lock();
-        load_kv_json::<Vec<String>>(&conn, "sub_manager_whitelist")
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|id| !id.trim().is_empty())
-            .collect()
-    }
-
-    pub fn set_subscription_whitelisted(&self, channel_id: &str, protected: bool) {
-        let cid = channel_id.trim();
-        if cid.is_empty() {
-            return;
-        }
-        let mut set = self.subscription_whitelist();
-        if protected {
-            set.insert(cid.to_string());
-        } else {
-            set.remove(cid);
-        }
-        let mut list: Vec<String> = set.into_iter().collect();
-        list.sort();
-        let conn = self.db.lock();
-        if let Err(err) = save_kv_json(&conn, "sub_manager_whitelist", &list) {
-            tracing::warn!(channel_id = cid, error = %err, "failed to save subscription whitelist");
-        }
-    }
-
     pub fn sub_cleanup_rules(&self) -> SubCleanupRules {
         let conn = self.db.lock();
         load_kv_json::<SubCleanupRules>(&conn, "sub_manager_rules").unwrap_or_default()
@@ -821,741 +616,6 @@ impl Store {
         let conn = self.db.lock();
         if let Err(err) = save_kv_json(&conn, "sub_manager_rules", rules) {
             tracing::warn!(error = %err, "failed to save subscription cleanup rules");
-        }
-    }
-
-    pub fn feed_cache_get(&self, channel_id: &str) -> Option<(Vec<VideoItem>, i64)> {
-        self.db
-            .lock()
-            .query_row(
-                "SELECT json, fetched_at FROM feed_cache WHERE channel_id=?1",
-                [channel_id],
-                |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
-            )
-            .optional()
-            .ok()
-            .flatten()
-            .and_then(|(j, t)| serde_json::from_str(&j).ok().map(|v| (v, t)))
-    }
-
-    pub fn feed_cache_put(&self, channel_id: &str, videos: &[VideoItem]) {
-        let Ok(json) = serde_json::to_string(videos) else {
-            return;
-        };
-        if let Err(err) = self.db.lock().execute(
-            "INSERT INTO feed_cache(channel_id, json, fetched_at) VALUES (?1, ?2, ?3)
-             ON CONFLICT(channel_id) DO UPDATE SET json=excluded.json, fetched_at=excluded.fetched_at",
-            params![channel_id, json, yt_core::json::now_unix()],
-        ) {
-            tracing::warn!(channel_id, error = %err, "failed to update feed cache");
-        }
-    }
-
-    pub fn history_add(&self, v: &VideoItem) {
-        if !self.settings_snapshot().history_enabled {
-            return;
-        }
-        let Ok(json) = serde_json::to_string(v) else {
-            return;
-        };
-        if let Err(err) = self.db.lock().execute(
-            "INSERT INTO history(video_id, json, watched_at) VALUES (?1, ?2, ?3)
-             ON CONFLICT(video_id) DO UPDATE SET json=excluded.json, watched_at=excluded.watched_at",
-            params![v.id, json, yt_core::json::now_unix()],
-        ) {
-            tracing::warn!(video_id = %v.id, error = %err, "failed to record watch history");
-        }
-    }
-
-    pub fn history_progress(&self, video_id: &str, progress: f64, duration: f64) {
-        if !self.settings_snapshot().history_enabled {
-            return;
-        }
-        if let Err(err) = self.db.lock().execute(
-            "UPDATE history SET progress=?2, duration=?3 WHERE video_id=?1",
-            params![video_id, progress, duration],
-        ) {
-            tracing::warn!(video_id, error = %err, "failed to update history progress");
-        }
-    }
-
-    pub fn history_list(&self, query: &str, limit: usize) -> Vec<HistoryEntry> {
-        let conn = self.db.lock();
-        let Ok(mut st) =
-            conn.prepare("SELECT json, watched_at, progress, duration FROM history ORDER BY watched_at DESC")
-        else {
-            return Vec::new();
-        };
-        let Ok(rows) = st.query_map([], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, i64>(1)?,
-                r.get::<_, f64>(2)?,
-                r.get::<_, f64>(3)?,
-            ))
-        }) else {
-            return Vec::new();
-        };
-        let q = query.to_lowercase();
-        rows.filter_map(std::result::Result::ok)
-            .filter_map(|(j, t, p, d)| {
-                let video: VideoItem = serde_json::from_str(&j).ok()?;
-                Some(HistoryEntry {
-                    video,
-                    watched_at: t,
-                    progress: p,
-                    duration: d,
-                })
-            })
-            .filter(|h| {
-                q.is_empty()
-                    || h.video.title.to_lowercase().contains(&q)
-                    || h.video.channel_name.to_lowercase().contains(&q)
-            })
-            .take(limit)
-            .collect()
-    }
-
-    pub fn progress_map(&self) -> HashMap<String, (f64, f64)> {
-        let conn = self.db.lock();
-        let Ok(mut st) = conn.prepare("SELECT video_id, progress, duration FROM history") else {
-            return HashMap::new();
-        };
-        let Ok(rows) = st.query_map([], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                (r.get::<_, f64>(1)?, r.get::<_, f64>(2)?),
-            ))
-        }) else {
-            return HashMap::new();
-        };
-        rows.filter_map(std::result::Result::ok).collect()
-    }
-
-    pub fn history_remove(&self, video_id: &str) {
-        if let Err(err) = self
-            .db
-            .lock()
-            .execute("DELETE FROM history WHERE video_id=?1", [video_id])
-        {
-            tracing::warn!(video_id, error = %err, "failed to remove history item");
-        }
-    }
-
-    pub fn history_clear(&self) {
-        if let Err(err) = self.db.lock().execute("DELETE FROM history", []) {
-            tracing::warn!(error = %err, "failed to clear history");
-        }
-    }
-
-    pub fn prune_history_older_than(&self, days: u32) -> usize {
-        if days == 0 {
-            return 0;
-        }
-        let cutoff = yt_core::json::now_unix()
-            .saturating_sub(i64::from(days).saturating_mul(86_400));
-        let mut conn = self.db.lock();
-        let Ok(tx) = conn.transaction() else {
-            return 0;
-        };
-        let removed = match tx.execute("DELETE FROM history WHERE watched_at < ?1", [cutoff]) {
-            Ok(n) => n,
-            Err(err) => {
-                tracing::warn!(days, error = %err, "failed to prune watch history");
-                return 0;
-            }
-        };
-        if let Err(err) = tx.commit() {
-            tracing::warn!(days, error = %err, "failed to commit history prune");
-            return 0;
-        }
-        removed
-    }
-
-    pub fn search_history_add(&self, q: &str) {
-        let trimmed = q.trim();
-        if !self.settings_snapshot().search_history_enabled || trimmed.is_empty() {
-            return;
-        }
-        if let Err(err) = self.db.lock().execute(
-            "INSERT INTO search_history(query, at) VALUES (?1, ?2)
-             ON CONFLICT(query) DO UPDATE SET at=excluded.at",
-            params![trimmed, yt_core::json::now_unix()],
-        ) {
-            tracing::warn!(error = %err, "failed to add search history");
-        }
-    }
-
-    pub fn search_history(&self, prefix: &str, limit: usize) -> Vec<String> {
-        let conn = self.db.lock();
-        let Ok(mut st) = conn.prepare(
-            "SELECT query FROM search_history WHERE query LIKE ?1 ESCAPE '\\' ORDER BY at DESC LIMIT ?2",
-        ) else {
-            return Vec::new();
-        };
-        let escaped = prefix
-            .replace('\\', "\\\\")
-            .replace('%', "\\%")
-            .replace('_', "\\_");
-        let Ok(rows) = st.query_map(params![format!("{escaped}%"), limit as i64], |r| r.get(0))
-        else {
-            return Vec::new();
-        };
-        rows.filter_map(std::result::Result::ok).collect()
-    }
-
-    pub fn search_history_remove(&self, q: &str) {
-        if let Err(err) = self
-            .db
-            .lock()
-            .execute("DELETE FROM search_history WHERE query=?1", [q])
-        {
-            tracing::warn!(error = %err, "failed to remove search history item");
-        }
-    }
-
-    pub fn search_history_clear(&self) {
-        if let Err(err) = self.db.lock().execute("DELETE FROM search_history", []) {
-            tracing::warn!(error = %err, "failed to clear search history");
-        }
-    }
-
-    pub fn search_history_entries(&self) -> Vec<(String, i64)> {
-        let conn = self.db.lock();
-        let Ok(mut st) =
-            conn.prepare("SELECT query, at FROM search_history ORDER BY at DESC, query ASC")
-        else {
-            return Vec::new();
-        };
-        let Ok(rows) = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))
-        else {
-            return Vec::new();
-        };
-        rows.filter_map(std::result::Result::ok).collect()
-    }
-
-    pub fn playlists(&self) -> Vec<LocalPlaylist> {
-        let conn = self.db.lock();
-        let Ok(mut st) = conn.prepare(
-            "SELECT p.id, p.name, p.protected,
-                    (SELECT COUNT(*) FROM playlist_items i WHERE i.playlist_id=p.id),
-                    (SELECT json FROM playlist_items i WHERE i.playlist_id=p.id ORDER BY position LIMIT 1),
-                    p.yt_id
-             FROM playlists p
-             ORDER BY p.protected DESC, p.created_at",
-        ) else {
-            return Vec::new();
-        };
-        let Ok(rows) = st.query_map([], |r| {
-            let first_json: Option<String> = r.get(4)?;
-            Ok(LocalPlaylist {
-                id: r.get(0)?,
-                name: r.get(1)?,
-                protected: r.get::<_, i64>(2)? != 0,
-                count: r.get::<_, i64>(3)? as usize,
-                thumbnail: first_json
-                    .and_then(|j| serde_json::from_str::<VideoItem>(&j).ok())
-                    .map(|v| v.thumbnail),
-                yt_id: r.get(5)?,
-            })
-        }) else {
-            return Vec::new();
-        };
-        rows.filter_map(std::result::Result::ok).collect()
-    }
-
-    pub fn playlist_set_yt_id(&self, id: i64, yt_id: Option<&str>) {
-        if let Err(err) = self
-            .db
-            .lock()
-            .execute("UPDATE playlists SET yt_id=?2 WHERE id=?1", params![id, yt_id])
-        {
-            tracing::warn!(playlist_id = id, error = %err, "failed to update playlist yt_id");
-        }
-    }
-
-    pub fn playlist_by_yt_id(&self, yt_id: &str) -> Option<i64> {
-        self.db
-            .lock()
-            .query_row(
-                "SELECT id FROM playlists WHERE yt_id=?1 LIMIT 1",
-                [yt_id],
-                |r| r.get(0),
-            )
-            .optional()
-            .ok()
-            .flatten()
-    }
-
-    pub fn playlist_find_by_name_unlinked(&self, name: &str) -> Option<i64> {
-        let trimmed = name.trim();
-        if trimmed.is_empty() {
-            return None;
-        }
-        self.db
-            .lock()
-            .query_row(
-                "SELECT id FROM playlists
-                 WHERE protected=0 AND (yt_id IS NULL OR trim(yt_id)='') AND lower(trim(name))=lower(trim(?1))
-                 ORDER BY id ASC
-                 LIMIT 1",
-                [trimmed],
-                |r| r.get(0),
-            )
-            .optional()
-            .ok()
-            .flatten()
-    }
-
-    pub fn playlist_upsert_remote(&self, yt_id: &str, title: &str) -> (i64, bool) {
-        let clean_yt_id = yt_id.trim();
-        if clean_yt_id.is_empty() {
-            return (0, false);
-        }
-        let raw_title = title.trim();
-        let effective_title = if raw_title.is_empty() {
-            "Playlist"
-        } else {
-            raw_title
-        };
-        let conn = self.db.lock();
-
-        if let Ok(Some((id, cur_name, prot))) = conn
-            .query_row(
-                "SELECT id, name, protected FROM playlists WHERE yt_id=?1 LIMIT 1",
-                [clean_yt_id],
-                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?)),
-            )
-            .optional()
-        {
-            if prot == 0
-                && !raw_title.is_empty()
-                && cur_name != raw_title
-                && let Err(err) = conn.execute(
-                    "UPDATE playlists SET name=?2 WHERE id=?1",
-                    params![id, raw_title],
-                )
-            {
-                tracing::warn!(playlist_id = id, error = %err, "failed to sync playlist title");
-            }
-            return (id, false);
-        }
-
-        if !raw_title.is_empty()
-            && let Ok(Some(id)) = conn
-                .query_row(
-                    "SELECT id FROM playlists
-                     WHERE protected=0 AND (yt_id IS NULL OR trim(yt_id)='') AND lower(trim(name))=lower(trim(?1))
-                     ORDER BY id ASC
-                     LIMIT 1",
-                    [raw_title],
-                    |r| r.get::<_, i64>(0),
-                )
-                .optional()
-        {
-            if let Err(err) = conn.execute(
-                "UPDATE playlists SET yt_id=?2 WHERE id=?1",
-                params![id, clean_yt_id],
-            ) {
-                tracing::warn!(playlist_id = id, yt_id = clean_yt_id, error = %err, "failed to link playlist yt_id");
-            }
-            return (id, false);
-        }
-
-        if let Err(err) = conn.execute(
-            "INSERT INTO playlists(name, created_at, protected, yt_id) VALUES (?1, ?2, 0, ?3)",
-            params![effective_title, yt_core::json::now_unix(), clean_yt_id],
-        ) {
-            tracing::warn!(yt_id = clean_yt_id, error = %err, "failed to insert remote playlist");
-            return (0, false);
-        }
-        (conn.last_insert_rowid(), true)
-    }
-
-    pub fn playlist_sync_items(&self, playlist_id: i64, videos: &[VideoItem]) -> usize {
-        if playlist_id <= 0 {
-            return 0;
-        }
-        let mut conn = self.db.lock();
-        let Ok(tx) = conn.transaction() else {
-            return 0;
-        };
-
-        let existing_added: HashMap<String, i64> = {
-            let Ok(mut st) = tx.prepare(
-                "SELECT video_id, added_at FROM playlist_items WHERE playlist_id=?1",
-            ) else {
-                return 0;
-            };
-            let Ok(rows) = st.query_map([playlist_id], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
-            }) else {
-                return 0;
-            };
-            rows.filter_map(std::result::Result::ok).collect()
-        };
-
-        let mut deduped = Vec::with_capacity(videos.len());
-        let mut seen = HashSet::with_capacity(videos.len());
-        for v in videos {
-            let vid = v.id.trim();
-            if vid.is_empty() || !seen.insert(vid.to_string()) {
-                continue;
-            }
-            let Ok(json) = serde_json::to_string(v) else {
-                continue;
-            };
-            deduped.push((vid.to_string(), json));
-        }
-
-        let newly_added = deduped
-            .iter()
-            .filter(|(vid, _)| !existing_added.contains_key(vid))
-            .count();
-
-        if let Err(err) = tx.execute(
-            "DELETE FROM playlist_items WHERE playlist_id=?1",
-            [playlist_id],
-        ) {
-            tracing::warn!(playlist_id, error = %err, "failed to clear playlist items during sync");
-            return 0;
-        }
-
-        let now = yt_core::json::now_unix();
-        for (pos, (vid, json)) in deduped.into_iter().enumerate() {
-            let added_at = existing_added.get(&vid).copied().unwrap_or(now);
-            if let Err(err) = tx.execute(
-                "INSERT INTO playlist_items(playlist_id, video_id, json, added_at, position) VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![playlist_id, vid, json, added_at, pos as i64],
-            ) {
-                tracing::warn!(playlist_id, video_id = vid, error = %err, "failed to insert synced playlist item");
-                return 0;
-            }
-        }
-
-        if let Err(err) = tx.commit() {
-            tracing::warn!(playlist_id, error = %err, "failed to commit playlist items sync");
-            return 0;
-        }
-        newly_added
-    }
-
-    pub fn playlist_delete_by_yt_id(&self, yt_id: &str) {
-        let clean = yt_id.trim();
-        if clean.is_empty() {
-            return;
-        }
-        let mut conn = self.db.lock();
-        let Ok(tx) = conn.transaction() else {
-            return;
-        };
-        let ids: Vec<i64> = {
-            let Ok(mut st) = tx.prepare(
-                "SELECT id FROM playlists WHERE yt_id=?1 AND protected=0",
-            ) else {
-                return;
-            };
-            let Ok(rows) = st.query_map([clean], |r| r.get::<_, i64>(0)) else {
-                return;
-            };
-            rows.filter_map(std::result::Result::ok).collect()
-        };
-        for id in ids {
-            let _ = tx.execute("DELETE FROM playlist_items WHERE playlist_id=?1", [id]);
-            let _ = tx.execute("DELETE FROM playlists WHERE id=?1 AND protected=0", [id]);
-        }
-        if let Err(err) = tx.commit() {
-            tracing::warn!(yt_id = clean, error = %err, "failed to delete playlist by yt_id");
-        }
-    }
-
-    pub fn playlist_create(&self, name: &str) -> i64 {
-        let conn = self.db.lock();
-        if let Err(err) = conn.execute(
-            "INSERT INTO playlists(name, created_at) VALUES (?1, ?2)",
-            params![name, yt_core::json::now_unix()],
-        ) {
-            tracing::warn!(name, error = %err, "failed to create playlist");
-            return 0;
-        }
-        conn.last_insert_rowid()
-    }
-
-    pub fn playlist_rename(&self, id: i64, name: &str) {
-        if let Err(err) = self
-            .db
-            .lock()
-            .execute("UPDATE playlists SET name=?2 WHERE id=?1", params![id, name])
-        {
-            tracing::warn!(playlist_id = id, error = %err, "failed to rename playlist");
-        }
-    }
-
-    pub fn playlist_delete(&self, id: i64) {
-        let conn = self.db.lock();
-        match conn.execute("DELETE FROM playlists WHERE id=?1 AND protected=0", [id]) {
-            Ok(0) => {}
-            Ok(_) => {
-                if let Err(err) =
-                    conn.execute("DELETE FROM playlist_items WHERE playlist_id=?1", [id])
-                {
-                    tracing::warn!(playlist_id = id, error = %err, "failed to delete playlist items");
-                }
-            }
-            Err(err) => {
-                tracing::warn!(playlist_id = id, error = %err, "failed to delete playlist");
-            }
-        }
-    }
-
-    pub fn playlist_items(&self, id: i64) -> Vec<VideoItem> {
-        let conn = self.db.lock();
-        let Ok(mut st) = conn.prepare(
-            "SELECT json FROM playlist_items WHERE playlist_id=?1 ORDER BY position",
-        ) else {
-            return Vec::new();
-        };
-        let Ok(rows) = st.query_map([id], |r| r.get::<_, String>(0)) else {
-            return Vec::new();
-        };
-        rows.filter_map(std::result::Result::ok)
-            .filter_map(|j| serde_json::from_str(&j).ok())
-            .collect()
-    }
-
-    pub fn playlist_add(&self, id: i64, v: &VideoItem) {
-        let Ok(json) = serde_json::to_string(v) else {
-            return;
-        };
-        let conn = self.db.lock();
-        let pos: i64 = conn
-            .query_row(
-                "SELECT COALESCE(MAX(position), -1) + 1 FROM playlist_items WHERE playlist_id=?1",
-                [id],
-                |r| r.get(0),
-            )
-            .unwrap_or(0);
-        if let Err(err) = conn.execute(
-            "INSERT OR IGNORE INTO playlist_items(playlist_id, video_id, json, added_at, position) VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![id, v.id, json, yt_core::json::now_unix(), pos],
-        ) {
-            tracing::warn!(playlist_id = id, video_id = %v.id, error = %err, "failed to add playlist item");
-        }
-    }
-
-    pub fn playlist_remove(&self, id: i64, video_id: &str) {
-        if let Err(err) = self.db.lock().execute(
-            "DELETE FROM playlist_items WHERE playlist_id=?1 AND video_id=?2",
-            params![id, video_id],
-        ) {
-            tracing::warn!(playlist_id = id, video_id, error = %err, "failed to remove playlist item");
-        }
-    }
-
-    pub fn playlist_contains(&self, id: i64, video_id: &str) -> bool {
-        self.db
-            .lock()
-            .query_row(
-                "SELECT 1 FROM playlist_items WHERE playlist_id=?1 AND video_id=?2",
-                params![id, video_id],
-                |_| Ok(()),
-            )
-            .optional()
-            .ok()
-            .flatten()
-            .is_some()
-    }
-
-    pub fn playlist_move(&self, id: i64, video_id: &str, delta: i64) {
-        let mut conn = self.db.lock();
-        let mut ids: Vec<String> = {
-            let Ok(mut st) = conn.prepare(
-                "SELECT video_id FROM playlist_items WHERE playlist_id=?1 ORDER BY position",
-            ) else {
-                return;
-            };
-            let Ok(rows) = st.query_map([id], |r| r.get(0)) else {
-                return;
-            };
-            rows.filter_map(std::result::Result::ok).collect()
-        };
-        let Some(idx) = ids.iter().position(|v| v == video_id) else {
-            return;
-        };
-        let target = idx as i64 + delta;
-        if target < 0 || target >= ids.len() as i64 {
-            return;
-        }
-        ids.swap(idx, target as usize);
-        let Ok(tx) = conn.transaction() else {
-            return;
-        };
-        for (i, vid) in ids.iter().enumerate() {
-            if let Err(err) = tx.execute(
-                "UPDATE playlist_items SET position=?3 WHERE playlist_id=?1 AND video_id=?2",
-                params![id, vid, i as i64],
-            ) {
-                tracing::warn!(playlist_id = id, video_id = vid, error = %err, "failed to reorder playlist item");
-                return;
-            }
-        }
-        if let Err(err) = tx.commit() {
-            tracing::warn!(playlist_id = id, error = %err, "failed to commit playlist reorder");
-        }
-    }
-
-    pub fn saved_playlists(&self) -> Vec<PlaylistItem> {
-        let conn = self.db.lock();
-        let Ok(mut st) = conn.prepare("SELECT json FROM saved_playlists ORDER BY added_at DESC")
-        else {
-            return Vec::new();
-        };
-        let Ok(rows) = st.query_map([], |r| r.get::<_, String>(0)) else {
-            return Vec::new();
-        };
-        rows.filter_map(std::result::Result::ok)
-            .filter_map(|j| serde_json::from_str(&j).ok())
-            .collect()
-    }
-
-    pub fn save_playlist(&self, p: &PlaylistItem, save: bool) {
-        let conn = self.db.lock();
-        let res = if save {
-            let Ok(json) = serde_json::to_string(p) else {
-                return;
-            };
-            conn.execute(
-                "INSERT OR REPLACE INTO saved_playlists(playlist_id, json, added_at) VALUES (?1, ?2, ?3)",
-                params![p.id, json, yt_core::json::now_unix()],
-            )
-        } else {
-            conn.execute(
-                "DELETE FROM saved_playlists WHERE playlist_id=?1",
-                [&p.id],
-            )
-        };
-        if let Err(err) = res {
-            tracing::warn!(playlist_id = %p.id, error = %err, "failed to update saved playlist");
-        }
-    }
-
-    pub fn is_playlist_saved(&self, id: &str) -> bool {
-        self.db
-            .lock()
-            .query_row(
-                "SELECT 1 FROM saved_playlists WHERE playlist_id=?1",
-                [id],
-                |_| Ok(()),
-            )
-            .optional()
-            .ok()
-            .flatten()
-            .is_some()
-    }
-
-    pub fn merge_remote_saved_playlists(&self, playlists: &[PlaylistItem]) -> usize {
-        if playlists.is_empty() {
-            return 0;
-        }
-        let mut conn = self.db.lock();
-        let Ok(tx) = conn.transaction() else {
-            return 0;
-        };
-        let mut existing: HashSet<String> = {
-            let Ok(mut st) = tx.prepare("SELECT playlist_id FROM saved_playlists") else {
-                return 0;
-            };
-            let Ok(rows) = st.query_map([], |r| r.get::<_, String>(0)) else {
-                return 0;
-            };
-            rows.filter_map(std::result::Result::ok).collect()
-        };
-        let now = yt_core::json::now_unix();
-        let mut added = 0usize;
-        for pl in playlists {
-            let pid = pl.id.trim();
-            if pid.is_empty() || pid == "WL" || pid == "LL" {
-                continue;
-            }
-            let Ok(json) = serde_json::to_string(pl) else {
-                continue;
-            };
-            if existing.insert(pid.to_string()) {
-                added += 1;
-            }
-            if let Err(err) = tx.execute(
-                "INSERT OR REPLACE INTO saved_playlists(playlist_id, json, added_at) VALUES (?1, ?2, ?3)",
-                params![pid, json, now],
-            ) {
-                tracing::warn!(playlist_id = pid, error = %err, "failed to merge saved playlist");
-                return 0;
-            }
-        }
-        if let Err(err) = tx.commit() {
-            tracing::warn!(error = %err, "failed to commit saved playlists merge");
-            return 0;
-        }
-        added
-    }
-
-    pub fn rating(&self, video_id: &str) -> i8 {
-        self.kv_get(&format!("rating:{video_id}"))
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(0)
-    }
-
-    pub fn set_rating(&self, video_id: &str, r: i8) {
-        self.kv_set(&format!("rating:{video_id}"), &r.to_string());
-    }
-
-    pub fn all_ratings(&self) -> BTreeMap<String, i8> {
-        let conn = self.db.lock();
-        let Ok(mut st) = conn.prepare("SELECT key, value FROM kv WHERE key LIKE 'rating:%'") else {
-            return BTreeMap::new();
-        };
-        let Ok(rows) = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
-        else {
-            return BTreeMap::new();
-        };
-        let mut map = BTreeMap::new();
-        for (key, raw_val) in rows.filter_map(std::result::Result::ok) {
-            let Some(vid) = key.strip_prefix("rating:") else {
-                continue;
-            };
-            if vid.trim().is_empty() {
-                continue;
-            }
-            let parsed = serde_json::from_str::<String>(&raw_val)
-                .ok()
-                .and_then(|s| s.trim().parse::<i8>().ok())
-                .or_else(|| raw_val.trim().parse::<i8>().ok());
-            if let Some(val) = parsed {
-                map.insert(vid.to_string(), val);
-            }
-        }
-        map
-    }
-
-    pub fn set_ratings_bulk(&self, map: &BTreeMap<String, i8>) {
-        if map.is_empty() {
-            return;
-        }
-        let mut conn = self.db.lock();
-        let Ok(tx) = conn.transaction() else {
-            return;
-        };
-        for (vid, &r) in map {
-            let trimmed = vid.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            if let Err(err) = save_kv_json(&tx, &format!("rating:{trimmed}"), &r.to_string()) {
-                tracing::warn!(video_id = trimmed, error = %err, "failed to save rating in bulk");
-                return;
-            }
-        }
-        if let Err(err) = tx.commit() {
-            tracing::warn!(error = %err, "failed to commit bulk ratings");
         }
     }
 
@@ -1691,201 +751,6 @@ impl Store {
         vault.active_id = None;
         save_accounts_vault_conn(&conn, &vault);
         (removed, vault)
-    }
-
-    pub fn import_history_entry(&self, v: &VideoItem, watched_at: i64, progress: f64, duration: f64) {
-        let conn = self.db.lock();
-        if let Err(err) = import_history_with_conn(&conn, v, watched_at, progress, duration) {
-            tracing::warn!(video_id = %v.id, error = %err, "failed to import history entry");
-        }
-    }
-
-    pub fn merge_remote_subscriptions(&self, channels: &[yt_core::ChannelItem]) -> usize {
-        if channels.is_empty() {
-            return 0;
-        }
-        let mut conn = self.db.lock();
-        let Ok(tx) = conn.transaction() else {
-            return 0;
-        };
-        let now = yt_core::json::now_unix();
-        let mut added = 0usize;
-        for ch in channels {
-            if upsert_subscription_tx(
-                &tx,
-                &ch.id,
-                &ch.name,
-                ch.avatar.as_deref(),
-                now,
-            ) {
-                added += 1;
-            }
-        }
-        if let Err(err) = tx.commit() {
-            tracing::warn!(error = %err, "failed to commit remote subscriptions merge");
-            return 0;
-        }
-        added
-    }
-
-    pub fn reconcile_remote_subscriptions(&self, channels: &[yt_core::ChannelItem]) -> (usize, usize) {
-        if channels.is_empty() {
-            return (0, 0);
-        }
-        let mut remote_ids = HashSet::with_capacity(channels.len());
-        for ch in channels {
-            let cid = ch.id.trim();
-            if !cid.is_empty() {
-                remote_ids.insert(cid.to_string());
-            }
-        }
-        if remote_ids.is_empty() {
-            return (0, 0);
-        }
-
-        let mut conn = self.db.lock();
-        let Ok(tx) = conn.transaction() else {
-            return (0, 0);
-        };
-        let now = yt_core::json::now_unix();
-        let mut added = 0usize;
-        for ch in channels {
-            if upsert_subscription_tx(
-                &tx,
-                &ch.id,
-                &ch.name,
-                ch.avatar.as_deref(),
-                now,
-            ) {
-                added += 1;
-            }
-        }
-
-        let local_ids: Vec<String> = {
-            let Ok(mut st) = tx.prepare("SELECT channel_id FROM subscriptions") else {
-                return (0, 0);
-            };
-            let Ok(rows) = st.query_map([], |r| r.get::<_, String>(0)) else {
-                return (0, 0);
-            };
-            rows.filter_map(std::result::Result::ok).collect()
-        };
-
-        let mut removed = 0usize;
-        for local_id in local_ids {
-            if !remote_ids.contains(&local_id)
-                && let Ok(n) = tx.execute("DELETE FROM subscriptions WHERE channel_id=?1", [&local_id])
-            {
-                removed += n;
-            }
-        }
-
-        if let Err(err) = tx.commit() {
-            tracing::warn!(error = %err, "failed to commit remote subscriptions reconciliation");
-            return (0, 0);
-        }
-        (added, removed)
-    }
-
-    pub fn merge_remote_history(&self, videos: &[VideoItem]) -> usize {
-        if videos.is_empty() {
-            return 0;
-        }
-        let mut conn = self.db.lock();
-        let Ok(tx) = conn.transaction() else {
-            return 0;
-        };
-        let now = yt_core::json::now_unix();
-        let mut added = 0usize;
-        for (i, v) in videos.iter().enumerate() {
-            if v.id.trim().is_empty() {
-                continue;
-            }
-            let Ok(json) = serde_json::to_string(v) else {
-                continue;
-            };
-            let watched_at = now - (i as i64) * 60;
-            let duration = v.duration_secs.unwrap_or(0) as f64;
-            let seeded_progress = match (v.watched_percent, v.duration_secs) {
-                (Some(pct), Some(dur)) if (1..=95).contains(&pct) && dur > 15 => {
-                    (dur as f64) * (f64::from(pct) / 100.0)
-                }
-                _ => 0.0,
-            };
-
-            let existing: Option<(f64, f64)> = tx
-                .query_row(
-                    "SELECT progress, duration FROM history WHERE video_id=?1",
-                    [&v.id],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )
-                .optional()
-                .ok()
-                .flatten();
-
-            match existing {
-                None => {
-                    if tx
-                        .execute(
-                            "INSERT INTO history(video_id, json, watched_at, progress, duration)
-                             VALUES (?1, ?2, ?3, ?4, ?5)",
-                            params![v.id, json, watched_at, seeded_progress, duration],
-                        )
-                        .is_ok()
-                    {
-                        added += 1;
-                    }
-                }
-                Some((cur_progress, cur_duration)) => {
-                    if seeded_progress > 0.0 && cur_progress <= 0.0 {
-                        let next_duration = if cur_duration <= 0.0 {
-                            duration
-                        } else {
-                            cur_duration
-                        };
-                        let _ = tx.execute(
-                            "UPDATE history SET progress=?2, duration=?3 WHERE video_id=?1 AND progress<=0",
-                            params![v.id, seeded_progress, next_duration],
-                        );
-                    }
-                }
-            }
-        }
-        if let Err(err) = tx.commit() {
-            tracing::warn!(error = %err, "failed to commit remote history merge");
-            return 0;
-        }
-        added
-    }
-
-    pub fn merge_remote_search_history(&self, queries: &[String]) -> usize {
-        if queries.is_empty() {
-            return 0;
-        }
-        let mut conn = self.db.lock();
-        let Ok(tx) = conn.transaction() else {
-            return 0;
-        };
-        let now = yt_core::json::now_unix();
-        let mut added = 0usize;
-        for (i, raw_q) in queries.iter().enumerate() {
-            let trimmed = raw_q.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            let at = now - (i as i64) * 60;
-            if let Ok(n) = tx.execute(
-                "INSERT OR IGNORE INTO search_history(query, at) VALUES (?1, ?2)",
-                params![trimmed, at],
-            ) {
-                added += n;
-            }
-        }
-        if let Err(err) = tx.commit() {
-            tracing::warn!(error = %err, "failed to commit remote search history merge");
-            return 0;
-        }
-        added
     }
 
     pub fn downloads_list(&self) -> Vec<DownloadRecord> {
@@ -2479,93 +1344,6 @@ pub(crate) fn upsert_and_activate_in_vault(
     id
 }
 
-pub(crate) fn upsert_subscription_tx(
-    conn: &Connection,
-    raw_id: &str,
-    raw_name: &str,
-    raw_avatar: Option<&str>,
-    now: i64,
-) -> bool {
-    let cid = raw_id.trim();
-    if cid.is_empty() {
-        return false;
-    }
-    let next_name = raw_name.trim();
-    let next_avatar = raw_avatar.map(str::trim).filter(|a| !a.is_empty());
-    let existing: Option<(String, Option<String>)> = conn
-        .query_row(
-            "SELECT name, avatar FROM subscriptions WHERE channel_id=?1",
-            [cid],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .optional()
-        .ok()
-        .flatten();
-
-    match existing {
-        None => {
-            let insert_name = if next_name.is_empty() { cid } else { next_name };
-            conn.execute(
-                "INSERT INTO subscriptions(channel_id, name, avatar, added_at) VALUES (?1, ?2, ?3, ?4)",
-                params![cid, insert_name, next_avatar, now],
-            )
-            .is_ok()
-        }
-        Some((cur_name, cur_avatar)) => {
-            let better_name = (!next_name.is_empty()
-                && next_name != cid
-                && (cur_name.trim().is_empty() || cur_name == cid))
-            .then_some(next_name);
-            let better_avatar = next_avatar.filter(|_| {
-                cur_avatar
-                    .as_deref()
-                    .is_none_or(|a| a.trim().is_empty())
-            });
-            if better_name.is_some() || better_avatar.is_some() {
-                let _ = conn.execute(
-                    "UPDATE subscriptions SET name=COALESCE(?2, name), avatar=COALESCE(?3, avatar) WHERE channel_id=?1",
-                    params![cid, better_name, better_avatar],
-                );
-            }
-            false
-        }
-    }
-}
-
-pub(crate) fn import_history_with_conn(
-    conn: &Connection,
-    v: &VideoItem,
-    watched_at: i64,
-    progress: f64,
-    duration: f64,
-) -> Result<()> {
-    if v.id.trim().is_empty() {
-        return Ok(());
-    }
-    let json = serde_json::to_string(v)?;
-    conn.execute(
-        "INSERT INTO history(video_id, json, watched_at, progress, duration)
-         VALUES (?1, ?2, ?3, ?4, ?5)
-         ON CONFLICT(video_id) DO UPDATE SET
-             json = CASE
-                 WHEN excluded.watched_at >= history.watched_at AND length(excluded.json) >= length(history.json)
-                 THEN excluded.json
-                 ELSE history.json
-             END,
-             watched_at = MAX(history.watched_at, excluded.watched_at),
-             progress = CASE
-                 WHEN history.progress <= 0 THEN MAX(history.progress, excluded.progress)
-                 ELSE history.progress
-             END,
-             duration = CASE
-                 WHEN history.duration <= 0 THEN MAX(history.duration, excluded.duration)
-                 ELSE history.duration
-             END",
-        params![v.id, json, watched_at, progress, duration],
-    )?;
-    Ok(())
-}
-
 pub(crate) fn is_inside_dir(target: &Path, base: &Path) -> bool {
     if target
         .components()
@@ -2638,13 +1416,6 @@ pub struct UploadRecord {
 }
 
 impl Eq for UploadRecord {}
-
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
-pub struct Subscription {
-    pub channel_id: String,
-    pub name: String,
-    pub avatar: Option<String>,
-}
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ChannelInteractionStats {
@@ -2731,24 +1502,6 @@ pub fn evaluate_cleanup_reasons(
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
-pub struct HistoryEntry {
-    pub video: VideoItem,
-    pub watched_at: i64,
-    pub progress: f64,
-    pub duration: f64,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct LocalPlaylist {
-    pub id: i64,
-    pub name: String,
-    pub protected: bool,
-    pub count: usize,
-    pub thumbnail: Option<String>,
-    pub yt_id: Option<String>,
-}
-
 pub fn is_filtered(v: &VideoItem, s: &Settings) -> bool {
     s.hide_shorts && v.is_short
 }
@@ -2813,6 +1566,100 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn settings_from_value_ignores_removed_keys() {
+        let raw = serde_json::json!({
+            "theme": "light",
+            "history_enabled": false,
+            "resume_playback": false,
+            "search_history_enabled": false,
+            "history_max_days": 30
+        });
+        let s = settings_from_value(raw);
+        assert_eq!(s.theme, "light");
+        assert!(!s.history_enabled);
+        assert!(!s.resume_playback);
+    }
+
+    #[test]
+    fn open_drops_legacy_local_list_tables_and_kv_keys() {
+        let dir = TempDir::new("drop_legacy");
+        let db_path = dir.path().join("app.db");
+        {
+            let c = Connection::open(&db_path).unwrap();
+            c.execute_batch(&format!(
+                "{TABLES}
+                CREATE TABLE playlists (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, created_at INTEGER NOT NULL, protected INTEGER NOT NULL DEFAULT 0, yt_id TEXT);
+                CREATE TABLE playlist_items (playlist_id INTEGER NOT NULL, video_id TEXT NOT NULL, json TEXT NOT NULL, added_at INTEGER NOT NULL, position INTEGER NOT NULL, PRIMARY KEY(playlist_id, video_id));
+                CREATE TABLE saved_playlists (playlist_id TEXT PRIMARY KEY, json TEXT NOT NULL, added_at INTEGER NOT NULL);
+                CREATE TABLE subscriptions (channel_id TEXT PRIMARY KEY, name TEXT NOT NULL, avatar TEXT, added_at INTEGER NOT NULL);
+                CREATE TABLE history (video_id TEXT PRIMARY KEY, json TEXT NOT NULL, watched_at INTEGER NOT NULL, progress REAL NOT NULL DEFAULT 0, duration REAL NOT NULL DEFAULT 0);
+                CREATE TABLE search_history (query TEXT PRIMARY KEY, at INTEGER NOT NULL);
+                CREATE TABLE feed_cache (channel_id TEXT PRIMARY KEY, json TEXT NOT NULL, fetched_at INTEGER NOT NULL);
+                INSERT INTO playlists(name, created_at, protected) VALUES ('Old', 1, 1);
+                INSERT INTO playlist_items VALUES (1, 'v1', '{{}}', 1, 0);
+                INSERT INTO saved_playlists VALUES ('PL1', '{{}}', 1);
+                INSERT INTO subscriptions VALUES ('UC1', 'Old', NULL, 1);
+                INSERT INTO history VALUES ('v1', '{{}}', 1, 10.0, 100.0);
+                INSERT INTO search_history VALUES ('old query', 1);
+                INSERT INTO feed_cache VALUES ('UC1', '[]', 1);
+                INSERT INTO kv VALUES ('rating:abc', '\"1\"');
+                INSERT INTO kv VALUES ('recommend_v1', '\"stale\"');
+                INSERT INTO kv VALUES ('sub_manager_whitelist', '[\"UC1\"]');
+                INSERT INTO kv VALUES ('settings', '{{\"theme\":\"light\"}}');
+                INSERT INTO kv VALUES ('auth_accounts_v1', '{{\"active_id\":null,\"accounts\":[]}}');
+                INSERT INTO kv VALUES ('sub_manager_rules', '{{\"remove_banned\":false,\"remove_low_interaction\":true,\"inactive_watch_days\":45,\"min_watched_videos\":2,\"remove_inactive_uploads\":false,\"inactive_upload_days\":365}}');
+                INSERT INTO uploads(id, file_path, staged_file, file_name, file_size, mime_type, thumbnail_path, thumbnail_staged, title, description, tags_json, category_id, privacy, made_for_kids, publish_at, session_uri, uploaded_bytes, status, video_id, error, created_at, updated_at, account_id)
+                VALUES ('up1', 'C:/up.mp4', 0, 'up.mp4', 99, 'video/mp4', NULL, 0, 'Keep Up', '', '[]', '22', 'private', 0, NULL, NULL, 0, 'queued', NULL, NULL, 10, 10, '');"
+            ))
+            .unwrap();
+            let dl_json = serde_json::to_string(&sample_video("v1", "Keep", false)).unwrap();
+            c.execute(
+                "INSERT INTO downloads(id, video_json, mode, quality_label, path, is_hls_bundle, size_bytes, status, error, created_at)
+                 VALUES ('dl1', ?1, 'video', '1080p', 'C:/keep.mp4', 0, 42, 'completed', NULL, 100)",
+                [dl_json],
+            )
+            .unwrap();
+        }
+
+        let store = Store::open(dir.path().to_path_buf()).unwrap();
+        let conn = store.db.lock();
+        let legacy_tables: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN ('playlists','playlist_items','saved_playlists','subscriptions','history','search_history','feed_cache')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(legacy_tables, 0);
+
+        let legacy_kv: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM kv WHERE key IN ('rating:abc','recommend_v1','sub_manager_whitelist')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(legacy_kv, 0);
+
+        let kept_kv: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM kv WHERE key IN ('settings','auth_accounts_v1','sub_manager_rules')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(kept_kv, 3);
+        drop(conn);
+
+        assert_eq!(store.settings_snapshot().theme, "light");
+        assert_eq!(store.sub_cleanup_rules().inactive_watch_days, 45);
+        assert_eq!(store.downloads_list().len(), 1);
+        assert_eq!(store.downloads_list()[0].id, "dl1");
+        assert_eq!(store.uploads_list().len(), 1);
+        assert_eq!(store.uploads_list()[0].id, "up1");
+    }
+
+    #[test]
     fn damaged_database_is_rebuilt() {
         let dir = TempDir::new("rebuild");
         let path = dir.path().join("app.db");
@@ -2826,9 +1673,11 @@ pub(crate) mod tests {
                 )
                 .unwrap();
             }
+            let dl_json = serde_json::to_string(&sample_video("v1", "Kept", false)).unwrap();
             c.execute(
-                "INSERT INTO subscriptions VALUES ('UC1', 'One', NULL, 1)",
-                [],
+                "INSERT INTO downloads(id, video_json, mode, quality_label, path, is_hls_bundle, size_bytes, status, error, created_at)
+                 VALUES ('dl1', ?1, 'video', '1080p', 'C:/v.mp4', 0, 10, 'completed', NULL, 1)",
+                [dl_json],
             )
             .unwrap();
         }
@@ -2851,7 +1700,7 @@ pub(crate) mod tests {
             .query_row("SELECT COUNT(*) FROM kv", [], |r| r.get(0))
             .unwrap();
         assert!(n > 100, "kept {n} rows");
-        assert!(store.is_subscribed("UC1"));
+        assert!(store.downloads_list().iter().any(|d| d.id == "dl1"));
         let damaged = std::fs::read_dir(dir.path())
             .unwrap()
             .filter_map(std::result::Result::ok)
@@ -2882,83 +1731,16 @@ pub(crate) mod tests {
 
         store.kv_set("custom", "value");
         assert_eq!(store.kv_get("custom").as_deref(), Some("value"));
-        store.set_rating("v1", 1);
-        assert_eq!(store.rating("v1"), 1);
 
-        store.subscribe("UC1", "Channel One", Some("https://example.com/a.jpg"));
-        assert!(store.is_subscribed("UC1"));
-        let subs = store.subscriptions();
-        assert_eq!(subs.len(), 1);
-        assert_eq!(subs[0].name, "Channel One");
         let v1 = sample_video("v1", "Rust Basics", false);
         let v2 = sample_video("v2", "Quick Short", true);
         assert!(!is_filtered(&v1, &updated));
         assert!(is_filtered(&v2, &updated));
-        store.feed_cache_put("UC1", std::slice::from_ref(&v1));
-        assert!(store.feed_cache_get("UC1").is_some());
-
-        store.history_add(&v1);
-        store.history_progress("v1", 42.5, 120.0);
-        let hist = store.history_list("rust", 10);
-        assert_eq!(hist.len(), 1);
-        assert_eq!(hist[0].progress, 42.5);
-        assert_eq!(hist[0].duration, 120.0);
-        assert_eq!(store.progress_map().get("v1"), Some(&(42.5, 120.0)));
-        store.history_remove("v1");
-        assert!(store.history_list("", 10).is_empty());
-        store.history_add(&v1);
-        store.history_clear();
-        assert!(store.history_list("", 10).is_empty());
-
-        let pls = store.playlists();
-        assert_eq!(pls.len(), 2);
-        assert!(pls[0].protected);
-        assert!(pls[1].protected);
-        let pid = store.playlist_create("Study");
-        assert!(pid > 0);
-        store.playlist_rename(pid, "Rust Talks");
-        store.playlist_add(pid, &v1);
-        store.playlist_add(pid, &v2);
-        assert!(store.playlist_contains(pid, "v1"));
-        store.playlist_move(pid, "v1", 1);
-        let items = store.playlist_items(pid);
-        assert_eq!(
-            items.iter().map(|v| v.id.as_str()).collect::<Vec<_>>(),
-            vec!["v2", "v1"]
-        );
-        store.playlist_remove(pid, "v2");
-        assert!(!store.playlist_contains(pid, "v2"));
-        store.playlist_delete(pid);
-        store.playlist_delete(pls[0].id);
-        assert_eq!(store.playlists().len(), 2);
-
-        let remote_pl = PlaylistItem {
-            id: "PL1".into(),
-            title: "Saved".into(),
-            ..Default::default()
-        };
-        store.save_playlist(&remote_pl, true);
-        assert!(store.is_playlist_saved("PL1"));
-        assert_eq!(store.saved_playlists().len(), 1);
-        store.save_playlist(&remote_pl, false);
-        assert!(!store.is_playlist_saved("PL1"));
-
-        store.search_history_add("rust async");
-        store.search_history_add("rusqlite wal");
-        assert_eq!(store.search_history("rus", 10).len(), 2);
-        store.search_history_remove("rust async");
-        assert_eq!(store.search_history("", 10), vec!["rusqlite wal".to_string()]);
-        store.search_history_clear();
-        assert!(store.search_history("", 10).is_empty());
-
-        store.unsubscribe("UC1");
-        assert!(!store.is_subscribed("UC1"));
-        assert!(store.feed_cache_get("UC1").is_none());
 
         drop(store);
         let reopened = Store::open(dir.path().to_path_buf()).unwrap();
         assert!(reopened.settings_snapshot().hide_shorts);
-        assert_eq!(reopened.rating("v1"), 1);
+        assert_eq!(reopened.kv_get("custom").as_deref(), Some("value"));
     }
 
     #[test]
@@ -2996,72 +1778,6 @@ pub(crate) mod tests {
 
         store.auth_session_save(None);
         assert!(store.auth_session_load().is_none());
-    }
-
-    #[test]
-    fn playlist_yt_id_and_remote_merges() {
-        let dir = TempDir::new("merges");
-        let store = Store::open(dir.path().to_path_buf()).unwrap();
-
-        let pid = store.playlist_create("Synced");
-        assert_eq!(store.playlist_by_yt_id("PLyt1"), None);
-        store.playlist_set_yt_id(pid, Some("PLyt1"));
-        assert_eq!(store.playlist_by_yt_id("PLyt1"), Some(pid));
-        let pls = store.playlists();
-        let synced = pls.iter().find(|p| p.id == pid).unwrap();
-        assert_eq!(synced.yt_id.as_deref(), Some("PLyt1"));
-        store.playlist_set_yt_id(pid, None);
-        assert_eq!(store.playlist_by_yt_id("PLyt1"), None);
-
-        store.subscribe("UC1", "UC1", None);
-        let added_subs = store.merge_remote_subscriptions(&[
-            yt_core::ChannelItem {
-                id: "UC1".into(),
-                name: "Better Name".into(),
-                avatar: Some("https://example.com/1.png".into()),
-                ..Default::default()
-            },
-            yt_core::ChannelItem {
-                id: "UC2".into(),
-                name: "Channel Two".into(),
-                avatar: None,
-                ..Default::default()
-            },
-        ]);
-        assert_eq!(added_subs, 1);
-        let subs = store.subscriptions();
-        let uc1 = subs.iter().find(|s| s.channel_id == "UC1").unwrap();
-        assert_eq!(uc1.name, "Better Name");
-        assert_eq!(uc1.avatar.as_deref(), Some("https://example.com/1.png"));
-
-        let v1 = sample_video("v1", "Local Watched", false);
-        let v2 = sample_video("v2", "Remote Only", false);
-        store.history_add(&v1);
-        store.history_progress("v1", 75.0, 200.0);
-        let added_hist = store.merge_remote_history(&[v1.clone(), v2.clone()]);
-        assert_eq!(added_hist, 1);
-        assert_eq!(store.progress_map().get("v1"), Some(&(75.0, 200.0)));
-        assert_eq!(store.progress_map().get("v2"), Some(&(0.0, 0.0)));
-
-        store.import_history_entry(&v1, 100, 120.0, 200.0);
-        assert_eq!(store.progress_map().get("v1"), Some(&(75.0, 200.0)));
-
-        let v3 = sample_video("v3", "Zero Progress", false);
-        store.import_history_entry(&v3, 500, 0.0, 100.0);
-        store.import_history_entry(&v3, 600, 40.0, 100.0);
-        let h3 = store.history_list("", 10).into_iter().find(|h| h.video.id == "v3").unwrap();
-        assert_eq!(h3.watched_at, 600);
-        assert_eq!(h3.progress, 40.0);
-
-        store.search_history_add("local query");
-        let added_q = store.merge_remote_search_history(&[
-            "local query".into(),
-            "remote query 1".into(),
-            "remote query 2".into(),
-            "  ".into(),
-        ]);
-        assert_eq!(added_q, 2);
-        assert_eq!(store.search_history("", 10).len(), 3);
     }
 
     #[test]
@@ -3129,26 +1845,21 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn clear_caches_clears_feed_and_recommend_cache() {
+    fn clear_caches_removes_cache_and_recommend_kv_entries() {
         let dir = TempDir::new("clear_caches");
         let store = Store::open(dir.path().to_path_buf()).unwrap();
 
-        let v = sample_video("vid1", "Cached", false);
-        store.feed_cache_put("UC1", std::slice::from_ref(&v));
-        assert!(store.feed_cache_get("UC1").is_some());
-
-        *store.recommend_cache.lock() = Some((vec![Item::Video(v)], Instant::now(), 42));
+        store.kv_set("cache:home", "stale");
         store.kv_set("recommend_cache", "stale");
         store.kv_set("recommend:home", "stale");
-        store.set_rating("vid1", 1);
+        store.kv_set("keep_me", "ok");
 
         store.clear_caches();
 
-        assert!(store.feed_cache_get("UC1").is_none());
-        assert!(store.recommend_cache.lock().is_none());
+        assert!(store.kv_get("cache:home").is_none());
         assert!(store.kv_get("recommend_cache").is_none());
         assert!(store.kv_get("recommend:home").is_none());
-        assert_eq!(store.rating("vid1"), 1);
+        assert_eq!(store.kv_get("keep_me").as_deref(), Some("ok"));
     }
 
     #[test]
@@ -3269,55 +1980,9 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn channel_interaction_stats_aggregates_by_id_and_name_fallback() {
-        let dir = TempDir::new("chan_stats");
-        let store = Store::open(dir.path().to_path_buf()).unwrap();
-        store.subscribe("UC_A", "Alpha Channel", None);
-        store.subscribe("UC_B", "Beta Channel", None);
-        store.subscribe("UC_C", "Gamma Channel", None);
-
-        let mut v1 = sample_video("v1", "A1", false);
-        v1.channel_id = Some("UC_A".into());
-        v1.channel_name = "Other Name".into();
-        let mut v2 = sample_video("v2", "A2", false);
-        v2.channel_id = Some("UC_A".into());
-        let mut v3 = sample_video("v3", "B1", false);
-        v3.channel_id = None;
-        v3.channel_name = "beta channel".into();
-
-        store.import_history_entry(&v1, 1000, 120.0, 300.0);
-        store.import_history_entry(&v2, 2000, 80.0, 300.0);
-        store.import_history_entry(&v3, 1500, 45.0, 100.0);
-
-        assert_eq!(store.history_count(), 3);
-        let stats = store.channel_interaction_stats();
-        let a = stats.get("UC_A").unwrap();
-        assert_eq!(a.watched_videos, 2);
-        assert_eq!(a.total_watch_secs, 200.0);
-        assert_eq!(a.last_watched_at, Some(2000));
-
-        let b = stats.get("UC_B").unwrap();
-        assert_eq!(b.watched_videos, 1);
-        assert_eq!(b.total_watch_secs, 45.0);
-        assert_eq!(b.last_watched_at, Some(1500));
-
-        let c = stats.get("UC_C").unwrap();
-        assert_eq!(c.watched_videos, 0);
-        assert_eq!(c.last_watched_at, None);
-    }
-
-    #[test]
-    fn subscription_whitelist_and_cleanup_rules_roundtrip() {
+    fn sub_cleanup_rules_roundtrip() {
         let dir = TempDir::new("sub_mgr_prefs");
         let store = Store::open(dir.path().to_path_buf()).unwrap();
-
-        assert!(store.subscription_whitelist().is_empty());
-        store.set_subscription_whitelisted("UC_KEEP", true);
-        store.set_subscription_whitelisted("UC_TMP", true);
-        store.set_subscription_whitelisted("UC_TMP", false);
-        let wl = store.subscription_whitelist();
-        assert!(wl.contains("UC_KEEP"));
-        assert!(!wl.contains("UC_TMP"));
 
         let def = store.sub_cleanup_rules();
         assert!(def.remove_banned);
@@ -3416,96 +2081,6 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn reconcile_subscriptions_ratings_bulk_and_remote_resume_seeding() {
-        let dir = TempDir::new("phase1_store");
-        let store = Store::open(dir.path().to_path_buf()).unwrap();
-
-        // Empty remote slice must not wipe local subscriptions
-        store.subscribe("UC_LOCAL_ONLY", "Local Only", None);
-        assert_eq!(store.reconcile_remote_subscriptions(&[]), (0, 0));
-        assert!(store.is_subscribed("UC_LOCAL_ONLY"));
-
-        // Reconcile adds UC_NEW, keeps & upgrades UC_KEEP, removes UC_LOCAL_ONLY
-        store.subscribe("UC_KEEP", "UC_KEEP", None);
-        let (added, removed) = store.reconcile_remote_subscriptions(&[
-            yt_core::ChannelItem {
-                id: "UC_KEEP".into(),
-                name: "Kept Channel".into(),
-                avatar: Some("https://example.com/kept.png".into()),
-                ..Default::default()
-            },
-            yt_core::ChannelItem {
-                id: "UC_NEW".into(),
-                name: "New Channel".into(),
-                avatar: None,
-                ..Default::default()
-            },
-        ]);
-        assert_eq!(added, 1);
-        assert_eq!(removed, 1);
-        assert!(!store.is_subscribed("UC_LOCAL_ONLY"));
-        assert!(store.is_subscribed("UC_NEW"));
-        let kept = store
-            .subscriptions()
-            .into_iter()
-            .find(|s| s.channel_id == "UC_KEEP")
-            .unwrap();
-        assert_eq!(kept.name, "Kept Channel");
-
-        // Bulk ratings & search history entries
-        let mut ratings = BTreeMap::new();
-        ratings.insert("vidA".into(), 1);
-        ratings.insert("vidB".into(), -1);
-        store.set_ratings_bulk(&ratings);
-        assert_eq!(store.rating("vidA"), 1);
-        assert_eq!(store.rating("vidB"), -1);
-        assert_eq!(store.all_ratings(), ratings);
-
-        store.search_history_add("first query");
-        store.search_history_add("second query");
-        let entries = store.search_history_entries();
-        assert_eq!(entries.len(), 2);
-
-        // Remote resume seeding: inserts new with seeded progress, updates 0-progress existing, ignores existing > 0 and out-of-range
-        let mut v_seed = sample_video("seed1", "Seeded", false);
-        v_seed.duration_secs = Some(200);
-        v_seed.watched_percent = Some(50);
-
-        let mut v_zero = sample_video("zero1", "Zero Existing", false);
-        v_zero.duration_secs = Some(100);
-        store.import_history_entry(&v_zero, 500, 0.0, 100.0);
-        v_zero.watched_percent = Some(40);
-
-        let mut v_has_prog = sample_video("keep1", "Has Progress", false);
-        v_has_prog.duration_secs = Some(100);
-        store.import_history_entry(&v_has_prog, 500, 80.0, 100.0);
-        v_has_prog.watched_percent = Some(25);
-
-        let mut v_too_short = sample_video("short1", "Too Short", false);
-        v_too_short.duration_secs = Some(10);
-        v_too_short.watched_percent = Some(50);
-
-        let mut v_over_95 = sample_video("done1", "Almost Done", false);
-        v_over_95.duration_secs = Some(200);
-        v_over_95.watched_percent = Some(98);
-
-        let inserted = store.merge_remote_history(&[
-            v_seed,
-            v_zero,
-            v_has_prog,
-            v_too_short,
-            v_over_95,
-        ]);
-        assert_eq!(inserted, 3);
-        let pmap = store.progress_map();
-        assert_eq!(pmap.get("seed1"), Some(&(100.0, 200.0)));
-        assert_eq!(pmap.get("zero1"), Some(&(40.0, 100.0)));
-        assert_eq!(pmap.get("keep1"), Some(&(80.0, 100.0)));
-        assert_eq!(pmap.get("short1"), Some(&(0.0, 10.0)));
-        assert_eq!(pmap.get("done1"), Some(&(0.0, 200.0)));
-    }
-
-    #[test]
     fn studio_oauth_db_only_and_excluded_from_settings_and_portability_backup() {
         let dir = TempDir::new("studio_oauth_db");
         let store = Store::open(dir.path().to_path_buf()).unwrap();
@@ -3530,7 +2105,7 @@ pub(crate) mod tests {
         assert!(!settings_file.contains("STUDIO_SECRET_REFRESH"));
         assert!(!settings_file.contains("studio_oauth"));
 
-        let backup = crate::portability::export_backup_json(&store).unwrap();
+        let backup = crate::portability::export_settings_json(&store).unwrap();
         assert!(!backup.contains("STUDIO_SECRET_CLIENT"));
         assert!(!backup.contains("STUDIO_SECRET_ACCESS"));
         assert!(!backup.contains("STUDIO_SECRET_REFRESH"));
@@ -3734,78 +2309,6 @@ pub(crate) mod tests {
         assert_eq!(rows[0].id, "legacy1");
         assert!(!rows[0].thumbnail_staged);
         assert!(rows[0].account_id.is_empty());
-    }
-
-    #[test]
-    fn cloud_playlist_upsert_sync_items_delete_and_saved_merge() {
-        let dir = TempDir::new("cloud_pl_sync");
-        let store = Store::open(dir.path().to_path_buf()).unwrap();
-
-        let local_unlinked = store.playlist_create("Nhac Chill");
-        assert_eq!(
-            store.playlist_find_by_name_unlinked("  nhac chill "),
-            Some(local_unlinked)
-        );
-
-        let (linked_id, created_first) = store.playlist_upsert_remote("PL_CHILL_1", "Nhac Chill");
-        assert!(!created_first);
-        assert_eq!(linked_id, local_unlinked);
-        assert_eq!(store.playlist_by_yt_id("PL_CHILL_1"), Some(local_unlinked));
-        assert_eq!(store.playlist_find_by_name_unlinked("Nhac Chill"), None);
-
-        let (renamed_id, created_rename) =
-            store.playlist_upsert_remote("PL_CHILL_1", "Nhac Chill Renamed");
-        assert!(!created_rename);
-        assert_eq!(renamed_id, local_unlinked);
-        assert!(
-            store
-                .playlists()
-                .iter()
-                .any(|p| p.id == local_unlinked && p.name == "Nhac Chill Renamed")
-        );
-
-        let (fresh_id, created_fresh) = store.playlist_upsert_remote("PL_NEW_2", "Workout");
-        assert!(created_fresh);
-        assert_ne!(fresh_id, local_unlinked);
-
-        let v1 = VideoItem {
-            id: "dQw4w9WgXcQ".into(),
-            title: "Track 1".into(),
-            ..Default::default()
-        };
-        let v2 = VideoItem {
-            id: "jNQXAC9IVRw".into(),
-            title: "Track 2".into(),
-            ..Default::default()
-        };
-        assert_eq!(
-            store.playlist_sync_items(fresh_id, &[v1.clone(), v1.clone(), v2.clone()]),
-            2
-        );
-        let items = store.playlist_items(fresh_id);
-        assert_eq!(items.len(), 2);
-        assert_eq!(items[0].id, "dQw4w9WgXcQ");
-        assert_eq!(items[1].id, "jNQXAC9IVRw");
-
-        let added_saved = store.merge_remote_saved_playlists(&[
-            PlaylistItem {
-                id: "WL".into(),
-                title: "Watch Later".into(),
-                ..Default::default()
-            },
-            PlaylistItem {
-                id: "OLAK5uy_123".into(),
-                title: "Saved Album".into(),
-                ..Default::default()
-            },
-        ]);
-        assert_eq!(added_saved, 1);
-        assert!(store.is_playlist_saved("OLAK5uy_123"));
-        assert!(!store.is_playlist_saved("WL"));
-
-        store.playlist_delete_by_yt_id("PL_NEW_2");
-        assert_eq!(store.playlist_by_yt_id("PL_NEW_2"), None);
-        assert!(store.playlist_items(fresh_id).is_empty());
     }
 
     #[test]

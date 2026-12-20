@@ -216,6 +216,10 @@ pub struct AuthState {
     pub cloud_saved_playlists: Signal<Vec<yt_core::PlaylistItem>>,
     pub cloud_playlists_loading: Signal<bool>,
     pub cloud_playlists_error: Signal<Option<String>>,
+    pub cloud_subscriptions: Signal<Vec<yt_core::ChannelItem>>,
+    pub cloud_subscriptions_loading: Signal<bool>,
+    pub cloud_subscriptions_error: Signal<Option<String>>,
+    pub cloud_search_history: Signal<Vec<String>>,
     pub unseen_notifs: Signal<u64>,
     pub show_auth_modal: Signal<bool>,
     pub auth_modal_mode: Signal<AuthModalMode>,
@@ -243,6 +247,56 @@ impl AuthState {
         self.cloud_saved_playlists.write().clear();
         self.cloud_playlists_loading.set(false);
         self.cloud_playlists_error.set(None);
+    }
+
+    pub fn clear_cloud_data(&mut self) {
+        self.clear_cloud_playlists();
+        self.cloud_subscriptions.write().clear();
+        self.cloud_subscriptions_loading.set(false);
+        self.cloud_subscriptions_error.set(None);
+        self.cloud_search_history.write().clear();
+    }
+
+    pub fn is_channel_subscribed(&self, channel_id: &str) -> bool {
+        !channel_id.is_empty() && self.cloud_subscriptions.read().iter().any(|c| c.id == channel_id)
+    }
+
+    pub fn set_channel_subscribed(&mut self, channel: yt_core::ChannelItem, subscribed: bool) {
+        if channel.id.is_empty() {
+            return;
+        }
+        let mut subs = self.cloud_subscriptions.write();
+        if subscribed {
+            if let Some(existing) = subs.iter_mut().find(|c| c.id == channel.id) {
+                let prev_name = existing.name.clone();
+                let prev_avatar = existing.avatar.clone();
+                *existing = channel;
+                if existing.name.trim().is_empty() && !prev_name.trim().is_empty() {
+                    existing.name = prev_name;
+                }
+                if existing.avatar.is_none() && prev_avatar.is_some() {
+                    existing.avatar = prev_avatar;
+                }
+            } else {
+                subs.insert(0, channel);
+            }
+        } else {
+            subs.retain(|c| c.id != channel.id);
+        }
+    }
+
+    pub fn record_cloud_search_query(&mut self, query: &str) {
+        if !*self.signed_in.peek() {
+            return;
+        }
+        let trimmed = query.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let mut history = self.cloud_search_history.write();
+        history.retain(|q| !q.eq_ignore_ascii_case(trimmed));
+        history.insert(0, trimmed.to_string());
+        history.truncate(20);
     }
 
     pub fn apply_vault(&mut self, vault: AccountsVault, yt: &YtClient) {

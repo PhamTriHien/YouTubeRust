@@ -4,10 +4,9 @@ use crate::ui::icons::*;
 use dioxus::prelude::*;
 use std::collections::HashSet;
 use yt_core::{HomeChip, Item, VideoItem, explore_categories};
-use yt_store::{is_filtered, recommend};
+use yt_store::is_filtered;
 
 const TAB_YT_HOME: &str = "__yt_home__";
-const TAB_FOR_YOU: &str = "__for_you__";
 
 fn item_dedup_key(it: &Item) -> String {
     match it {
@@ -24,7 +23,6 @@ pub fn HomePage() -> Element {
     let auth = use_context::<AuthState>();
     let mut nav = use_context::<NavState>();
 
-    let has_for_you = recommend::available(&ctx.store);
     let categories = explore_categories();
     let initial_signed = *auth.signed_in.peek();
     let initial_ver = *auth.version.peek();
@@ -82,16 +80,6 @@ pub fn HomePage() -> Element {
                 active_chip_title.set(None);
             }
             home_chips.set(Vec::new());
-        } else if tab == TAB_FOR_YOU && !recommend::available(&ctx_load.store) {
-            tab = explore_categories()[0].1.to_string();
-            chip = None;
-            selected_tab.set(tab.clone());
-            if selected_chip.peek().is_some() {
-                selected_chip.set(None);
-            }
-            if active_chip_title.peek().is_some() {
-                active_chip_title.set(None);
-            }
         }
 
         let key = (tab.clone(), chip.clone(), signed, auth_ver, tick, home_tick);
@@ -114,7 +102,6 @@ pub fn HomePage() -> Element {
         }
 
         let yt = ctx_load.yt.clone();
-        let store = ctx_load.store.clone();
         spawn(async move {
             if tab == TAB_YT_HOME {
                 let (c_params, c_cont) = match &chip {
@@ -129,11 +116,7 @@ pub fn HomePage() -> Element {
                                 && feed.page.items.is_empty()
                                 && feed.chips.is_empty()
                             {
-                                let fallback = if recommend::available(&store) {
-                                    TAB_FOR_YOU.to_string()
-                                } else {
-                                    explore_categories()[0].1.to_string()
-                                };
+                                let fallback = explore_categories()[0].1.to_string();
                                 anon_home_fallback.set(true);
                                 selected_tab.set(fallback);
                                 return;
@@ -154,11 +137,7 @@ pub fn HomePage() -> Element {
                     Err(e) => {
                         if *load_seq.peek() == seq {
                             if !signed && chip.is_none() {
-                                let fallback = if recommend::available(&store) {
-                                    TAB_FOR_YOU.to_string()
-                                } else {
-                                    explore_categories()[0].1.to_string()
-                                };
+                                let fallback = explore_categories()[0].1.to_string();
                                 anon_home_fallback.set(true);
                                 selected_tab.set(fallback);
                                 return;
@@ -167,12 +146,6 @@ pub fn HomePage() -> Element {
                             loading.set(false);
                         }
                     }
-                }
-            } else if tab == TAB_FOR_YOU {
-                let res = recommend::for_you(&store, &yt).await;
-                if *load_seq.peek() == seq {
-                    items.set(res);
-                    loading.set(false);
                 }
             } else {
                 match yt.explore(&tab).await {
@@ -277,7 +250,6 @@ pub fn HomePage() -> Element {
     let cur_tab = selected_tab();
     let cur_chip_title = active_chip_title();
     let chips_snapshot = home_chips.read().clone();
-    let progress_map = ctx.store.progress_map();
     let settings = nav.settings.read().clone();
     let ui_lang = settings.ui_language.clone();
     let total_loaded = items.read().len();
@@ -315,17 +287,6 @@ pub fn HomePage() -> Element {
                         {crate::i18n::tr(&ui_lang, "Home")}
                     }
                 }
-                if has_for_you {
-                    button {
-                        class: if cur_tab == TAB_FOR_YOU { "chip active" } else { "chip" },
-                        onclick: move |_| {
-                            selected_tab.set(TAB_FOR_YOU.into());
-                            selected_chip.set(None);
-                            active_chip_title.set(None);
-                        },
-                        {crate::i18n::tr(&ui_lang, "For You")}
-                    }
-                }
                 for (name, id) in categories.iter() {
                     button {
                         class: if cur_tab == *id { "chip active" } else { "chip" },
@@ -339,22 +300,6 @@ pub fn HomePage() -> Element {
                         },
                         {crate::i18n::tr(&ui_lang, name)}
                     }
-                }
-            }
-            if cur_tab == TAB_FOR_YOU {
-                button {
-                    class: "btn",
-                    disabled: loading(),
-                    onclick: {
-                        let store = ctx.store.clone();
-                        move |_| {
-                            store.clear_caches();
-                            let n = *reload_tick.peek() + 1;
-                            reload_tick.set(n);
-                        }
-                    },
-                    IconRefresh { size: 15 }
-                    span { {if loading() { crate::i18n::tr(&ui_lang, "Refreshing...") } else { crate::i18n::tr(&ui_lang, "Refresh") }} }
                 }
             }
         }
@@ -419,24 +364,20 @@ pub fn HomePage() -> Element {
                     div { class: "video-grid",
                         for item in main_items.into_iter() {
                             match item {
-                                Item::Video(v) => {
-                                    let prog = progress_map.get(&v.id).copied();
-                                    rsx! {
-                                        VideoCard {
-                                            key: "v-{v.id}",
-                                            video: v,
-                                            progress: prog,
-                                            on_open: move |vid: VideoItem| {
-                                                if vid.is_short {
-                                                    nav.navigate(Route::Shorts { video_id: Some(vid.id) });
-                                                } else {
-                                                    nav.navigate(Route::watch(vid.id, None));
-                                                }
-                                            },
-                                            on_channel: move |cid: String| nav.navigate(Route::Channel { channel_id: cid }),
-                                        }
+                                Item::Video(v) => rsx! {
+                                    VideoCard {
+                                        key: "v-{v.id}",
+                                        video: v,
+                                        on_open: move |vid: VideoItem| {
+                                            if vid.is_short {
+                                                nav.navigate(Route::Shorts { video_id: Some(vid.id) });
+                                            } else {
+                                                nav.navigate(Route::watch(vid.id, None));
+                                            }
+                                        },
+                                        on_channel: move |cid: String| nav.navigate(Route::Channel { channel_id: cid }),
                                     }
-                                }
+                                },
                                 Item::Playlist(p) => rsx! {
                                     PlaylistCard {
                                         key: "p-{p.id}",

@@ -125,6 +125,13 @@ fn apply_synced_state(
         ctx.store.clear_caches();
         ctx.proxy.clear_remote_entries();
         auth.apply_vault(vault, &ctx.yt);
+        auth.clear_cloud_data();
+        if ctx.yt.is_signed_in() {
+            let yt = ctx.yt.clone();
+            spawn(async move {
+                crate::playlist_sync::refresh_all_cloud_lists(&yt, auth, nav).await;
+            });
+        }
     } else {
         auth.refresh_from_client(&ctx.yt, &ctx.store);
     }
@@ -133,28 +140,17 @@ fn apply_synced_state(
 }
 
 fn format_sync_summary(lang: &str, stats: &SyncMergeStats, auth_updated: bool) -> String {
+    if !stats.settings_updated && !auth_updated {
+        return if lang == "vi" {
+            "Không có thay đổi cài đặt".to_string()
+        } else {
+            "No settings changes".to_string()
+        };
+    }
     let base = if lang == "vi" {
-        format!(
-            "Đã đồng bộ: +{} kênh đăng ký, {} lịch sử, {} danh sách (+{} video), +{} danh sách đã lưu, +{} tìm kiếm, {} đánh giá",
-            stats.subscriptions_added,
-            stats.history_merged,
-            stats.playlists_merged,
-            stats.playlist_videos_added,
-            stats.saved_playlists_added,
-            stats.search_history_added,
-            stats.ratings_merged,
-        )
+        "Đã đồng bộ cài đặt"
     } else {
-        format!(
-            "Synced: +{} subscriptions, {} history, {} playlists (+{} videos), +{} saved playlists, +{} searches, {} ratings",
-            stats.subscriptions_added,
-            stats.history_merged,
-            stats.playlists_merged,
-            stats.playlist_videos_added,
-            stats.saved_playlists_added,
-            stats.search_history_added,
-            stats.ratings_merged,
-        )
+        "Settings synced"
     };
     if auth_updated {
         if lang == "vi" {
@@ -163,7 +159,7 @@ fn format_sync_summary(lang: &str, stats: &SyncMergeStats, auth_updated: bool) -
             format!("{base} · Sign-in updated")
         }
     } else {
-        base
+        base.to_string()
     }
 }
 
@@ -1091,44 +1087,6 @@ pub fn SettingsPage() -> Element {
                 }
             }
             div { class: "setting-row",
-                span { {crate::i18n::tr(&ui_lang, "History retention")} }
-                select {
-                    class: "select-ctrl",
-                    value: "{s.history_max_days}",
-                    onchange: {
-                        let ctx = ctx.clone();
-                        move |e| {
-                            if let Ok(days) = e.value().parse::<u32>() {
-                                let next = ctx.apply_settings(|st| st.history_max_days = days);
-                                nav.settings.set(next);
-                                if days > 0 {
-                                    ctx.store.prune_history_older_than(days);
-                                }
-                            }
-                        }
-                    },
-                    option { value: "0", selected: s.history_max_days == 0, {crate::i18n::tr(&ui_lang, "Unlimited")} }
-                    option { value: "30", selected: s.history_max_days == 30, {crate::i18n::tr(&ui_lang, "30 days")} }
-                    option { value: "90", selected: s.history_max_days == 90, {crate::i18n::tr(&ui_lang, "90 days")} }
-                    option { value: "365", selected: s.history_max_days == 365, {crate::i18n::tr(&ui_lang, "365 days")} }
-                }
-            }
-            div { class: "setting-row",
-                span { {crate::i18n::tr(&ui_lang, "Save search history")} }
-                input {
-                    r#type: "checkbox",
-                    checked: s.search_history_enabled,
-                    onchange: {
-                        let ctx = ctx.clone();
-                        move |e| {
-                            let checked = e.checked();
-                            let next = ctx.apply_settings(|st| st.search_history_enabled = checked);
-                            nav.settings.set(next);
-                        }
-                    },
-                }
-            }
-            div { class: "setting-row",
                 span { {crate::i18n::tr(&ui_lang, "IPv4 only")} }
                 input {
                     r#type: "checkbox",
@@ -1351,23 +1309,7 @@ pub fn SettingsPage() -> Element {
         div { class: "settings-group",
             h3 { {crate::i18n::tr(&ui_lang, "Storage & Reset")} }
             div { class: "setting-row",
-                span { {crate::i18n::tr(&ui_lang, "Local search history")} }
-                button {
-                    class: "btn",
-                    onclick: {
-                        let store = ctx.store.clone();
-                        let cleared_msg = crate::i18n::tr(&ui_lang, "Search history cleared").to_string();
-                        move |_| {
-                            store.search_history_clear();
-                            storage_status.set(Some((false, cleared_msg.clone())));
-                        }
-                    },
-                    IconTrash { size: 15 }
-                    span { {crate::i18n::tr(&ui_lang, "Clear search history")} }
-                }
-            }
-            div { class: "setting-row",
-                span { {crate::i18n::tr(&ui_lang, "Cached feeds & stream URLs")} }
+                span { {crate::i18n::tr(&ui_lang, "Stream & app cache")} }
                 button {
                     class: "btn",
                     onclick: {
@@ -1449,7 +1391,7 @@ pub fn SettingsPage() -> Element {
                         id: "yt-import-file",
                         style: "display: none;",
                         r#type: "file",
-                        accept: if cfg!(target_os = "android") { "*/*" } else { ".json,.csv,.opml,.xml,.db" },
+                        accept: if cfg!(target_os = "android") { "*/*" } else { ".json" },
                         onchange: {
                             let ctx = ctx.clone();
                             move |_| {
@@ -1477,8 +1419,8 @@ pub fn SettingsPage() -> Element {
                                     if let Ok(val) = eval.recv::<serde_json::Value>().await {
                                         if val.get("ok").and_then(|v| v.as_bool()) == Some(true) {
                                             let text = val.get("text").and_then(|v| v.as_str()).unwrap_or("");
-                                            match portability::import_bytes(&ctx.store, text.as_bytes()) {
-                                                Ok(rep) => {
+                                            match portability::import_settings_bytes(&ctx.store, text.as_bytes()) {
+                                                Ok(()) => {
                                                     apply_synced_state(
                                                         &ctx,
                                                         auth,
@@ -1487,7 +1429,11 @@ pub fn SettingsPage() -> Element {
                                                         (proxy_draft, sb_server_draft, sb_uid_draft),
                                                         false,
                                                     );
-                                                    import_status.set(Some((false, rep.to_string())));
+                                                    let lang = nav.settings.peek().ui_language.clone();
+                                                    import_status.set(Some((
+                                                        false,
+                                                        crate::i18n::tr(&lang, "Settings imported").to_string(),
+                                                    )));
                                                 }
                                                 Err(e) => {
                                                     import_status.set(Some((true, format!("Import failed: {e}"))));
@@ -1515,9 +1461,9 @@ pub fn SettingsPage() -> Element {
                         onclick: {
                             let store = ctx.store.clone();
                             let saved_lbl = crate::i18n::tr(&ui_lang, "Saved").to_string();
-                            move |_| match portability::export_backup_json(&store)
+                            move |_| match portability::export_settings_json(&store)
                                 .map_err(|e| e.to_string())
-                                .and_then(|json| store.export_to_file("yt-backup.json", json.as_bytes()))
+                                .and_then(|json| store.export_to_file("yt-settings.json", json.as_bytes()))
                             {
                                 Ok(path) => {
                                     if cfg!(target_os = "android") {
@@ -1529,68 +1475,7 @@ pub fn SettingsPage() -> Element {
                             }
                         },
                         IconDownload { size: 15 }
-                        span { {crate::i18n::tr(&ui_lang, "Full Backup")} }
-                    }
-                    button {
-                        class: "btn",
-                        onclick: {
-                            let store = ctx.store.clone();
-                            let saved_lbl = crate::i18n::tr(&ui_lang, "Saved").to_string();
-                            move |_| {
-                                let csv = portability::export_subscriptions_csv(&store);
-                                match store.export_to_file("subscriptions.csv", csv.as_bytes()) {
-                                    Ok(path) => {
-                                        #[cfg(target_os = "android")]
-                                        last_export_path.set(Some(path.clone()));
-                                        import_status.set(Some((false, format!("{saved_lbl}: {}", path.display()))));
-                                    }
-                                    Err(e) => import_status.set(Some((true, e))),
-                                }
-                            }
-                        },
-                        IconDownload { size: 15 }
-                        span { {crate::i18n::tr(&ui_lang, "Subscriptions CSV")} }
-                    }
-                    button {
-                        class: "btn",
-                        onclick: {
-                            let store = ctx.store.clone();
-                            let saved_lbl = crate::i18n::tr(&ui_lang, "Saved").to_string();
-                            move |_| {
-                                let opml = portability::export_subscriptions_opml(&store);
-                                match store.export_to_file("subscriptions.opml", opml.as_bytes()) {
-                                    Ok(path) => {
-                                        #[cfg(target_os = "android")]
-                                        last_export_path.set(Some(path.clone()));
-                                        import_status.set(Some((false, format!("{saved_lbl}: {}", path.display()))));
-                                    }
-                                    Err(e) => import_status.set(Some((true, e))),
-                                }
-                            }
-                        },
-                        IconDownload { size: 15 }
-                        span { {crate::i18n::tr(&ui_lang, "Subscriptions OPML")} }
-                    }
-                    button {
-                        class: "btn",
-                        onclick: {
-                            let store = ctx.store.clone();
-                            let saved_lbl = crate::i18n::tr(&ui_lang, "Saved").to_string();
-                            move |_| match portability::export_subscriptions_newpipe_json(&store)
-                                .map_err(|e| e.to_string())
-                                .and_then(|json| store.export_to_file("newpipe-subscriptions.json", json.as_bytes()))
-                            {
-                                Ok(path) => {
-                                    if cfg!(target_os = "android") {
-                                        last_export_path.set(Some(path.clone()));
-                                    }
-                                    import_status.set(Some((false, format!("{saved_lbl}: {}", path.display()))));
-                                }
-                                Err(e) => import_status.set(Some((true, e))),
-                            }
-                        },
-                        IconDownload { size: 15 }
-                        span { {crate::i18n::tr(&ui_lang, "NewPipe JSON")} }
+                        span { {crate::i18n::tr(&ui_lang, "Export Settings")} }
                     }
                     if !cfg!(any(target_os = "android", target_os = "ios")) {
                         button {

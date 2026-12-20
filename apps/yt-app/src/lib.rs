@@ -169,9 +169,6 @@ pub fn run() {
     let rt = Arc::new(tokio::runtime::Runtime::new().expect("tokio runtime"));
     let store = Store::open(app_data_dir()).expect("open application store");
     let settings = store.settings_snapshot();
-    if settings.history_max_days > 0 {
-        let _ = store.prune_history_older_than(settings.history_max_days);
-    }
     let cfg = settings_to_client_config(&settings);
     let yt = YtClient::new(cfg).expect("initialize YouTube client");
     let initial_vault = store.accounts_vault_load();
@@ -322,6 +319,10 @@ pub fn App() -> Element {
         cloud_saved_playlists: use_signal(Vec::new),
         cloud_playlists_loading: use_signal(|| false),
         cloud_playlists_error: use_signal(|| None::<String>),
+        cloud_subscriptions: use_signal(Vec::new),
+        cloud_subscriptions_loading: use_signal(|| false),
+        cloud_subscriptions_error: use_signal(|| None::<String>),
+        cloud_search_history: use_signal(Vec::new),
         unseen_notifs: use_signal(|| 0u64),
         show_auth_modal: use_signal(|| false),
         auth_modal_mode: use_signal(|| AuthModalMode::AddAccount),
@@ -440,7 +441,7 @@ pub fn App() -> Element {
         if ctx_boot.yt.is_signed_in() {
             let yt = ctx_boot.yt.clone();
             let store = ctx_boot.store.clone();
-            let mut nav_boot = nav;
+            let nav_boot = nav;
             let expected_gen = yt.auth_generation();
             spawn(async move {
                 if yt.has_web_auth() {
@@ -461,13 +462,8 @@ pub fn App() -> Element {
                 if yt.auth_generation() != expected_gen {
                     return;
                 }
-                if yt.is_signed_in()
-                    && crate::playlist_sync::refresh_cloud_playlists(&yt, auth)
-                        .await
-                        .is_ok()
-                    && yt.auth_generation() == expected_gen
-                {
-                    nav_boot.bump_playlists();
+                if yt.is_signed_in() {
+                    crate::playlist_sync::refresh_all_cloud_lists(&yt, auth, nav_boot).await;
                 }
             });
         }

@@ -89,7 +89,6 @@ fn fetch_video_memberships(
 #[component]
 pub fn VideoCard(
     video: VideoItem,
-    progress: Option<(f64, f64)>,
     on_open: EventHandler<VideoItem>,
     on_channel: EventHandler<String>,
 ) -> Element {
@@ -192,13 +191,10 @@ pub fn VideoCard(
         avatar_failed.set(false);
     }
 
-    let pct = progress.and_then(|(p, d)| {
-        if d > 0.0 && p > 1.0 {
-            Some(((p / d) * 100.0).clamp(2.0, 100.0))
-        } else {
-            None
-        }
-    });
+    let pct = video
+        .watched_percent
+        .filter(|&p| p >= 2)
+        .map(|p| (p as f64).clamp(2.0, 100.0));
 
     let has_web = *auth.has_web.read();
     let signed_in = *auth.signed_in.read();
@@ -959,14 +955,11 @@ pub fn ShortCard(video: VideoItem, on_open: EventHandler<VideoItem>) -> Element 
 pub fn ChannelCard(channel: ChannelItem, on_open: EventHandler<String>) -> Element {
     let ctx = use_context::<AppContext>();
     let mut nav = use_context::<NavState>();
+    let mut auth = use_context::<AuthState>();
     let ui_lang = nav.settings.read().ui_language.clone();
 
-    let mut track_cid = use_signal(|| channel.id.clone());
-    let mut subscribed = use_signal(|| ctx.store.is_subscribed(&channel.id));
-    if *track_cid.peek() != channel.id {
-        track_cid.set(channel.id.clone());
-        subscribed.set(ctx.store.is_subscribed(&channel.id));
-    }
+    let signed_in = *auth.signed_in.read();
+    let subscribed = signed_in && auth.is_channel_subscribed(&channel.id);
 
     let cid = channel.id.clone();
     let mut avatar_failed = use_signal(|| false);
@@ -1027,43 +1020,36 @@ pub fn ChannelCard(channel: ChannelItem, on_open: EventHandler<String>) -> Eleme
                 }
             }
             button {
-                class: if subscribed() { "btn" } else { "btn btn-primary" },
+                class: if subscribed { "btn" } else { "btn btn-primary" },
                 r#type: "button",
                 style: "flex-shrink: 0;",
                 onclick: {
-                    let store = ctx.store.clone();
                     let yt = ctx.yt.clone();
                     let ch_sub = channel.clone();
                     move |e: MouseEvent| {
                         e.stop_propagation();
-                        let prev = *subscribed.peek();
+                        if !yt.is_signed_in() {
+                            auth.open_add_account();
+                            return;
+                        }
+                        let prev = auth.is_channel_subscribed(&ch_sub.id);
                         let next = !prev;
-                        subscribed.set(next);
-                        if next {
-                            store.subscribe(&ch_sub.id, &ch_sub.name, ch_sub.avatar.as_deref());
-                        } else {
-                            store.unsubscribe(&ch_sub.id);
-                        }
+                        auth.set_channel_subscribed(ch_sub.clone(), next);
                         nav.bump_subs();
-                        if yt.is_signed_in() {
-                            let yt = yt.clone();
-                            let store = store.clone();
-                            let ch_roll = ch_sub.clone();
-                            spawn(async move {
-                                if yt.set_subscribed(&ch_roll.id, next).await.is_err() {
-                                    subscribed.set(prev);
-                                    if prev {
-                                        store.subscribe(&ch_roll.id, &ch_roll.name, ch_roll.avatar.as_deref());
-                                    } else {
-                                        store.unsubscribe(&ch_roll.id);
-                                    }
-                                    nav.bump_subs();
-                                }
-                            });
-                        }
+                        let yt = yt.clone();
+                        let ch_roll = ch_sub.clone();
+                        let expected_gen = yt.auth_generation();
+                        spawn(async move {
+                            if yt.set_subscribed(&ch_roll.id, next).await.is_err()
+                                && yt.auth_generation() == expected_gen
+                            {
+                                auth.set_channel_subscribed(ch_roll, prev);
+                                nav.bump_subs();
+                            }
+                        });
                     }
                 },
-                {if subscribed() { crate::i18n::tr(&ui_lang, "Subscribed") } else { crate::i18n::tr(&ui_lang, "Subscribe") }}
+                {if subscribed { crate::i18n::tr(&ui_lang, "Subscribed") } else { crate::i18n::tr(&ui_lang, "Subscribe") }}
             }
         }
     }

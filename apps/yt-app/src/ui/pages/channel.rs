@@ -19,7 +19,7 @@ fn item_dedup_key(it: &Item) -> String {
 #[component]
 pub fn ChannelPage(channel_id: String) -> Element {
     let ctx = use_context::<AppContext>();
-    let auth = use_context::<AuthState>();
+    let mut auth = use_context::<AuthState>();
     let mut nav = use_context::<NavState>();
     let player = use_context::<PlayerState>();
 
@@ -38,7 +38,7 @@ pub fn ChannelPage(channel_id: String) -> Element {
     let mut error = use_signal(|| None::<String>);
     let mut load_more_error = use_signal(|| None::<String>);
     let mut action_err = use_signal(|| None::<String>);
-    let mut subscribed = use_signal(|| ctx.store.is_subscribed(&channel_id));
+    let mut subscribed = use_signal(|| *auth.signed_in.peek() && auth.is_channel_subscribed(&channel_id));
     let mut notif_pref = use_signal(|| None::<ChannelNotificationPref>);
     let mut show_notif_menu = use_signal(|| false);
     let mut notif_busy = use_signal(|| false);
@@ -84,7 +84,6 @@ pub fn ChannelPage(channel_id: String) -> Element {
         active_sort_token.set(None);
         show_notif_menu.set(false);
         let yt = ctx_effect.yt.clone();
-        let store = ctx_effect.store.clone();
         spawn(async move {
             if let Some(q) = search_q {
                 sort_chips.set(Vec::new());
@@ -110,17 +109,12 @@ pub fn ChannelPage(channel_id: String) -> Element {
                 match yt.channel(&cid, params.as_deref()).await {
                     Ok(ch) => {
                         if *load_seq.peek() == seq {
-                            let is_sub = if *auth.signed_in.peek() {
-                                if ch.is_subscribed && !store.is_subscribed(&cid) {
-                                    store.subscribe(&cid, &ch.info.name, ch.info.avatar.as_deref());
-                                } else if !ch.is_subscribed && store.is_subscribed(&cid) {
-                                    store.unsubscribe(&cid);
-                                }
-                                ch.is_subscribed
+                            if *auth.signed_in.peek() {
+                                subscribed.set(ch.is_subscribed);
+                                auth.set_channel_subscribed(ch.info.clone(), ch.is_subscribed);
                             } else {
-                                store.is_subscribed(&cid)
-                            };
-                            subscribed.set(is_sub);
+                                subscribed.set(false);
+                            }
                             notif_pref.set(ch.notification_pref);
                             sort_chips.set(ch.sort_chips.clone());
                             if let Some(sel_sort) = ch.sort_chips.iter().find(|s| s.selected) {
@@ -222,7 +216,6 @@ pub fn ChannelPage(channel_id: String) -> Element {
         });
     });
 
-    let progress_map = ctx.store.progress_map();
     let settings = nav.settings.read().clone();
     let ui_lang = settings.ui_language.clone();
     let ch_opt = channel_data.read().clone();
@@ -469,37 +462,29 @@ pub fn ChannelPage(channel_id: String) -> Element {
                 button {
                     class: if subscribed() { "btn" } else { "btn btn-primary" },
                     onclick: {
-                        let store = ctx.store.clone();
                         let yt = ctx.yt.clone();
                         let info = ch.info.clone();
                         move |_| {
+                            if !yt.is_signed_in() {
+                                auth.open_add_account();
+                                return;
+                            }
                             let prev = *subscribed.peek();
                             let next = !prev;
                             subscribed.set(next);
                             action_err.set(None);
-                            if next {
-                                store.subscribe(&info.id, &info.name, info.avatar.as_deref());
-                            } else {
-                                store.unsubscribe(&info.id);
-                            }
+                            auth.set_channel_subscribed(info.clone(), next);
                             nav.bump_subs();
-                            if yt.is_signed_in() {
-                                let yt = yt.clone();
-                                let store = store.clone();
-                                let info = info.clone();
-                                spawn(async move {
-                                    if let Err(e) = yt.set_subscribed(&info.id, next).await {
-                                        subscribed.set(prev);
-                                        if prev {
-                                            store.subscribe(&info.id, &info.name, info.avatar.as_deref());
-                                        } else {
-                                            store.unsubscribe(&info.id);
-                                        }
-                                        nav.bump_subs();
-                                        action_err.set(Some(e.to_string()));
-                                    }
-                                });
-                            }
+                            let yt = yt.clone();
+                            let info = info.clone();
+                            spawn(async move {
+                                if let Err(e) = yt.set_subscribed(&info.id, next).await {
+                                    subscribed.set(prev);
+                                    auth.set_channel_subscribed(info, prev);
+                                    nav.bump_subs();
+                                    action_err.set(Some(e.to_string()));
+                                }
+                            });
                         }
                     },
                     if subscribed() {
@@ -937,26 +922,22 @@ pub fn ChannelPage(channel_id: String) -> Element {
                                         div { class: "video-grid",
                                             for item in shelf_grid.into_iter() {
                                                 match item {
-                                                    Item::Video(v) => {
-                                                        let prog = progress_map.get(&v.id).copied();
-                                                        rsx! {
-                                                            VideoCard {
-                                                                key: "sv-{sidx}-{v.id}",
-                                                                video: v,
-                                                                progress: prog,
-                                                                on_open: move |vid: VideoItem| {
-                                                                    if vid.is_short {
-                                                                        nav.navigate(Route::Shorts {
-                                                                            video_id: Some(vid.id),
-                                                                        });
-                                                                    } else {
-                                                                        nav.navigate(Route::watch(vid.id, None));
-                                                                    }
-                                                                },
-                                                                on_channel: move |cid: String| nav.navigate(Route::Channel { channel_id: cid }),
-                                                            }
+                                                    Item::Video(v) => rsx! {
+                                                        VideoCard {
+                                                            key: "sv-{sidx}-{v.id}",
+                                                            video: v,
+                                                            on_open: move |vid: VideoItem| {
+                                                                if vid.is_short {
+                                                                    nav.navigate(Route::Shorts {
+                                                                        video_id: Some(vid.id),
+                                                                    });
+                                                                } else {
+                                                                    nav.navigate(Route::watch(vid.id, None));
+                                                                }
+                                                            },
+                                                            on_channel: move |cid: String| nav.navigate(Route::Channel { channel_id: cid }),
                                                         }
-                                                    }
+                                                    },
                                                     Item::Playlist(p) => rsx! {
                                                         PlaylistCard {
                                                             key: "spl-{sidx}-{p.id}",
@@ -1014,26 +995,22 @@ pub fn ChannelPage(channel_id: String) -> Element {
                     div { class: "video-grid",
                         for item in grid_items.into_iter() {
                             match item {
-                                Item::Video(v) => {
-                                    let prog = progress_map.get(&v.id).copied();
-                                    rsx! {
-                                        VideoCard {
-                                            key: "v-{v.id}",
-                                            video: v,
-                                            progress: prog,
-                                            on_open: move |vid: VideoItem| {
-                                                if is_shorts_tab || vid.is_short {
-                                                    nav.navigate(Route::Shorts {
-                                                        video_id: Some(vid.id),
-                                                    });
-                                                } else {
-                                                    nav.navigate(Route::watch(vid.id, None));
-                                                }
-                                            },
-                                            on_channel: move |cid: String| nav.navigate(Route::Channel { channel_id: cid }),
-                                        }
+                                Item::Video(v) => rsx! {
+                                    VideoCard {
+                                        key: "v-{v.id}",
+                                        video: v,
+                                        on_open: move |vid: VideoItem| {
+                                            if is_shorts_tab || vid.is_short {
+                                                nav.navigate(Route::Shorts {
+                                                    video_id: Some(vid.id),
+                                                });
+                                            } else {
+                                                nav.navigate(Route::watch(vid.id, None));
+                                            }
+                                        },
+                                        on_channel: move |cid: String| nav.navigate(Route::Channel { channel_id: cid }),
                                     }
-                                }
+                                },
                                 Item::Playlist(p) => rsx! {
                                     PlaylistCard {
                                         key: "pl-{p.id}",

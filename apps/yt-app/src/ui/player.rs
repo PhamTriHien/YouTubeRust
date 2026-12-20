@@ -217,8 +217,6 @@ fn infer_offline_mime(path: &str) -> &'static str {
 }
 
 fn resume_position(
-    store: &yt_store::Store,
-    video_id: &str,
     is_short: bool,
     is_live: bool,
     enabled: bool,
@@ -227,20 +225,6 @@ fn resume_position(
 ) -> f64 {
     if !enabled || is_short || is_live {
         return 0.0;
-    }
-    let local = store
-        .progress_map()
-        .get(video_id)
-        .and_then(|(p, d)| {
-            if *p > 5.0 && (*d <= 0.0 || *p < *d - 10.0) {
-                Some(*p)
-            } else {
-                None
-            }
-        })
-        .unwrap_or(0.0);
-    if local > 0.0 {
-        return local;
     }
     if let (Some(pct), Some(d)) = (remote_watched_pct, duration_secs)
         && (2..=95).contains(&pct)
@@ -2899,7 +2883,6 @@ pub fn PersistentPlayer() -> Element {
         let st = (*ctx_loader.store.settings_snapshot()).clone();
 
         if let Some((path, is_hls_bundle)) = media.offline_playback.clone() {
-            ctx_loader.store.history_add(&media.video);
             let url = if is_hls_bundle {
                 ctx_loader.proxy.register_offline_hls(PathBuf::from(&path))
             } else {
@@ -2930,8 +2913,6 @@ pub fn PersistentPlayer() -> Element {
                 };
             caption_urls.set(caps.clone());
             let resume_secs = resume_position(
-                &ctx_loader.store,
-                &media.video.id,
                 media.video.is_short,
                 media.video.is_live,
                 st.resume_playback,
@@ -3090,7 +3071,6 @@ pub fn PersistentPlayer() -> Element {
                         };
 
                         if let Some(enriched) = enriched_opt {
-                            store.history_add(&enriched);
                             let mut q_guard = player.queue.write();
                             if let Some(slot) = q_guard.iter_mut().find(|x| x.id == vid_s) {
                                 *slot = enriched;
@@ -3138,8 +3118,7 @@ pub fn PersistentPlayer() -> Element {
                     return;
                 }
                 if let Ok(w) = watch_res {
-                    let w_has_title = !w.title.trim().is_empty();
-                    let (enriched_opt, has_stream, hm) = {
+                    let (enriched_opt, hm) = {
                         let mut guard = player.active.write();
                         if let Some(a) = guard.as_mut() {
                             let enriched = enrich_video_item(
@@ -3155,19 +3134,15 @@ pub fn PersistentPlayer() -> Element {
                                 .filter(|d| *d > 0.0)
                                 .unwrap_or_else(|| enriched.duration_secs.unwrap_or(0) as f64);
                             let hm = build_heatmap_path(&w.heatmap, hm_dur);
-                            let has_stream = a.stream.is_some();
                             a.video = enriched.clone();
                             a.watch = Some(w);
-                            (Some(enriched), has_stream, hm)
+                            (Some(enriched), hm)
                         } else {
-                            (None, false, None)
+                            (None, None)
                         }
                     };
                     heatmap_path.set(hm);
                     if let Some(enriched) = enriched_opt {
-                        if yt_core::json::is_valid_video_id(&vid_w) && (has_stream || w_has_title) {
-                            store.history_add(&enriched);
-                        }
                         let mut q_guard = player.queue.write();
                         if let Some(slot) = q_guard.iter_mut().find(|x| x.id == vid_w) {
                             *slot = enriched;
@@ -3377,8 +3352,6 @@ pub fn PersistentPlayer() -> Element {
                 };
                 let resume = init_seek.unwrap_or_else(|| {
                     resume_position(
-                        &ctx_engine.store,
-                        &vid,
                         media.video.is_short,
                         media.video.is_live || stream.is_live,
                         st.resume_playback,
@@ -3490,11 +3463,6 @@ pub fn PersistentPlayer() -> Element {
                             .get("sb_muted")
                             .and_then(|v| v.as_bool())
                             .unwrap_or(false);
-                        let save = val.get("save").and_then(|v| v.as_bool()).unwrap_or(false);
-                        let explicit_save = val
-                            .get("explicit_save")
-                            .and_then(|v| v.as_bool())
-                            .unwrap_or(false);
 
                         if dur > 0.0 && (*player.duration.peek() - dur).abs() > 0.1 {
                             player.duration.set(dur);
@@ -3522,9 +3490,6 @@ pub fn PersistentPlayer() -> Element {
                             }
                         }
                         let hist_on = nav.settings.peek().history_enabled;
-                        if hist_on && save && dur > 0.0 && (t > 1.0 || explicit_save) {
-                            store.history_progress(&vid, t, dur);
-                        }
                         if hist_on && let Some(tx) = wt_tx.peek().as_ref() {
                             let _ = tx.send(WatchtimeEvent::Progress {
                                 secs: t,

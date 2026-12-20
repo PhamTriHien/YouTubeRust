@@ -129,12 +129,16 @@ fn trigger_short_like_only(
     mut rating: Signal<i8>,
     mut like_flash: Signal<Option<u64>>,
     mut like_flash_seq: Signal<u64>,
-    store: &std::sync::Arc<yt_store::Store>,
+    mut auth: AuthState,
     yt: &yt_core::YtClient,
     action_msg: Signal<Option<String>>,
     action_msg_seq: Signal<u64>,
 ) {
     if vid.is_empty() {
+        return;
+    }
+    if !yt.is_signed_in() {
+        auth.open_add_account();
         return;
     }
     let seq = *like_flash_seq.peek() + 1;
@@ -151,18 +155,13 @@ fn trigger_short_like_only(
         return;
     }
     rating.set(1);
-    store.set_rating(&vid, 1);
-    if yt.is_signed_in() {
-        let yt = yt.clone();
-        let store = std::sync::Arc::clone(store);
-        spawn(async move {
-            if let Err(e) = yt.rate_video(&vid, 1).await {
-                rating.set(prev);
-                store.set_rating(&vid, prev);
-                set_flash_msg(action_msg, action_msg_seq, e.to_string());
-            }
-        });
-    }
+    let yt = yt.clone();
+    spawn(async move {
+        if let Err(e) = yt.rate_video(&vid, 1).await {
+            rating.set(prev);
+            set_flash_msg(action_msg, action_msg_seq, e.to_string());
+        }
+    });
 }
 
 fn format_short_speed(spd: f64) -> String {
@@ -174,7 +173,7 @@ fn format_short_speed(spd: f64) -> String {
 #[component]
 pub fn ShortsPage(initial_id: Option<String>) -> Element {
     let ctx = use_context::<AppContext>();
-    let auth = use_context::<AuthState>();
+    let mut auth = use_context::<AuthState>();
     let mut nav = use_context::<NavState>();
     let mut player = use_context::<PlayerState>();
 
@@ -245,7 +244,7 @@ pub fn ShortsPage(initial_id: Option<String>) -> Element {
                     rating,
                     like_flash,
                     like_flash_seq,
-                    &ctx_dbl.store,
+                    auth,
                     &ctx_dbl.yt,
                     action_msg,
                     action_msg_seq,
@@ -306,42 +305,20 @@ pub fn ShortsPage(initial_id: Option<String>) -> Element {
     let ctx_init = ctx.clone();
     use_hook(move || {
         let yt = ctx_init.yt.clone();
-        let store = ctx_init.store.clone();
         let seed_arg = init_seed.clone();
         let err_lang = init_lang.clone();
         spawn(async move {
-            let fallback_seed = if seed_arg.is_none() && !yt.has_web_auth() {
-                store
-                    .history_list("", 50)
-                    .into_iter()
-                    .find(|h| h.video.is_short)
-                    .map(|h| h.video.id)
-            } else {
-                None
-            };
-            let first_seed = seed_arg.clone().or(fallback_seed);
-
             let mut loaded: Vec<VideoItem> = Vec::new();
             let mut next_cont: Option<String> = None;
             let mut next_search_cont: Option<String> = None;
             let mut last_err: Option<String> = None;
 
-            match yt.shorts_feed(None, first_seed.as_deref()).await {
+            match yt.shorts_feed(None, seed_arg.as_deref()).await {
                 Ok((items, cont)) => {
                     loaded = items;
                     next_cont = cont;
                 }
                 Err(e) => last_err = Some(e.to_string()),
-            }
-
-            if loaded.is_empty() && first_seed.is_some() && seed_arg.is_none() {
-                match yt.shorts_feed(None, None).await {
-                    Ok((items, cont)) => {
-                        loaded = items;
-                        next_cont = cont;
-                    }
-                    Err(e) => last_err = Some(e.to_string()),
-                }
             }
 
             if loaded.is_empty() {
@@ -485,7 +462,6 @@ pub fn ShortsPage(initial_id: Option<String>) -> Element {
     });
 
     // Sync subscribed/rating states when watch info arrives for the active Short.
-    let ctx_meta = ctx.clone();
     use_effect(move || {
         let cur_short_id = list.read().get(*idx.read()).map(|v| v.id.clone());
         let Some(short_id) = cur_short_id else {
@@ -505,39 +481,24 @@ pub fn ShortsPage(initial_id: Option<String>) -> Element {
         {
             synced_vid.set(Some(short_id.clone()));
             let is_signed = *auth.signed_in.peek();
-            let is_sub = if !w.channel.id.is_empty() {
-                if is_signed {
-                    if w.is_subscribed && !ctx_meta.store.is_subscribed(&w.channel.id) {
-                        ctx_meta.store.subscribe(
-                            &w.channel.id,
-                            &w.channel.name,
-                            w.channel.avatar.as_deref(),
-                        );
-                    } else if !w.is_subscribed && ctx_meta.store.is_subscribed(&w.channel.id) {
-                        ctx_meta.store.unsubscribe(&w.channel.id);
-                    }
-                    w.is_subscribed
+            if is_signed {
+                if !w.channel.id.is_empty() {
+                    subscribed.set(w.is_subscribed);
+                    auth.set_channel_subscribed(w.channel.clone(), w.is_subscribed);
                 } else {
-                    ctx_meta.store.is_subscribed(&w.channel.id)
+                    subscribed.set(false);
                 }
-            } else {
-                false
-            };
-            subscribed.set(is_sub);
-            let init_rating = if is_signed {
-                ctx_meta.store.set_rating(&short_id, w.like_status);
                 base_rating.set(w.like_status);
-                w.like_status
+                rating.set(w.like_status);
             } else {
+                subscribed.set(false);
                 base_rating.set(0);
-                ctx_meta.store.rating(&short_id)
-            };
-            rating.set(init_rating);
+                rating.set(0);
+            }
         } else if synced_vid.peek().as_deref() != Some(short_id.as_str()) {
             subscribed.set(false);
-            let local_r = ctx_meta.store.rating(&short_id);
-            rating.set(local_r);
-            base_rating.set(local_r);
+            rating.set(0);
+            base_rating.set(0);
         }
         if !active.loading {
             let spd = *player.playback_rate.peek();
@@ -700,7 +661,6 @@ pub fn ShortsPage(initial_id: Option<String>) -> Element {
                         });
                     },
                     ondoubleclick: {
-                        let store = ctx.store.clone();
                         let yt = ctx.yt.clone();
                         let vid = cur_short_id.clone();
                         move |_| {
@@ -711,7 +671,7 @@ pub fn ShortsPage(initial_id: Option<String>) -> Element {
                                 rating,
                                 like_flash,
                                 like_flash_seq,
-                                &store,
+                                auth,
                                 &yt,
                                 action_msg,
                                 action_msg_seq,
@@ -781,40 +741,36 @@ pub fn ShortsPage(initial_id: Option<String>) -> Element {
                                     class: if subscribed() { "btn" } else { "btn btn-primary" },
                                     style: "padding: 3px 10px; font-size: 12px; flex-shrink: 0;",
                                     onclick: {
-                                        let store = ctx.store.clone();
                                         let yt = ctx.yt.clone();
                                         let cid = channel_id.clone();
                                         let cname = channel_name.clone();
                                         let cav = channel_avatar.clone();
                                         move |_| {
+                                            if !yt.is_signed_in() {
+                                                auth.open_add_account();
+                                                return;
+                                            }
                                             let prev = *subscribed.peek();
                                             let next = !prev;
                                             subscribed.set(next);
-                                            if next {
-                                                store.subscribe(&cid, &cname, cav.as_deref());
-                                            } else {
-                                                store.unsubscribe(&cid);
-                                            }
+                                            let ch_item = yt_core::ChannelItem {
+                                                id: cid.clone(),
+                                                name: cname.clone(),
+                                                avatar: cav.clone(),
+                                                ..Default::default()
+                                            };
+                                            auth.set_channel_subscribed(ch_item.clone(), next);
                                             nav.bump_subs();
-                                            if yt.is_signed_in() {
-                                                let yt = yt.clone();
-                                                let store = store.clone();
-                                                let cid = cid.clone();
-                                                let cname = cname.clone();
-                                                let cav = cav.clone();
-                                                spawn(async move {
-                                                    if let Err(e) = yt.set_subscribed(&cid, next).await {
-                                                        subscribed.set(prev);
-                                                        if prev {
-                                                            store.subscribe(&cid, &cname, cav.as_deref());
-                                                        } else {
-                                                            store.unsubscribe(&cid);
-                                                        }
-                                                        nav.bump_subs();
-                                                        set_flash_msg(action_msg, action_msg_seq, e.to_string());
-                                                    }
-                                                });
-                                            }
+                                            let yt = yt.clone();
+                                            let cid = cid.clone();
+                                            spawn(async move {
+                                                if let Err(e) = yt.set_subscribed(&cid, next).await {
+                                                    subscribed.set(prev);
+                                                    auth.set_channel_subscribed(ch_item, prev);
+                                                    nav.bump_subs();
+                                                    set_flash_msg(action_msg, action_msg_seq, e.to_string());
+                                                }
+                                            });
                                         }
                                     },
                                     {if subscribed() { tr(&ui_lang, "Subscribed") } else { tr(&ui_lang, "Subscribe") }}
@@ -851,29 +807,27 @@ pub fn ShortsPage(initial_id: Option<String>) -> Element {
                     class: "shorts-rail-btn",
                     r#type: "button",
                     onclick: {
-                        let store = ctx.store.clone();
                         let yt = ctx.yt.clone();
                         let vid = cur_short_id.clone();
                         move |_| {
                             if vid.is_empty() {
                                 return;
                             }
+                            if !yt.is_signed_in() {
+                                auth.open_add_account();
+                                return;
+                            }
                             let prev = *rating.peek();
                             let next = if prev == 1 { 0 } else { 1 };
                             rating.set(next);
-                            store.set_rating(&vid, next);
-                            if yt.is_signed_in() {
-                                let yt = yt.clone();
-                                let store = store.clone();
-                                let vid = vid.clone();
-                                spawn(async move {
-                                    if let Err(e) = yt.rate_video(&vid, next).await {
-                                        rating.set(prev);
-                                        store.set_rating(&vid, prev);
-                                        set_flash_msg(action_msg, action_msg_seq, e.to_string());
-                                    }
-                                });
-                            }
+                            let yt = yt.clone();
+                            let vid = vid.clone();
+                            spawn(async move {
+                                if let Err(e) = yt.rate_video(&vid, next).await {
+                                    rating.set(prev);
+                                    set_flash_msg(action_msg, action_msg_seq, e.to_string());
+                                }
+                            });
                         }
                     },
                     div {
@@ -886,29 +840,27 @@ pub fn ShortsPage(initial_id: Option<String>) -> Element {
                     class: "shorts-rail-btn",
                     r#type: "button",
                     onclick: {
-                        let store = ctx.store.clone();
                         let yt = ctx.yt.clone();
                         let vid = cur_short_id.clone();
                         move |_| {
                             if vid.is_empty() {
                                 return;
                             }
+                            if !yt.is_signed_in() {
+                                auth.open_add_account();
+                                return;
+                            }
                             let prev = *rating.peek();
                             let next = if prev == -1 { 0 } else { -1 };
                             rating.set(next);
-                            store.set_rating(&vid, next);
-                            if yt.is_signed_in() {
-                                let yt = yt.clone();
-                                let store = store.clone();
-                                let vid = vid.clone();
-                                spawn(async move {
-                                    if let Err(e) = yt.rate_video(&vid, next).await {
-                                        rating.set(prev);
-                                        store.set_rating(&vid, prev);
-                                        set_flash_msg(action_msg, action_msg_seq, e.to_string());
-                                    }
-                                });
-                            }
+                            let yt = yt.clone();
+                            let vid = vid.clone();
+                            spawn(async move {
+                                if let Err(e) = yt.rate_video(&vid, next).await {
+                                    rating.set(prev);
+                                    set_flash_msg(action_msg, action_msg_seq, e.to_string());
+                                }
+                            });
                         }
                     },
                     div {

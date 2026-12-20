@@ -8,21 +8,76 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
-use yt_core::json::{now_unix, relative_from_ts};
-use yt_core::{ChannelAudit, ChannelHealth};
-use yt_store::{
-    ChannelInteractionStats, CleanupMatch, Subscription, evaluate_cleanup_reasons,
-};
+use yt_core::json::now_unix;
+use yt_core::{ChannelAudit, ChannelHealth, ChannelItem, VideoItem};
+use yt_store::{ChannelInteractionStats, CleanupMatch, evaluate_cleanup_reasons};
 
 #[derive(Clone)]
 struct EvaluatedChannel {
-    sub: Subscription,
-    added_at: i64,
+    sub: ChannelItem,
     stats: ChannelInteractionStats,
     audit: Option<ChannelAudit>,
     is_protected: bool,
     reasons: CleanupMatch,
     matches_rule: bool,
+}
+
+fn compute_cloud_interaction_stats(
+    subs: &[ChannelItem],
+    history_videos: &[VideoItem],
+) -> HashMap<String, ChannelInteractionStats> {
+    let mut by_id: HashSet<&str> = HashSet::with_capacity(subs.len());
+    let mut by_name: HashMap<String, Vec<&str>> = HashMap::new();
+    let mut stats: HashMap<String, ChannelInteractionStats> = HashMap::with_capacity(subs.len());
+
+    for sub in subs {
+        if sub.id.is_empty() {
+            continue;
+        }
+        by_id.insert(sub.id.as_str());
+        let name_key = sub.name.trim().to_lowercase();
+        if !name_key.is_empty() {
+            by_name.entry(name_key).or_default().push(sub.id.as_str());
+        }
+        stats.insert(
+            sub.id.clone(),
+            ChannelInteractionStats {
+                channel_id: sub.id.clone(),
+                watched_videos: 0,
+                total_watch_secs: 0.0,
+                last_watched_at: None,
+                subscribed_at: 0,
+            },
+        );
+    }
+
+    for v in history_videos {
+        let matched_id = v
+            .channel_id
+            .as_deref()
+            .filter(|cid| !cid.is_empty() && by_id.contains(cid))
+            .or_else(|| {
+                let name_key = v.channel_name.trim().to_lowercase();
+                if name_key.is_empty() {
+                    return None;
+                }
+                by_name
+                    .get(&name_key)
+                    .and_then(|ids| (ids.len() == 1).then_some(ids[0]))
+            });
+
+        let Some(cid) = matched_id else {
+            continue;
+        };
+        if let Some(entry) = stats.get_mut(cid) {
+            entry.watched_videos += 1;
+            let weight = f64::from(v.watched_percent.unwrap_or(100)) / 100.0;
+            let dur = v.duration_secs.unwrap_or(0) as f64;
+            entry.total_watch_secs += weight * dur;
+        }
+    }
+
+    stats
 }
 
 fn channel_initial(name: &str) -> String {
@@ -34,28 +89,26 @@ fn channel_initial(name: &str) -> String {
 }
 
 struct UnsubBatch {
-    store: Arc<yt_store::Store>,
+    auth: AuthState,
     yt: yt_core::YtClient,
-    signed_in: bool,
     ids: Vec<String>,
     audits_snapshot: HashMap<String, ChannelAudit>,
-    subs_snapshot: HashMap<String, Subscription>,
+    subs_snapshot: HashMap<String, ChannelItem>,
     nav: NavState,
     removing: Signal<bool>,
     remove_progress: Signal<(usize, usize)>,
     remove_cancel: Signal<Arc<AtomicBool>>,
     selected: Signal<HashSet<String>>,
     status_banner: Signal<Option<(bool, String)>>,
-    recent_unsubscribed: Signal<Vec<Subscription>>,
+    recent_unsubscribed: Signal<Vec<ChannelItem>>,
     audits: Signal<HashMap<String, ChannelAudit>>,
     ui_lang: String,
 }
 
 fn execute_unsubscribe_batch(batch: UnsubBatch) {
     let UnsubBatch {
-        store,
+        mut auth,
         yt,
-        signed_in,
         ids,
         audits_snapshot,
         subs_snapshot,
@@ -69,7 +122,7 @@ fn execute_unsubscribe_batch(batch: UnsubBatch) {
         mut audits,
         ui_lang,
     } = batch;
-    if ids.is_empty() || *removing.peek() {
+    if ids.is_empty() || *removing.peek() || !*auth.signed_in.peek() {
         return;
     }
     let cancel_flag = Arc::new(AtomicBool::new(false));
@@ -94,31 +147,35 @@ fn execute_unsubscribe_batch(batch: UnsubBatch) {
                 matches!(a.health, ChannelHealth::BannedOrDeleted { .. })
             });
 
-            let succeeded = if signed_in {
-                match yt.set_subscribed(&cid, false).await {
-                    Ok(()) => true,
-                    Err(err) => {
-                        if is_known_banned && yt_core::auth::is_channel_gone_error(&err) {
-                            true
-                        } else {
-                            last_err = err.to_string();
-                            false
-                        }
+            let succeeded = match yt.set_subscribed(&cid, false).await {
+                Ok(()) => true,
+                Err(err) => {
+                    if is_known_banned && yt_core::auth::is_channel_gone_error(&err) {
+                        true
+                    } else {
+                        last_err = err.to_string();
+                        false
                     }
                 }
-            } else {
-                true
             };
 
             if succeeded {
-                store.unsubscribe(&cid);
+                if let Some(sub) = subs_snapshot.get(&cid) {
+                    auth.set_channel_subscribed(sub.clone(), false);
+                    if !is_known_banned {
+                        undone_candidates.push(sub.clone());
+                    }
+                } else {
+                    auth.set_channel_subscribed(
+                        ChannelItem {
+                            id: cid.clone(),
+                            ..Default::default()
+                        },
+                        false,
+                    );
+                }
                 ok_count += 1;
                 removed_ids.push(cid.clone());
-                if !is_known_banned
-                    && let Some(sub) = subs_snapshot.get(&cid)
-                {
-                    undone_candidates.push(sub.clone());
-                }
             } else {
                 fail_count += 1;
             }
@@ -140,7 +197,7 @@ fn execute_unsubscribe_batch(batch: UnsubBatch) {
         if !undone_candidates.is_empty() {
             let mut rec = recent_unsubscribed.write();
             for sub in undone_candidates {
-                if !rec.iter().any(|x| x.channel_id == sub.channel_id) {
+                if !rec.iter().any(|x| x.id == sub.id) {
                     rec.insert(0, sub);
                 }
             }
@@ -178,13 +235,12 @@ fn execute_unsubscribe_batch(batch: UnsubBatch) {
 #[component]
 pub fn SubscriptionsManager() -> Element {
     let ctx = use_context::<AppContext>();
-    let auth = use_context::<AuthState>();
+    let mut auth = use_context::<AuthState>();
     let mut nav = use_context::<NavState>();
 
-    let mut subs_with_ts = use_signal(|| ctx.store.subscriptions_with_added_at());
-    let mut interaction_stats = use_signal(|| ctx.store.channel_interaction_stats());
-    let mut history_total = use_signal(|| ctx.store.history_count());
-    let mut whitelist = use_signal(|| ctx.store.subscription_whitelist());
+    let mut interaction_stats = use_signal(HashMap::<String, ChannelInteractionStats>::new);
+    let mut history_total = use_signal(|| 0usize);
+    let mut whitelist = use_signal(HashSet::<String>::new);
     let mut rules = use_signal(|| ctx.store.sub_cleanup_rules());
     let mut audits = use_signal(HashMap::<String, ChannelAudit>::new);
 
@@ -203,56 +259,60 @@ pub fn SubscriptionsManager() -> Element {
 
     let mut confirm_batch = use_signal(|| None::<(String, Vec<String>)>);
     let mut status_banner = use_signal(|| None::<(bool, String)>);
-    let mut recent_unsubscribed = use_signal(Vec::<Subscription>::new);
-
-    let mut prev_subs_ver = use_signal(|| *nav.subs_ver.peek());
-    let ctx_sync = ctx.clone();
-    use_effect(move || {
-        let ver = *nav.subs_ver.read();
-        if ver != *prev_subs_ver.peek() {
-            prev_subs_ver.set(ver);
-            subs_with_ts.set(ctx_sync.store.subscriptions_with_added_at());
-            interaction_stats.set(ctx_sync.store.channel_interaction_stats());
-            history_total.set(ctx_sync.store.history_count());
-        }
-    });
+    let mut recent_unsubscribed = use_signal(Vec::<ChannelItem>::new);
 
     let ui_lang = nav.settings.read().ui_language.clone();
     let signed_in = *auth.signed_in.read();
+    if !signed_in {
+        return rsx! {
+            div { class: "status-box",
+                p { {tr(&ui_lang, "Sign in to manage your YouTube subscriptions")} }
+                button {
+                    class: "btn btn-primary",
+                    style: "margin-top: 10px;",
+                    onclick: move |_| auth.open_add_account(),
+                    {tr(&ui_lang, "Sign in")}
+                }
+            }
+        };
+    }
+
     let cur_rules = rules.read().clone();
     let wl = whitelist.read().clone();
     let aud_map = audits.read().clone();
     let stats_map = interaction_stats.read().clone();
     let hist_count = *history_total.read();
+    let subs_list = auth.cloud_subscriptions.read().clone();
     let now = now_unix();
 
-    let mut evaluated: Vec<EvaluatedChannel> = subs_with_ts
-        .read()
+    let mut evaluated: Vec<EvaluatedChannel> = subs_list
         .iter()
-        .map(|(sub, added_at)| {
+        .map(|sub| {
             let stats = stats_map
-                .get(&sub.channel_id)
+                .get(&sub.id)
                 .cloned()
                 .unwrap_or(ChannelInteractionStats {
-                    channel_id: sub.channel_id.clone(),
+                    channel_id: sub.id.clone(),
                     watched_videos: 0,
                     total_watch_secs: 0.0,
                     last_watched_at: None,
-                    subscribed_at: *added_at,
+                    subscribed_at: 0,
                 });
-            let audit = aud_map.get(&sub.channel_id).cloned();
-            let is_protected = wl.contains(&sub.channel_id);
-            let reasons = evaluate_cleanup_reasons(
+            let audit = aud_map.get(&sub.id).cloned();
+            let is_protected = wl.contains(&sub.id);
+            let mut reasons = evaluate_cleanup_reasons(
                 &cur_rules,
                 &stats,
                 audit.as_ref(),
                 is_protected,
                 now,
             );
+            if hist_count == 0 {
+                reasons.is_low_interaction = false;
+            }
             let matches_rule = reasons.matches_any(&cur_rules, is_protected);
             EvaluatedChannel {
                 sub: sub.clone(),
-                added_at: *added_at,
                 stats,
                 audit,
                 is_protected,
@@ -284,7 +344,7 @@ pub fn SubscriptionsManager() -> Element {
         }
         q_lower.is_empty()
             || e.sub.name.to_lowercase().contains(&q_lower)
-            || e.sub.channel_id.to_lowercase().contains(&q_lower)
+            || e.sub.id.to_lowercase().contains(&q_lower)
     });
 
     match sort_mode.read().as_str() {
@@ -318,23 +378,25 @@ pub fn SubscriptionsManager() -> Element {
         _ => evaluated.sort_by_key(|a| a.sub.name.to_lowercase()),
     }
 
-    let visible_ids: Vec<String> = evaluated.iter().map(|e| e.sub.channel_id.clone()).collect();
-    let matching_ids: Vec<String> = subs_with_ts
-        .read()
+    let visible_ids: Vec<String> = evaluated.iter().map(|e| e.sub.id.clone()).collect();
+    let matching_ids: Vec<String> = subs_list
         .iter()
-        .filter_map(|(sub, added_at)| {
+        .filter_map(|sub| {
             let st = stats_map
-                .get(&sub.channel_id)
+                .get(&sub.id)
                 .cloned()
                 .unwrap_or(ChannelInteractionStats {
-                    channel_id: sub.channel_id.clone(),
-                    subscribed_at: *added_at,
+                    channel_id: sub.id.clone(),
+                    subscribed_at: 0,
                     ..Default::default()
                 });
-            let aud = aud_map.get(&sub.channel_id);
-            let prot = wl.contains(&sub.channel_id);
-            let r = evaluate_cleanup_reasons(&cur_rules, &st, aud, prot, now);
-            r.matches_any(&cur_rules, prot).then(|| sub.channel_id.clone())
+            let aud = aud_map.get(&sub.id);
+            let prot = wl.contains(&sub.id);
+            let mut r = evaluate_cleanup_reasons(&cur_rules, &st, aud, prot, now);
+            if hist_count == 0 {
+                r.is_low_interaction = false;
+            }
+            r.matches_any(&cur_rules, prot).then(|| sub.id.clone())
         })
         .collect();
 
@@ -344,10 +406,9 @@ pub fn SubscriptionsManager() -> Element {
     let is_removing = removing();
     let (s_done, s_total) = scan_progress();
     let (r_done, r_total) = remove_progress();
-    let subs_by_id: HashMap<String, Subscription> = subs_with_ts
-        .read()
+    let subs_by_id: HashMap<String, ChannelItem> = subs_list
         .iter()
-        .map(|(s, _)| (s.channel_id.clone(), s.clone()))
+        .map(|s| (s.id.clone(), s.clone()))
         .collect();
 
     rsx! {
@@ -389,7 +450,6 @@ pub fn SubscriptionsManager() -> Element {
                             class: "btn btn-primary",
                             disabled: is_removing,
                             onclick: {
-                                let store = ctx.store.clone();
                                 let yt = ctx.yt.clone();
                                 let lang = ui_lang.clone();
                                 move |_| {
@@ -401,41 +461,50 @@ pub fn SubscriptionsManager() -> Element {
                                     scanning.set(true);
                                     status_banner.set(None);
                                     confirm_batch.set(None);
-                                    let store = store.clone();
                                     let yt = yt.clone();
                                     let lang = lang.clone();
                                     spawn(async move {
-                                        if yt.is_signed_in() {
-                                            if let Ok(remote_subs) = yt.subscribed_channels().await {
-                                                store.merge_remote_subscriptions(&remote_subs);
+                                        let mut refresh_err: Option<String> = None;
+                                        let channels = match crate::playlist_sync::refresh_cloud_subscriptions(&yt, auth).await {
+                                            Ok(list) => {
+                                                nav.bump_subs();
+                                                list
                                             }
-                                            if !cancel_flag.load(Ordering::Relaxed)
-                                                && yt.is_signed_in()
-                                                && let Ok(remote_hist) = yt.remote_history_pages(3).await
-                                            {
-                                                store.merge_remote_history(&remote_hist);
+                                            Err(e) => {
+                                                let fallback = auth.cloud_subscriptions.peek().clone();
+                                                if fallback.is_empty() {
+                                                    status_banner.set(Some((true, e)));
+                                                    scanning.set(false);
+                                                    return;
+                                                }
+                                                refresh_err = Some(e);
+                                                fallback
                                             }
+                                        };
+                                        if !cancel_flag.load(Ordering::Relaxed)
+                                            && let Ok(hist) = yt.remote_history_pages(5).await
+                                        {
+                                            interaction_stats.set(compute_cloud_interaction_stats(&channels, &hist));
+                                            history_total.set(hist.len());
                                         }
-                                        let list = store.subscriptions_with_added_at();
-                                        subs_with_ts.set(list.clone());
-                                        interaction_stats.set(store.channel_interaction_stats());
-                                        history_total.set(store.history_count());
-                                        nav.bump_subs();
 
-                                        let total = list.len();
+                                        let total = channels.len();
                                         scan_progress.set((0, total));
                                         if total == 0 || cancel_flag.load(Ordering::Relaxed) {
                                             scanning.set(false);
+                                            if let Some(err) = refresh_err {
+                                                status_banner.set(Some((true, err)));
+                                            }
                                             return;
                                         }
 
                                         let sem = Arc::new(Semaphore::new(6));
                                         let mut set = JoinSet::new();
-                                        for (sub, _) in list {
+                                        for sub in channels {
                                             let yt = yt.clone();
                                             let sem = Arc::clone(&sem);
                                             let cancel = Arc::clone(&cancel_flag);
-                                            let cid = sub.channel_id;
+                                            let cid = sub.id;
                                             set.spawn(async move {
                                                 if cancel.load(Ordering::Relaxed) {
                                                     return None;
@@ -464,10 +533,14 @@ pub fn SubscriptionsManager() -> Element {
                                                         if let Some(name) = audit.name.as_deref()
                                                             && !name.is_empty()
                                                         {
-                                                            store.subscribe(
-                                                                &audit.channel_id,
-                                                                name,
-                                                                audit.avatar.as_deref(),
+                                                            auth.set_channel_subscribed(
+                                                                ChannelItem {
+                                                                    id: audit.channel_id.clone(),
+                                                                    name: name.to_string(),
+                                                                    avatar: audit.avatar.clone(),
+                                                                    ..Default::default()
+                                                                },
+                                                                true,
                                                             );
                                                         }
                                                     }
@@ -485,7 +558,6 @@ pub fn SubscriptionsManager() -> Element {
                                                 break;
                                             }
                                         }
-                                        subs_with_ts.set(store.subscriptions_with_added_at());
                                         nav.bump_subs();
                                         scanning.set(false);
                                         let msg = if lang == "vi" {
@@ -497,7 +569,11 @@ pub fn SubscriptionsManager() -> Element {
                                                 "Scanned {done}/{total}: {active_cnt} active, {banned_cnt} banned/deleted, {err_cnt} failed"
                                             )
                                         };
-                                        status_banner.set(Some((false, msg)));
+                                        if let Some(err) = refresh_err {
+                                            status_banner.set(Some((true, format!("{err} · {msg}"))));
+                                        } else {
+                                            status_banner.set(Some((false, msg)));
+                                        }
                                     });
                                 }
                             },
@@ -682,9 +758,9 @@ pub fn SubscriptionsManager() -> Element {
                         }
                     }
                 }
-                if cur_rules.remove_low_interaction && hist_count == 0 {
+                if hist_count == 0 {
                     div { class: "sub-mgr-warn",
-                        {tr(&ui_lang, "No watch history yet. Watch or sync history first to avoid removing channels by mistake.")}
+                        {tr(&ui_lang, "No watch history loaded yet. Scan channels to load YouTube watch history first.")}
                     }
                 }
             }
@@ -759,7 +835,6 @@ pub fn SubscriptionsManager() -> Element {
                             class: "btn btn-danger",
                             disabled: is_removing,
                             onclick: {
-                                let store = ctx.store.clone();
                                 let yt = ctx.yt.clone();
                                 let aud_snap = aud_map.clone();
                                 let subs_snap = subs_by_id.clone();
@@ -767,9 +842,8 @@ pub fn SubscriptionsManager() -> Element {
                                 move |_| {
                                     confirm_batch.set(None);
                                     execute_unsubscribe_batch(UnsubBatch {
-                                        store: store.clone(),
+                                        auth,
                                         yt: yt.clone(),
-                                        signed_in,
                                         ids: pending_ids.clone(),
                                         audits_snapshot: aud_snap.clone(),
                                         subs_snapshot: subs_snap.clone(),
@@ -805,10 +879,8 @@ pub fn SubscriptionsManager() -> Element {
                 div { class: "sub-mgr-undo-bar",
                     for undone in recent_unsubscribed.read().iter().take(4).cloned() {
                         {
-                            let uid = undone.channel_id.clone();
+                            let uid = undone.id.clone();
                             let uname = undone.name.clone();
-                            let uav = undone.avatar.clone();
-                            let store = ctx.store.clone();
                             let yt = ctx.yt.clone();
                             rsx! {
                                 div { key: "undo-{uid}", class: "sub-mgr-undo-chip",
@@ -818,20 +890,18 @@ pub fn SubscriptionsManager() -> Element {
                                         style: "padding: 4px 10px; font-size: 12px;",
                                         onclick: move |_| {
                                             let uid = uid.clone();
-                                            let uname = uname.clone();
-                                            let uav = uav.clone();
-                                            let store = store.clone();
+                                            let undone = undone.clone();
                                             let yt = yt.clone();
                                             spawn(async move {
-                                                let ok = if signed_in {
-                                                    yt.set_subscribed(&uid, true).await.is_ok()
-                                                } else {
-                                                    true
-                                                };
-                                                if ok {
-                                                    store.subscribe(&uid, &uname, uav.as_deref());
-                                                    recent_unsubscribed.write().retain(|x| x.channel_id != uid);
-                                                    nav.bump_subs();
+                                                match yt.set_subscribed(&uid, true).await {
+                                                    Ok(()) => {
+                                                        auth.set_channel_subscribed(undone, true);
+                                                        recent_unsubscribed.write().retain(|x| x.id != uid);
+                                                        nav.bump_subs();
+                                                    }
+                                                    Err(e) => {
+                                                        status_banner.set(Some((true, e.to_string())));
+                                                    }
                                                 }
                                             });
                                         },
@@ -856,18 +926,13 @@ pub fn SubscriptionsManager() -> Element {
                 div { class: "sub-mgr-list",
                     for entry in evaluated.into_iter() {
                         {
-                            let cid = entry.sub.channel_id.clone();
+                            let cid = entry.sub.id.clone();
                             let cname = entry.sub.name.clone();
                             let cav = entry.sub.avatar.clone();
                             let is_checked = sel_set.contains(&cid);
                             let is_protected = entry.is_protected;
                             let is_banned = entry.reasons.is_banned;
                             let init = channel_initial(&cname);
-                            let last_watch_str = entry
-                                .stats
-                                .last_watched_at
-                                .map(relative_from_ts)
-                                .unwrap_or_else(|| tr(&ui_lang, "Never watched").to_string());
                             let upload_str = match &entry.audit {
                                 Some(a) => match &a.health {
                                     ChannelHealth::BannedOrDeleted { reason } => reason.clone(),
@@ -880,11 +945,9 @@ pub fn SubscriptionsManager() -> Element {
                                 None => tr(&ui_lang, "Not scanned").to_string(),
                             };
                             let stats_line = format!(
-                                "{} {} · {}: {} · {}: {}",
+                                "{} {} · {}: {}",
                                 entry.stats.watched_videos,
                                 tr(&ui_lang, "watched"),
-                                tr(&ui_lang, "Last watched"),
-                                last_watch_str,
                                 tr(&ui_lang, "Latest upload"),
                                 upload_str,
                             );
@@ -894,7 +957,6 @@ pub fn SubscriptionsManager() -> Element {
                             let cid_prot = cid.clone();
                             let cid_del = cid.clone();
                             let cname_del = cname.clone();
-                            let subs_since = relative_from_ts(entry.added_at);
                             rsx! {
                                 div {
                                     key: "mgr-{cid}",
@@ -952,22 +1014,25 @@ pub fn SubscriptionsManager() -> Element {
                                                     span { class: "sub-mgr-pill warn", {tr(&ui_lang, "Inactive uploads")} }
                                                 }
                                             }
-                                            div { class: "card-sub", "{stats_line} · {subs_since}" }
+                                            div { class: "card-sub", "{stats_line}" }
                                         }
                                     }
                                     div { class: "sub-mgr-row-actions",
                                         button {
                                             class: if is_protected { "btn btn-active" } else { "btn" },
                                             title: if is_protected { tr(&ui_lang, "Unprotect") } else { tr(&ui_lang, "Protect") },
-                                            onclick: {
-                                                let store = ctx.store.clone();
-                                                move |_| {
-                                                    let next_prot = !is_protected;
-                                                    store.set_subscription_whitelisted(&cid_prot, next_prot);
-                                                    whitelist.set(store.subscription_whitelist());
+                                            onclick: move |_| {
+                                                let next_prot = !is_protected;
+                                                {
+                                                    let mut wl_w = whitelist.write();
                                                     if next_prot {
-                                                        selected.write().remove(&cid_prot);
+                                                        wl_w.insert(cid_prot.clone());
+                                                    } else {
+                                                        wl_w.remove(&cid_prot);
                                                     }
+                                                }
+                                                if next_prot {
+                                                    selected.write().remove(&cid_prot);
                                                 }
                                             },
                                             IconShield { size: 15 }

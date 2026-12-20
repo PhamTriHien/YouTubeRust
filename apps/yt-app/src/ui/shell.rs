@@ -3,7 +3,7 @@ use crate::ui::icons::*;
 use dioxus::prelude::*;
 use std::time::Duration;
 use yt_core::{
-    NotificationItem, NotificationTarget, ResolvedUrl, SearchFilter, VideoItem,
+    NotificationItem, NotificationTarget, ResolvedUrl, SearchFilter,
     innertube::parse_youtube_url,
 };
 
@@ -195,6 +195,24 @@ struct SuggestEntry {
     is_history: bool,
 }
 
+fn cloud_recent_suggestions(auth: AuthState, filter: &str, limit: usize) -> Vec<SuggestEntry> {
+    if !*auth.signed_in.peek() {
+        return Vec::new();
+    }
+    let needle = filter.trim().to_lowercase();
+    auth.cloud_search_history
+        .peek()
+        .iter()
+        .filter(|q| needle.is_empty() || q.to_lowercase().contains(&needle))
+        .take(limit)
+        .cloned()
+        .map(|text| SuggestEntry {
+            text,
+            is_history: true,
+        })
+        .collect()
+}
+
 #[component]
 pub fn TopBar() -> Element {
     let ctx = use_context::<AppContext>();
@@ -278,7 +296,6 @@ pub fn TopBar() -> Element {
                     return;
                 }
                 let yt = ctx.yt.clone();
-                let store = ctx.store.clone();
                 let mut nav_async = nav;
                 let fallback_q = trimmed;
                 spawn(async move {
@@ -290,7 +307,7 @@ pub fn TopBar() -> Element {
                         }
                         Err(_) => {
                             if *resolve_seq.peek() == rseq {
-                                store.search_history_add(&fallback_q);
+                                auth.record_cloud_search_query(&fallback_q);
                                 nav_async.navigate(Route::Search {
                                     query: fallback_q,
                                     filter: SearchFilter::default(),
@@ -302,7 +319,7 @@ pub fn TopBar() -> Element {
                 return;
             }
 
-            ctx.store.search_history_add(&trimmed);
+            auth.record_cloud_search_query(&trimmed);
             nav.navigate(Route::Search {
                 query: trimmed,
                 filter: SearchFilter::default(),
@@ -471,23 +488,36 @@ pub fn TopBar() -> Element {
                             }
                         },
                         onfocus: {
-                            let store = ctx.store.clone();
+                            let yt_focus = ctx.yt.clone();
                             move |_| {
                                 show_notifs.set(false);
                                 show_account_menu.set(false);
                                 if query().trim().is_empty() {
-                                    let recent: Vec<SuggestEntry> = store
-                                        .search_history("", 6)
-                                        .into_iter()
-                                        .map(|text| SuggestEntry {
-                                            text,
-                                            is_history: true,
-                                        })
-                                        .collect();
+                                    let recent = cloud_recent_suggestions(auth, "", 6);
                                     if !recent.is_empty() {
                                         highlighted_idx.set(None);
                                         suggests.set(recent);
                                         show_suggest.set(true);
+                                    } else if *auth.signed_in.peek()
+                                        && auth.cloud_search_history.peek().is_empty()
+                                    {
+                                        let req_seq = *seq.peek();
+                                        let yt = yt_focus.clone();
+                                        spawn(async move {
+                                            if crate::playlist_sync::refresh_cloud_search_history(&yt, auth)
+                                                .await
+                                                .is_ok()
+                                                && *seq.peek() == req_seq
+                                                && query().trim().is_empty()
+                                            {
+                                                let recent = cloud_recent_suggestions(auth, "", 6);
+                                                if !recent.is_empty() {
+                                                    highlighted_idx.set(None);
+                                                    suggests.set(recent);
+                                                    show_suggest.set(true);
+                                                }
+                                            }
+                                        });
                                     }
                                 } else if !suggests.peek().is_empty() {
                                     show_suggest.set(true);
@@ -496,7 +526,6 @@ pub fn TopBar() -> Element {
                         },
                         oninput: {
                             let yt_base = ctx.yt.clone();
-                            let store_base = ctx.store.clone();
                             move |e| {
                                 let val = e.value();
                                 query.set(val.clone());
@@ -505,14 +534,7 @@ pub fn TopBar() -> Element {
                                 highlighted_idx.set(None);
                                 let trimmed = val.trim().to_string();
                                 if trimmed.is_empty() {
-                                    let recent: Vec<SuggestEntry> = store_base
-                                        .search_history("", 6)
-                                        .into_iter()
-                                        .map(|text| SuggestEntry {
-                                            text,
-                                            is_history: true,
-                                        })
-                                        .collect();
+                                    let recent = cloud_recent_suggestions(auth, "", 6);
                                     let has = !recent.is_empty();
                                     suggests.set(recent);
                                     show_suggest.set(has);
@@ -523,20 +545,12 @@ pub fn TopBar() -> Element {
                                     return;
                                 }
                                 let yt = yt_base.clone();
-                                let store = store_base.clone();
                                 spawn(async move {
                                     tokio::time::sleep(Duration::from_millis(220)).await;
                                     if *seq.peek() != next_seq {
                                         return;
                                     }
-                                    let mut items: Vec<SuggestEntry> = store
-                                        .search_history(&trimmed, 3)
-                                        .into_iter()
-                                        .map(|text| SuggestEntry {
-                                            text,
-                                            is_history: true,
-                                        })
-                                        .collect();
+                                    let mut items = cloud_recent_suggestions(auth, &trimmed, 3);
                                     if let Ok(remote) = yt.suggestions(&trimmed).await {
                                         for r in remote {
                                             if !items
@@ -570,28 +584,18 @@ pub fn TopBar() -> Element {
                             title: crate::i18n::tr(&ui_lang, "Clear search"),
                             style: "width: 28px; height: 28px; margin-right: 4px;",
                             onmousedown: move |e: MouseEvent| e.prevent_default(),
-                            onclick: {
-                                let store = ctx.store.clone();
-                                move |_| {
-                                    query.set(String::new());
-                                    let next_seq = *seq.peek() + 1;
-                                    seq.set(next_seq);
-                                    highlighted_idx.set(None);
-                                    let recent: Vec<SuggestEntry> = store
-                                        .search_history("", 6)
-                                        .into_iter()
-                                        .map(|text| SuggestEntry {
-                                            text,
-                                            is_history: true,
-                                        })
-                                        .collect();
-                                    let has = !recent.is_empty();
-                                    suggests.set(recent);
-                                    show_suggest.set(has);
-                                    let _ = document::eval(
-                                        "document.getElementById('yt-global-search')?.focus();",
-                                    );
-                                }
+                            onclick: move |_| {
+                                query.set(String::new());
+                                let next_seq = *seq.peek() + 1;
+                                seq.set(next_seq);
+                                highlighted_idx.set(None);
+                                let recent = cloud_recent_suggestions(auth, "", 6);
+                                let has = !recent.is_empty();
+                                suggests.set(recent);
+                                show_suggest.set(has);
+                                let _ = document::eval(
+                                    "document.getElementById('yt-global-search')?.focus();",
+                                );
                             },
                             IconClose { size: 16 }
                         }
@@ -616,9 +620,7 @@ pub fn TopBar() -> Element {
                                     "display: flex; align-items: center; justify-content: space-between; gap: 8px; cursor: pointer;"
                                 };
                                 let picked = s.text.clone();
-                                let remove_q = s.text.clone();
                                 let mut submit_pick = submit_search.clone();
-                                let store_rm = ctx.store.clone();
                                 rsx! {
                                     div {
                                         key: "{sidx}-{s.text}",
@@ -637,42 +639,6 @@ pub fn TopBar() -> Element {
                                                 }
                                             }
                                             span { style: "overflow: hidden; text-overflow: ellipsis;", "{s.text}" }
-                                        }
-                                        if s.is_history {
-                                            button {
-                                                class: "icon-btn",
-                                                r#type: "button",
-                                                title: crate::i18n::tr(&ui_lang, "Remove from search history"),
-                                                aria_label: crate::i18n::tr(&ui_lang, "Remove from search history"),
-                                                style: "width: 24px; height: 24px; flex-shrink: 0; color: var(--text-muted);",
-                                                onmousedown: move |e: MouseEvent| e.prevent_default(),
-                                                onclick: move |e: MouseEvent| {
-                                                    e.stop_propagation();
-                                                    store_rm.search_history_remove(&remove_q);
-                                                    let cur_q = query().trim().to_string();
-                                                    let mut next_list: Vec<SuggestEntry> = suggests
-                                                        .peek()
-                                                        .iter()
-                                                        .filter(|x| !(x.is_history && x.text == remove_q))
-                                                        .cloned()
-                                                        .collect();
-                                                    if cur_q.is_empty() {
-                                                        next_list = store_rm
-                                                            .search_history("", 6)
-                                                            .into_iter()
-                                                            .map(|text| SuggestEntry {
-                                                                text,
-                                                                is_history: true,
-                                                            })
-                                                            .collect();
-                                                    }
-                                                    highlighted_idx.set(None);
-                                                    let has = !next_list.is_empty();
-                                                    suggests.set(next_list);
-                                                    show_suggest.set(has);
-                                                },
-                                                IconClose { size: 14 }
-                                            }
                                         }
                                     }
                                 }
@@ -1250,7 +1216,7 @@ pub fn TopBar() -> Element {
                                                                     yt.clear_stream_cache();
                                                                     store.clear_caches();
                                                                     auth.unseen_notifs.set(0);
-                                                                    auth.clear_cloud_playlists();
+                                                                    auth.clear_cloud_data();
                                                                     auth.refresh_from_client(&yt, &store);
                                                                     nav.bump_subs();
                                                                     if yt.has_web_auth()
@@ -1260,17 +1226,14 @@ pub fn TopBar() -> Element {
                                                                     }
                                                                     {
                                                                         let yt_pl = yt.clone();
-                                                                        let mut nav_pl = nav;
+                                                                        let nav_pl = nav;
                                                                         spawn(async move {
-                                                                            if crate::playlist_sync::refresh_cloud_playlists(
+                                                                            crate::playlist_sync::refresh_all_cloud_lists(
                                                                                 &yt_pl,
                                                                                 auth,
+                                                                                nav_pl,
                                                                             )
-                                                                            .await
-                                                                            .is_ok()
-                                                                            {
-                                                                                nav_pl.bump_playlists();
-                                                                            }
+                                                                            .await;
                                                                         });
                                                                     }
                                                                     show_account_menu.set(false);
@@ -1326,63 +1289,44 @@ pub fn TopBar() -> Element {
                                 disabled: account_busy(),
                                 onclick: {
                                     let yt = ctx.yt.clone();
-                                    let store = ctx.store.clone();
                                     let sync_msg = crate::i18n::tr(&ui_lang, "Syncing...").to_string();
                                     move |_| {
                                         account_busy.set(true);
                                         account_error.set(None);
                                         auth.sync_status.set(Some(sync_msg.clone()));
                                         let yt = yt.clone();
-                                        let store = store.clone();
+                                        let expected_gen = yt.auth_generation();
                                         spawn(async move {
-                                            let (subs_res, hist_res, search_res, pl_res) = futures_util::join!(
-                                                yt.subscribed_channels(),
-                                                yt.remote_history(),
-                                                yt.remote_search_history(),
+                                            let (subs_res, pl_res, search_res) = futures_util::join!(
+                                                crate::playlist_sync::refresh_cloud_subscriptions(&yt, auth),
                                                 crate::playlist_sync::refresh_cloud_playlists(&yt, auth),
+                                                crate::playlist_sync::refresh_cloud_search_history(&yt, auth),
                                             );
-                                            let mut added_subs = 0usize;
-                                            let mut added_hist = 0usize;
-                                            let mut added_search = 0usize;
-                                            let mut synced_pls = 0usize;
+                                            if yt.auth_generation() != expected_gen {
+                                                account_busy.set(false);
+                                                return;
+                                            }
+                                            let mut subs_len = 0usize;
+                                            let mut pls_len = 0usize;
+                                            let mut searches_len = 0usize;
                                             let mut errors = Vec::new();
 
                                             match subs_res {
-                                                Ok(channels) => {
-                                                    if yt.has_web_auth() && !channels.is_empty() {
-                                                        let (added, _) = store.reconcile_remote_subscriptions(&channels);
-                                                        added_subs = added;
-                                                    } else {
-                                                        added_subs = store.merge_remote_subscriptions(&channels);
-                                                    }
-                                                }
-                                                Err(e) => errors.push(e.to_string()),
-                                            }
-                                            match hist_res {
-                                                Ok(page) => {
-                                                    let videos: Vec<VideoItem> = page
-                                                        .items
-                                                        .iter()
-                                                        .filter_map(|it| it.as_video().cloned())
-                                                        .collect();
-                                                    added_hist = store.merge_remote_history(&videos);
-                                                }
-                                                Err(e) => errors.push(e.to_string()),
-                                            }
-                                            match search_res {
-                                                Ok(queries) => {
-                                                    added_search = store.merge_remote_search_history(&queries);
-                                                }
-                                                Err(e) => errors.push(e.to_string()),
+                                                Ok(channels) => subs_len = channels.len(),
+                                                Err(e) => errors.push(e),
                                             }
                                             match pl_res {
                                                 Ok(snap) => {
-                                                    synced_pls = snap.owned.len() + snap.saved.len();
+                                                    pls_len = snap.owned.len() + snap.saved.len();
                                                 }
                                                 Err(e) => errors.push(e),
                                             }
+                                            match search_res {
+                                                Ok(queries) => searches_len = queries.len(),
+                                                Err(e) => errors.push(e),
+                                            }
 
-                                            if errors.len() == 4 {
+                                            if errors.len() == 3 {
                                                 auth.sync_status.set(None);
                                                 account_error.set(Some(
                                                     errors.into_iter().next().unwrap_or_else(|| "Sync failed".into()),
@@ -1395,14 +1339,11 @@ pub fn TopBar() -> Element {
                                                     )));
                                                 }
                                                 let mut parts = vec![
-                                                    format!("+{added_subs} subs"),
-                                                    format!("+{added_hist} history"),
+                                                    format!("{subs_len} subs"),
+                                                    format!("{pls_len} playlists"),
                                                 ];
-                                                if added_search > 0 {
-                                                    parts.push(format!("+{added_search} searches"));
-                                                }
-                                                if synced_pls > 0 {
-                                                    parts.push(format!("+{synced_pls} playlists"));
+                                                if searches_len > 0 {
+                                                    parts.push(format!("{searches_len} searches"));
                                                 }
                                                 let summary = format!("Synced {}", parts.join(", "));
                                                 auth.sync_status.set(Some(summary));
@@ -1564,6 +1505,7 @@ pub fn TopBar() -> Element {
                                                 ctx_out.store.clear_caches();
                                                 ctx_out.proxy.clear_remote_entries();
                                                 auth.sync_status.set(None);
+                                                auth.clear_cloud_data();
                                                 auth.refresh_from_client(&ctx_out.yt, &ctx_out.store);
                                                 nav.bump_subs();
                                             }
@@ -1612,7 +1554,6 @@ pub fn TopBar() -> Element {
 
 #[component]
 pub fn Sidebar() -> Element {
-    let ctx = use_context::<AppContext>();
     let mut nav = use_context::<NavState>();
     let auth = use_context::<AuthState>();
     let mut show_all_subs = use_signal(|| false);
@@ -1623,7 +1564,11 @@ pub fn Sidebar() -> Element {
     let collapsed = (nav.sidebar_collapsed)();
     let ui_lang = nav.settings.read().ui_language.clone();
 
-    let all_subs = ctx.store.subscriptions();
+    let all_subs = if *auth.signed_in.read() {
+        auth.cloud_subscriptions.read().clone()
+    } else {
+        Vec::new()
+    };
     let total_subs = all_subs.len();
     let subs: Vec<_> = if show_all_subs() {
         all_subs
@@ -1727,7 +1672,7 @@ pub fn Sidebar() -> Element {
                 div { class: "sidebar-section-title", {crate::i18n::tr(&ui_lang, "Subscriptions")} }
                 for sub in subs {
                     {
-                        let cid = sub.channel_id.clone();
+                        let cid = sub.id.clone();
                         let cid_click = cid.clone();
                         let is_active = matches!(&cur, Route::Channel { channel_id } if channel_id == &cid);
                         let initial = sub

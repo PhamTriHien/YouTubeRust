@@ -248,7 +248,6 @@ pub fn PlaylistPage(playlist_id: String) -> Element {
         });
     });
 
-    let progress_map = ctx.store.progress_map();
     let settings_snap = nav.settings.read().clone();
     let ui_lang = settings_snap.ui_language.clone();
     let list = videos.read().clone();
@@ -704,7 +703,6 @@ pub fn PlaylistPage(playlist_id: String) -> Element {
                     {
                         let vid_id = v.id.clone();
                         let set_vid = v.set_video_id.clone();
-                        let prog = progress_map.get(&vid_id).copied();
                         let pl_arg = Some(clean_pid.clone());
                         let list_for_click = list.clone();
                         let list_len = list.len();
@@ -712,7 +710,6 @@ pub fn PlaylistPage(playlist_id: String) -> Element {
                             div { key: "{vid_id}-{vidx}",
                                 VideoCard {
                                     video: v,
-                                    progress: prog,
                                     on_open: move |vid: VideoItem| {
                                         player.set_queue_and_play(list_for_click.clone(), vidx, pl_arg.clone());
                                         nav.navigate(Route::watch(vid.id, pl_arg.clone()));

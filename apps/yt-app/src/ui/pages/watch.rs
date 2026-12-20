@@ -466,7 +466,7 @@ pub fn WatchPage(
     let mut show_notif_menu = use_signal(|| false);
     let mut notif_busy = use_signal(|| false);
     let mut base_rating = use_signal(|| 0i8);
-    let mut rating = use_signal(|| ctx.store.rating(&video_id));
+    let mut rating = use_signal(|| 0i8);
     let mut action_status = use_signal(|| None::<(bool, String)>);
     let mut wl_remote_saved = use_signal(|| None::<bool>);
 
@@ -697,7 +697,6 @@ pub fn WatchPage(
     // Sync watch metadata, initial subscription/like states, related list, and transcript track.
     let vid_meta = video_id.clone();
     let pl_meta = playlist_id.clone();
-    let ctx_meta = ctx.clone();
     use_effect(move || {
         let active_snap = player
             .active
@@ -713,7 +712,8 @@ pub fn WatchPage(
             && active.watch.is_none()
             && !stream.channel_id.is_empty()
         {
-            subscribed.set(ctx_meta.store.is_subscribed(&stream.channel_id));
+            let is_sub = *auth.signed_in.peek() && auth.is_channel_subscribed(&stream.channel_id);
+            subscribed.set(is_sub);
         }
 
         if let Some(w) = &active.watch
@@ -722,32 +722,21 @@ pub fn WatchPage(
             synced_watch_for.set(Some(vid_meta.clone()));
             let is_signed = *auth.signed_in.peek();
             if !w.channel.id.is_empty() {
-                let is_sub = if is_signed {
-                    if w.is_subscribed && !ctx_meta.store.is_subscribed(&w.channel.id) {
-                        ctx_meta.store.subscribe(
-                            &w.channel.id,
-                            &w.channel.name,
-                            w.channel.avatar.as_deref(),
-                        );
-                    } else if !w.is_subscribed && ctx_meta.store.is_subscribed(&w.channel.id) {
-                        ctx_meta.store.unsubscribe(&w.channel.id);
-                    }
-                    w.is_subscribed
+                if is_signed {
+                    subscribed.set(w.is_subscribed);
+                    auth.set_channel_subscribed(w.channel.clone(), w.is_subscribed);
                 } else {
-                    ctx_meta.store.is_subscribed(&w.channel.id)
-                };
-                subscribed.set(is_sub);
+                    subscribed.set(false);
+                }
             }
             notif_pref.set(w.notification_pref);
-            let init_rating = if is_signed {
-                ctx_meta.store.set_rating(&vid_meta, w.like_status);
+            if is_signed {
                 base_rating.set(w.like_status);
-                w.like_status
+                rating.set(w.like_status);
             } else {
                 base_rating.set(0);
-                ctx_meta.store.rating(&vid_meta)
-            };
-            rating.set(init_rating);
+                rating.set(0);
+            }
             show_dl_formats.set(false);
             inf_triggered.set(None);
             let mut deduped = Vec::new();
@@ -1281,42 +1270,40 @@ pub fn WatchPage(
                     button {
                         class: if subscribed() { "btn" } else { "btn btn-primary" },
                         onclick: {
-                            let store = ctx.store.clone();
                             let yt = ctx.yt.clone();
                             let cid = channel_id.clone();
                             let cname = channel_name.clone();
                             let cav = channel_avatar.clone();
                             move |_| {
+                                if !yt.is_signed_in() {
+                                    auth.open_add_account();
+                                    return;
+                                }
                                 let prev = *subscribed.peek();
                                 let next = !prev;
                                 subscribed.set(next);
                                 action_status.set(None);
-                                if next {
-                                    store.subscribe(&cid, &cname, cav.as_deref());
-                                } else {
-                                    store.unsubscribe(&cid);
+                                if !next {
                                     show_notif_menu.set(false);
                                 }
+                                let ch_item = yt_core::ChannelItem {
+                                    id: cid.clone(),
+                                    name: cname.clone(),
+                                    avatar: cav.clone(),
+                                    ..Default::default()
+                                };
+                                auth.set_channel_subscribed(ch_item.clone(), next);
                                 nav.bump_subs();
-                                if yt.is_signed_in() {
-                                    let yt = yt.clone();
-                                    let store = store.clone();
-                                    let cid = cid.clone();
-                                    let cname = cname.clone();
-                                    let cav = cav.clone();
-                                    spawn(async move {
-                                        if let Err(e) = yt.set_subscribed(&cid, next).await {
-                                            subscribed.set(prev);
-                                            if prev {
-                                                store.subscribe(&cid, &cname, cav.as_deref());
-                                            } else {
-                                                store.unsubscribe(&cid);
-                                            }
-                                            nav.bump_subs();
-                                            action_status.set(Some((true, e.to_string())));
-                                        }
-                                    });
-                                }
+                                let yt = yt.clone();
+                                let cid = cid.clone();
+                                spawn(async move {
+                                    if let Err(e) = yt.set_subscribed(&cid, next).await {
+                                        subscribed.set(prev);
+                                        auth.set_channel_subscribed(ch_item, prev);
+                                        nav.bump_subs();
+                                        action_status.set(Some((true, e.to_string())));
+                                    }
+                                });
                             }
                         },
                         {if subscribed() { tr(&ui_lang, "Subscribed") } else { tr(&ui_lang, "Subscribe") }}
@@ -1426,27 +1413,25 @@ pub fn WatchPage(
                     class: if rating() == 1 { "btn btn-active" } else { "btn" },
                     r#type: "button",
                     onclick: {
-                        let store = ctx.store.clone();
                         let yt = ctx.yt.clone();
                         let vid = video_id.clone();
                         move |_| {
+                            if !yt.is_signed_in() {
+                                auth.open_add_account();
+                                return;
+                            }
                             let prev = *rating.peek();
                             let next = if prev == 1 { 0 } else { 1 };
                             rating.set(next);
-                            store.set_rating(&vid, next);
                             action_status.set(None);
-                            if yt.is_signed_in() {
-                                let yt = yt.clone();
-                                let store = store.clone();
-                                let vid = vid.clone();
-                                spawn(async move {
-                                    if let Err(e) = yt.rate_video(&vid, next).await {
-                                        rating.set(prev);
-                                        store.set_rating(&vid, prev);
-                                        action_status.set(Some((true, e.to_string())));
-                                    }
-                                });
-                            }
+                            let yt = yt.clone();
+                            let vid = vid.clone();
+                            spawn(async move {
+                                if let Err(e) = yt.rate_video(&vid, next).await {
+                                    rating.set(prev);
+                                    action_status.set(Some((true, e.to_string())));
+                                }
+                            });
                         }
                     },
                     IconThumbUp { size: 16 }
@@ -1456,27 +1441,25 @@ pub fn WatchPage(
                     class: if rating() == -1 { "btn btn-active" } else { "btn" },
                     r#type: "button",
                     onclick: {
-                        let store = ctx.store.clone();
                         let yt = ctx.yt.clone();
                         let vid = video_id.clone();
                         move |_| {
+                            if !yt.is_signed_in() {
+                                auth.open_add_account();
+                                return;
+                            }
                             let prev = *rating.peek();
                             let next = if prev == -1 { 0 } else { -1 };
                             rating.set(next);
-                            store.set_rating(&vid, next);
                             action_status.set(None);
-                            if yt.is_signed_in() {
-                                let yt = yt.clone();
-                                let store = store.clone();
-                                let vid = vid.clone();
-                                spawn(async move {
-                                    if let Err(e) = yt.rate_video(&vid, next).await {
-                                        rating.set(prev);
-                                        store.set_rating(&vid, prev);
-                                        action_status.set(Some((true, e.to_string())));
-                                    }
-                                });
-                            }
+                            let yt = yt.clone();
+                            let vid = vid.clone();
+                            spawn(async move {
+                                if let Err(e) = yt.rate_video(&vid, next).await {
+                                    rating.set(prev);
+                                    action_status.set(Some((true, e.to_string())));
+                                }
+                            });
                         }
                     },
                     IconThumbDown { size: 16 }

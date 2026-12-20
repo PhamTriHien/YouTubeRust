@@ -62,7 +62,7 @@ fn apply_active_swap(
     ctx.proxy.clear_remote_entries();
     auth.unseen_notifs.set(0);
     auth.sync_status.set(None);
-    auth.clear_cloud_playlists();
+    auth.clear_cloud_data();
     auth.active_uploads.set(ctx.uploads.active_count());
     auth.apply_vault(vault, &ctx.yt);
     nav.bump_subs();
@@ -72,7 +72,7 @@ fn apply_active_swap(
 fn spawn_post_switch_sync(
     ctx: &AppContext,
     mut auth: AuthState,
-    mut nav: NavState,
+    nav: NavState,
     verify_web: bool,
 ) {
     let yt = ctx.yt.clone();
@@ -97,13 +97,8 @@ fn spawn_post_switch_sync(
         {
             auth.unseen_notifs.set(cnt);
         }
-        if yt.is_signed_in()
-            && crate::playlist_sync::refresh_cloud_playlists(&yt, auth)
-                .await
-                .is_ok()
-            && yt.auth_generation() == expected_gen
-        {
-            nav.bump_playlists();
+        if yt.is_signed_in() {
+            crate::playlist_sync::refresh_all_cloud_lists(&yt, auth, nav).await;
         }
     });
 }

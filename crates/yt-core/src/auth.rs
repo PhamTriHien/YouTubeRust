@@ -1612,7 +1612,9 @@ impl YtClient {
         let resp = self
             .call_web_authed("feedback", json!({ "feedbackTokens": [tok] }))
             .await?;
-        check_innertube_error(&resp)
+        check_innertube_error(&resp)?;
+        self.inner.history_removal_tokens.lock().clear();
+        Ok(())
     }
 
     pub async fn remove_from_remote_history(&self, video_id: &str) -> Result<()> {
