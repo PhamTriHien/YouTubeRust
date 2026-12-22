@@ -9,7 +9,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.11"
+version = "0.1.12"
 edition = "2024"
 license = "MIT"
 
@@ -20,7 +20,7 @@ yt-services = { path = "crates/yt-services" }
 yt-store = { path = "crates/yt-store" }
 
 tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "net", "io-util", "time", "sync", "fs"] }
-reqwest = { version = "0.12.28", default-features = false, features = ["json", "gzip", "brotli", "stream", "rustls-tls-webpki-roots", "http2"] }
+reqwest = { version = "0.12.28", default-features = false, features = ["json", "gzip", "brotli", "stream", "rustls-tls-webpki-roots", "http2", "socks"] }
 rusqlite = { version = "0.43", features = ["bundled"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"

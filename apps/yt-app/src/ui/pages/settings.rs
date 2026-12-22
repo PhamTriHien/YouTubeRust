@@ -99,9 +99,7 @@ fn apply_synced_state(
     let updated = (*ctx.store.settings_snapshot()).clone();
     let cfg = yt_store::settings_to_client_config(&updated);
     if ctx.yt.update_config(cfg).is_ok() {
-        let http = ctx.yt.http_client();
-        ctx.proxy.update_http_client(http.clone());
-        ctx.services.update_http_client(http);
+        ctx.sync_http_clients();
     }
     drafts.0.set(updated.proxy.clone());
     drafts.1.set(updated.sponsorblock_server.clone());

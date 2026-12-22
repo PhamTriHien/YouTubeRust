@@ -291,8 +291,12 @@ pub enum StreamSource {
     #[default]
     VisionOs,
     Ios,
+    IosProducer,
+    Android,
     AndroidVr,
     TvHtml5,
+    WebSafari,
+    Mweb,
     WebAuthed,
 }
 
@@ -301,8 +305,12 @@ impl StreamSource {
         match self {
             StreamSource::VisionOs => "visionos",
             StreamSource::Ios => "ios",
+            StreamSource::IosProducer => "ios_producer",
+            StreamSource::Android => "android",
             StreamSource::AndroidVr => "android_vr",
             StreamSource::TvHtml5 => "tv_html5",
+            StreamSource::WebSafari => "web_safari",
+            StreamSource::Mweb => "mweb",
             StreamSource::WebAuthed => "web_authed",
         }
     }

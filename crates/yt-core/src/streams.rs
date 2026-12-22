@@ -17,13 +17,43 @@ const IOS_VERSION: &str = "20.11.6";
 const IOS_UA: &str =
     "com.google.ios.youtube/20.11.6 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)";
 
+const IOS_PRODUCER_VERSION: &str = "0.147.945";
+pub const IOS_PRODUCER_UA: &str =
+    "com.google.ios.youtubeproducer/0.147.945 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)";
+
+const ANDROID_VERSION: &str = "20.10.38";
+pub const ANDROID_UA: &str = "com.google.android.youtube/20.10.38 (Linux; U; Android 11) gzip";
+
 pub const ANDROID_VR_UA: &str = "com.google.android.apps.youtube.vr.oculus/1.65.10 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip";
 const VR_VERSION: &str = "1.65.10";
 const VR_UA: &str = ANDROID_VR_UA;
 
+pub const WEB_SAFARI_UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/15.5 Safari/605.1.15,gzip(gfe)";
+pub const MWEB_UA: &str = "Mozilla/5.0 (iPad; CPU OS 16_7_10 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/16.6 Mobile/15E148 Safari/604.1,gzip(gfe)";
+
+impl StreamSource {
+    pub fn user_agent(self) -> &'static str {
+        match self {
+            StreamSource::VisionOs => VISION_UA,
+            StreamSource::Ios => IOS_UA,
+            StreamSource::IosProducer => IOS_PRODUCER_UA,
+            StreamSource::Android => ANDROID_UA,
+            StreamSource::AndroidVr => ANDROID_VR_UA,
+            StreamSource::TvHtml5 => crate::auth::TV_UA,
+            StreamSource::WebSafari => WEB_SAFARI_UA,
+            StreamSource::Mweb => MWEB_UA,
+            StreamSource::WebAuthed => crate::config::BROWSER_UA,
+        }
+    }
+}
+
 pub fn stream_user_agent(url: &str) -> &'static str {
     if url.contains("c=ANDROID_VR") || url.contains("/c/ANDROID_VR") {
         ANDROID_VR_UA
+    } else if url.contains("c=ANDROID") || url.contains("/c/ANDROID") {
+        ANDROID_UA
+    } else if url.contains("c=IOS_PRODUCER") || url.contains("/c/IOS_PRODUCER") {
+        IOS_PRODUCER_UA
     } else if url.contains("c=VISIONOS") || url.contains("/c/VISIONOS") {
         VISION_UA
     } else if url.contains("c=TVHTML5") || url.contains("/c/TVHTML5") {
@@ -102,12 +132,20 @@ impl YtClient {
         map.entry(video_id.to_string()).or_default().clone()
     }
 
+    pub(crate) async fn clear_visitor_cache(&self) {
+        *self.inner.visitor_cache.lock().await = None;
+    }
+
     pub async fn visitor_data(&self) -> Option<String> {
-        let mut guard = self.inner.visitor_cache.lock().await;
-        if let Some((val, ts)) = guard.as_ref()
-            && ts.elapsed() < VISITOR_CACHE_TTL
+        let epoch = self.network_epoch();
         {
-            return Some(val.clone());
+            let guard = self.inner.visitor_cache.lock().await;
+            if let Some((val, ts, cached_epoch)) = guard.as_ref()
+                && *cached_epoch == epoch
+                && ts.elapsed() < VISITOR_CACHE_TTL
+            {
+                return Some(val.clone());
+            }
         }
         let cfg = self.config();
         let mut client = json!({
@@ -138,73 +176,130 @@ impl YtClient {
             .pointer("/responseContext/visitorData")
             .and_then(Value::as_str)?
             .to_string();
-        *guard = Some((visitor.clone(), Instant::now()));
+        if self.network_epoch() == epoch {
+            *self.inner.visitor_cache.lock().await = Some((visitor.clone(), Instant::now(), epoch));
+        }
         Some(visitor)
     }
 
     pub async fn get_streams(&self, video_id: &str) -> Result<StreamInfo> {
+        self.get_streams_excluding(video_id, &[]).await
+    }
+
+    pub async fn get_streams_excluding(
+        &self,
+        video_id: &str,
+        excluded: &[StreamSource],
+    ) -> Result<StreamInfo> {
         if !crate::json::is_valid_video_id(video_id) {
             return Err(YtError::StreamUnavailable {
                 video_id: video_id.to_string(),
                 details: "This video is unavailable".to_string(),
             });
         }
-        if let Some(cached) = self.cache_get_stream(video_id) {
+        if excluded.is_empty()
+            && let Some(cached) = self.cache_get_stream(video_id)
+        {
             return Ok(cached);
         }
         let lock = self.inflight_lock(video_id);
         let _guard = lock.lock().await;
-        if let Some(cached) = self.cache_get_stream(video_id) {
+        if excluded.is_empty()
+            && let Some(cached) = self.cache_get_stream(video_id)
+        {
             return Ok(cached);
         }
-        let info = self.resolve_streams_cascade(video_id).await?;
+        let info = self.resolve_streams_cascade_inner(video_id, excluded).await?;
         self.cache_put_stream(video_id, &info);
         Ok(info)
     }
 
-    async fn resolve_streams_cascade(&self, video_id: &str) -> Result<StreamInfo> {
+    async fn resolve_streams_cascade_inner(
+        &self,
+        video_id: &str,
+        excluded: &[StreamSource],
+    ) -> Result<StreamInfo> {
         let mut debug_errs = Vec::new();
         let mut raw_errs = Vec::new();
-        match self.visionos_streams(video_id).await {
-            Ok(info) => return Ok(info),
-            Err(e) => {
-                debug_errs.push(format!("visionOS: {e}"));
-                raw_errs.push(e);
+        if !excluded.contains(&StreamSource::VisionOs) {
+            match self.visionos_streams(video_id).await {
+                Ok(info) => return Ok(info),
+                Err(e) => {
+                    debug_errs.push(format!("visionOS: {e}"));
+                    raw_errs.push(e);
+                }
             }
         }
-        match self.ios_streams(video_id).await {
-            Ok(info) => return Ok(info),
-            Err(e) => {
-                debug_errs.push(format!("iOS: {e}"));
-                raw_errs.push(e);
+        if !excluded.contains(&StreamSource::Ios) {
+            match self.ios_streams(video_id).await {
+                Ok(info) => return Ok(info),
+                Err(e) => {
+                    debug_errs.push(format!("iOS: {e}"));
+                    raw_errs.push(e);
+                }
             }
         }
-        match self.android_vr_streams(video_id).await {
-            Ok(info)
-                if !info.video.is_empty()
-                    || !info.muxed.is_empty()
-                    || info.hls_url.is_some() =>
-            {
-                return Ok(info);
+        if !excluded.contains(&StreamSource::IosProducer) {
+            match self.ios_producer_streams(video_id).await {
+                Ok(info) => return Ok(info),
+                Err(e) => {
+                    debug_errs.push(format!("iOSProducer: {e}"));
+                    raw_errs.push(e);
+                }
             }
-            Ok(_) => {
-                debug_errs.push("AndroidVR: no playable formats".into());
-                raw_errs.push(YtError::Playability {
-                    client: "AndroidVR",
-                    reason: "no playable HLS or direct formats in response".into(),
-                });
+        }
+        if !excluded.contains(&StreamSource::Android) {
+            match self.android_streams(video_id).await {
+                Ok(info)
+                    if !info.video.is_empty()
+                        || !info.muxed.is_empty()
+                        || info.hls_url.is_some() =>
+                {
+                    return Ok(info);
+                }
+                Ok(_) => {
+                    debug_errs.push("Android: no playable formats".into());
+                    raw_errs.push(YtError::Playability {
+                        client: "Android",
+                        reason: "no playable HLS or direct formats in response".into(),
+                    });
+                }
+                Err(e) => {
+                    debug_errs.push(format!("Android: {e}"));
+                    raw_errs.push(e);
+                }
             }
-            Err(e) => {
-                debug_errs.push(format!("AndroidVR: {e}"));
-                raw_errs.push(e);
+        }
+        if !excluded.contains(&StreamSource::AndroidVr) {
+            match self.android_vr_streams(video_id).await {
+                Ok(info)
+                    if !info.video.is_empty()
+                        || !info.muxed.is_empty()
+                        || info.hls_url.is_some() =>
+                {
+                    return Ok(info);
+                }
+                Ok(_) => {
+                    debug_errs.push("AndroidVR: no playable formats".into());
+                    raw_errs.push(YtError::Playability {
+                        client: "AndroidVR",
+                        reason: "no playable HLS or direct formats in response".into(),
+                    });
+                }
+                Err(e) => {
+                    debug_errs.push(format!("AndroidVR: {e}"));
+                    raw_errs.push(e);
+                }
             }
         }
         if self.has_tv_auth() || self.has_web_auth() {
-            match self.authed_player_streams(video_id).await {
+            match self.authed_player_streams_inner(video_id, excluded).await {
                 Ok(info) => return Ok(info),
-                Err(e) => {
-                    debug_errs.push(format!("Authed: {e}"));
-                    raw_errs.push(e);
+                Err(errs) => {
+                    for (label, e) in errs {
+                        debug_errs.push(format!("{label}: {e}"));
+                        raw_errs.push(e);
+                    }
                 }
             }
         }
@@ -267,6 +362,85 @@ impl YtClient {
         .await
     }
 
+    async fn ios_producer_streams(&self, video_id: &str) -> Result<StreamInfo> {
+        self.hls_client(
+            video_id,
+            HlsClientSpec {
+                label: "iOSProducer",
+                source: StreamSource::IosProducer,
+                id: "92",
+                version: IOS_PRODUCER_VERSION,
+                ua: IOS_PRODUCER_UA,
+                client_fields: json!({
+                    "clientName": "IOS_PRODUCER",
+                    "clientVersion": IOS_PRODUCER_VERSION,
+                    "deviceMake": "Apple",
+                    "deviceModel": "iPhone16,2",
+                    "osName": "iPhone",
+                    "osVersion": "18.3.2.22D82",
+                }),
+                use_cached_visitor: true,
+            },
+        )
+        .await
+    }
+
+    async fn send_get_ip_matched(
+        &self,
+        url: &str,
+        ua: &str,
+        range: Option<&str>,
+        timeout: Option<Duration>,
+    ) -> Result<reqwest::Response> {
+        let clients = self.api_http_clients();
+        let (client, pinned) = clients.client_for_url(url);
+        let send = |c: &reqwest::Client| {
+            let mut req = c.get(url).header("User-Agent", ua);
+            if let Some(r) = range {
+                req = req.header("Range", r);
+            }
+            if let Some(t) = timeout {
+                req = req.timeout(t);
+            }
+            req.send()
+        };
+        match send(&client).await {
+            Ok(resp) => Ok(resp),
+            Err(err) if pinned && err.is_connect() => Ok(send(&clients.default_client()).await?),
+            Err(err) => Err(err.into()),
+        }
+    }
+
+    async fn probe_stream_url(&self, url: &str, ua: &str) -> Result<()> {
+        if !should_probe_url(url) {
+            return Ok(());
+        }
+        let resp = self
+            .send_get_ip_matched(url, ua, Some("bytes=0-0"), Some(Duration::from_secs(8)))
+            .await?;
+        let status = resp.status().as_u16();
+        if status < 400 || status == 416 {
+            return Ok(());
+        }
+        Err(YtError::HttpStatus {
+            status,
+            url: url.to_string(),
+            body: String::new(),
+        })
+    }
+
+    async fn probe_stream_info(&self, info: &StreamInfo, ua: &str) -> Result<()> {
+        if let Some(fmt) = info
+            .video
+            .first()
+            .or_else(|| info.muxed.first())
+            .or_else(|| info.audio.first())
+        {
+            self.probe_stream_url(&fmt.url, ua).await?;
+        }
+        Ok(())
+    }
+
     async fn hls_client(&self, video_id: &str, spec: HlsClientSpec) -> Result<StreamInfo> {
         let cfg = self.config();
         let http = self.http_client();
@@ -319,15 +493,30 @@ impl YtClient {
 
         let r = if spec.use_cached_visitor {
             let vd = self.visitor_data().await.unwrap_or_default();
-            call(vd).await?
+            match call(vd.clone()).await {
+                Ok(resp) => resp,
+                Err(err @ YtError::Playability { .. })
+                    if !vd.is_empty() && !is_terminal_playability_error(&err) =>
+                {
+                    self.clear_visitor_cache().await;
+                    if let Some(vd2) = self.visitor_data().await
+                        && vd2 != vd
+                    {
+                        call(vd2).await?
+                    } else {
+                        return Err(err);
+                    }
+                }
+                Err(err) => return Err(err),
+            }
         } else {
             let mut last_ok: Option<Value> = None;
             let mut last_err: Option<YtError> = None;
-            for attempt in 0..4 {
+            for attempt in 0..2 {
                 let kept = self.inner.ios_visitor.lock().clone();
                 let vd = match attempt {
                     0 if !kept.is_empty() => kept.clone(),
-                    0 | 2 => self.visitor_data().await.unwrap_or_default(),
+                    0 => self.visitor_data().await.unwrap_or_default(),
                     _ => String::new(),
                 };
                 match call(vd.clone()).await {
@@ -361,9 +550,10 @@ impl YtClient {
                         if !kept.is_empty() && vd == kept {
                             self.inner.ios_visitor.lock().clear();
                         }
-                        let terminal = is_terminal_playability_error(&e);
+                        let stop = is_terminal_playability_error(&e)
+                            || matches!(e, YtError::Http(_) | YtError::Timeout);
                         last_err = Some(e);
-                        if terminal {
+                        if stop {
                             break;
                         }
                     }
@@ -381,16 +571,34 @@ impl YtClient {
 
         let mut info = parse_player(&r);
         if let Some(hls) = info.hls_url.clone() {
-            let (video, audio) = self.fetch_hls_variants(&hls, spec.ua).await?;
-            info.audio.clear();
-            info.muxed.clear();
-            info.video = video;
-            info.audio = audio;
-            info.hls_only = true;
-            info.source = spec.source;
-            return Ok(info);
+            let hls_err = match self.fetch_hls_variants(&hls, spec.ua).await {
+                Ok((video, audio)) if !video.is_empty() => {
+                    info.audio.clear();
+                    info.muxed.clear();
+                    info.video = video;
+                    info.audio = audio;
+                    info.hls_only = true;
+                    info.source = spec.source;
+                    return Ok(info);
+                }
+                Ok(_) => YtError::Playability {
+                    client: spec.label,
+                    reason: "no playable HLS or direct formats in response".into(),
+                },
+                Err(e) => e,
+            };
+            if !info.video.is_empty() || !info.muxed.is_empty() {
+                info.hls_url = None;
+                if self.probe_stream_info(&info, spec.ua).await.is_ok() {
+                    info.hls_only = false;
+                    info.source = spec.source;
+                    return Ok(info);
+                }
+            }
+            return Err(hls_err);
         }
         if !info.muxed.is_empty() || !info.video.is_empty() {
+            self.probe_stream_info(&info, spec.ua).await?;
             info.hls_only = false;
             info.source = spec.source;
             return Ok(info);
@@ -406,22 +614,99 @@ impl YtClient {
         master_url: &str,
         ua: &str,
     ) -> Result<(Vec<StreamFormat>, Vec<StreamFormat>)> {
-        let resp = self
+        for attempt in 0..2 {
+            match self.send_get_ip_matched(master_url, ua, None, None).await {
+                Ok(resp) => {
+                    let status = resp.status().as_u16();
+                    let text = match resp.text().await {
+                        Ok(t) => t,
+                        Err(_) if attempt == 0 => {
+                            tokio::time::sleep(Duration::from_millis(300)).await;
+                            continue;
+                        }
+                        Err(e) => return Err(e.into()),
+                    };
+                    if status >= 400 {
+                        let retryable =
+                            status == 408 || status == 429 || (500..=599).contains(&status);
+                        if retryable && attempt == 0 {
+                            tokio::time::sleep(Duration::from_millis(300)).await;
+                            continue;
+                        }
+                        return Err(YtError::HttpStatus {
+                            status,
+                            url: master_url.to_string(),
+                            body: text.chars().take(200).collect(),
+                        });
+                    }
+                    return Ok(parse_hls_master(&text));
+                }
+                Err(e) => {
+                    if attempt == 0 {
+                        tokio::time::sleep(Duration::from_millis(300)).await;
+                        continue;
+                    }
+                    return Err(e);
+                }
+            }
+        }
+        Err(YtError::UnexpectedResponse(
+            "HLS playlist fetch exhausted retries".into(),
+        ))
+    }
+
+    async fn android_streams(&self, video_id: &str) -> Result<StreamInfo> {
+        let cfg = self.config();
+        let vd = self.visitor_data().await.unwrap_or_default();
+        let po_token = self
+            .inner
+            .po_provider
+            .mint_token(video_id)
+            .await
+            .map(|tok| tok.to_websafe_base64());
+        let mut client = json!({
+            "clientName": "ANDROID",
+            "clientVersion": ANDROID_VERSION,
+            "androidSdkVersion": 30,
+            "osName": "Android",
+            "osVersion": "11",
+            "hl": cfg.language,
+        });
+        if !vd.is_empty() {
+            client["visitorData"] = json!(vd);
+        }
+        if let Some(gl) = crate::config::effective_gl(&cfg.region) {
+            client["gl"] = json!(gl);
+        }
+        let body = build_player_payload(video_id, Some(client), po_token.as_deref(), None);
+        let url = format!("{INNERTUBE_BASE}/player?prettyPrint=false");
+        let mut req = self
             .http_client()
-            .get(master_url)
-            .header("User-Agent", ua)
-            .send()
-            .await?;
-        let status = resp.status().as_u16();
-        let text = resp.text().await?;
-        if status >= 400 {
+            .post(&url)
+            .header("User-Agent", ANDROID_UA)
+            .header("X-YouTube-Client-Name", "3")
+            .header("X-YouTube-Client-Version", ANDROID_VERSION);
+        if !vd.is_empty() {
+            req = req.header("X-Goog-Visitor-Id", &vd);
+        }
+        let resp = req.json(&body).send().await?;
+        let status_code = resp.status().as_u16();
+        let txt = resp.text().await?;
+        if status_code >= 400 {
             return Err(YtError::HttpStatus {
-                status,
-                url: master_url.to_string(),
-                body: text.chars().take(200).collect(),
+                status: status_code,
+                url,
+                body: txt.chars().take(300).collect(),
             });
         }
-        Ok(parse_hls_master(&text))
+        let r: Value = serde_json::from_str(&txt)?;
+        check_playability(&r, "Android")?;
+        let mut info = parse_player(&r);
+        if !info.video.is_empty() || !info.muxed.is_empty() {
+            self.probe_stream_info(&info, ANDROID_UA).await?;
+        }
+        info.source = StreamSource::Android;
+        Ok(info)
     }
 
     pub async fn android_vr_streams(&self, video_id: &str) -> Result<StreamInfo> {
@@ -442,23 +727,25 @@ impl YtClient {
             "osName": "Android",
             "osVersion": "12L",
             "hl": cfg.language,
-            "visitorData": vd,
         });
+        if !vd.is_empty() {
+            client["visitorData"] = json!(vd);
+        }
         if let Some(gl) = crate::config::effective_gl(&cfg.region) {
             client["gl"] = json!(gl);
         }
         let body = build_player_payload(video_id, Some(client), po_token.as_deref(), None);
         let url = format!("{INNERTUBE_BASE}/player?prettyPrint=false");
-        let resp = self
+        let mut req = self
             .http_client()
             .post(&url)
             .header("User-Agent", VR_UA)
             .header("X-YouTube-Client-Name", "28")
-            .header("X-YouTube-Client-Version", VR_VERSION)
-            .header("X-Goog-Visitor-Id", &vd)
-            .json(&body)
-            .send()
-            .await?;
+            .header("X-YouTube-Client-Version", VR_VERSION);
+        if !vd.is_empty() {
+            req = req.header("X-Goog-Visitor-Id", &vd);
+        }
+        let resp = req.json(&body).send().await?;
         let status_code = resp.status().as_u16();
         let txt = resp.text().await?;
         if status_code >= 400 {
@@ -471,15 +758,49 @@ impl YtClient {
         let r: Value = serde_json::from_str(&txt)?;
         check_playability(&r, "AndroidVR")?;
         let mut info = parse_player(&r);
+        if !info.video.is_empty() || !info.muxed.is_empty() {
+            self.probe_stream_info(&info, VR_UA).await?;
+        }
         info.source = StreamSource::AndroidVr;
         Ok(info)
     }
 
     pub async fn authed_player_streams(&self, video_id: &str) -> Result<StreamInfo> {
+        match self.authed_player_streams_inner(video_id, &[]).await {
+            Ok(info) => Ok(info),
+            Err(errs) => {
+                let debug_errs: Vec<String> = errs
+                    .iter()
+                    .map(|(label, e)| format!("{label}: {e}"))
+                    .collect();
+                let raw_errs: Vec<YtError> = errs.into_iter().map(|(_, e)| e).collect();
+                let user_msg = select_user_stream_error(&raw_errs);
+                tracing::warn!(
+                    video_id,
+                    clients = %debug_errs.join(" | "),
+                    user_msg = %user_msg,
+                    "authed stream fallback failed"
+                );
+                Err(YtError::StreamUnavailable {
+                    video_id: video_id.to_string(),
+                    details: user_msg,
+                })
+            }
+        }
+    }
+
+    async fn authed_player_streams_inner(
+        &self,
+        video_id: &str,
+        excluded: &[StreamSource],
+    ) -> std::result::Result<StreamInfo, Vec<(&'static str, YtError)>> {
         if !self.has_tv_auth() && !self.has_web_auth() {
-            return Err(YtError::AuthRequired(
-                "sign-in required for authenticated stream fallback".into(),
-            ));
+            return Err(vec![(
+                "Authed",
+                YtError::AuthRequired(
+                    "sign-in required for authenticated stream fallback".into(),
+                ),
+            )]);
         }
 
         let po_token = self
@@ -489,10 +810,9 @@ impl YtClient {
             .await
             .map(|tok| tok.to_websafe_base64());
         let sts = self.signature_timestamp().await;
-        let mut debug_errs = Vec::new();
-        let mut raw_errs = Vec::new();
+        let mut errs = Vec::new();
 
-        if self.has_tv_auth() {
+        if self.has_tv_auth() && !excluded.contains(&StreamSource::TvHtml5) {
             let body = build_player_payload(video_id, None, po_token.as_deref(), sts);
             match self.call_tv("player", body).await {
                 Ok(r) => match self
@@ -504,55 +824,82 @@ impl YtClient {
                     )
                     .await
                 {
-                    Ok(info) => return Ok(info),
-                    Err(e) => {
-                        debug_errs.push(format!("TVHTML5: {e}"));
-                        raw_errs.push(e);
+                    Ok(info) => {
+                        if !info.hls_only
+                            && let Err(e) = self.probe_stream_info(&info, crate::auth::TV_UA).await
+                        {
+                            errs.push(("TVHTML5", e));
+                        } else {
+                            return Ok(info);
+                        }
                     }
+                    Err(e) => errs.push(("TVHTML5", e)),
                 },
-                Err(e) => {
-                    debug_errs.push(format!("TVHTML5: {e}"));
-                    raw_errs.push(e);
-                }
+                Err(e) => errs.push(("TVHTML5", e)),
             }
         }
 
         if self.has_web_auth() {
-            let body = build_player_payload(video_id, None, po_token.as_deref(), sts);
-            match self.call_web_authed("player", body).await {
-                Ok(r) => match self
-                    .finalize_authed_player(
-                        &r,
-                        "WEB",
-                        StreamSource::WebAuthed,
-                        crate::config::BROWSER_UA,
+            let web_specs: [(
+                &'static str,
+                StreamSource,
+                &'static str,
+                &'static str,
+                &'static str,
+            ); 3] = [
+                (
+                    "WEB_SAFARI",
+                    StreamSource::WebSafari,
+                    "WEB",
+                    "1",
+                    WEB_SAFARI_UA,
+                ),
+                ("MWEB", StreamSource::Mweb, "MWEB", "2", MWEB_UA),
+                (
+                    "WEB",
+                    StreamSource::WebAuthed,
+                    "WEB",
+                    "1",
+                    crate::config::BROWSER_UA,
+                ),
+            ];
+            for (label, source, client_name, client_id, ua) in web_specs {
+                if excluded.contains(&source) {
+                    continue;
+                }
+                let body = build_player_payload(video_id, None, po_token.as_deref(), sts);
+                let resp = if source == StreamSource::WebAuthed {
+                    self.call_web_authed("player", body).await
+                } else {
+                    self.call_web_authed_with_client(
+                        "player",
+                        body,
+                        client_name,
+                        client_id,
+                        WEB_CLIENT_VERSION,
+                        ua,
                     )
                     .await
-                {
-                    Ok(info) => return Ok(info),
-                    Err(e) => {
-                        debug_errs.push(format!("WEB: {e}"));
-                        raw_errs.push(e);
-                    }
-                },
-                Err(e) => {
-                    debug_errs.push(format!("WEB: {e}"));
-                    raw_errs.push(e);
+                };
+                match resp {
+                    Ok(r) => match self.finalize_authed_player(&r, label, source, ua).await {
+                        Ok(info) => {
+                            if !info.hls_only
+                                && let Err(e) = self.probe_stream_info(&info, ua).await
+                            {
+                                errs.push((label, e));
+                                continue;
+                            }
+                            return Ok(info);
+                        }
+                        Err(e) => errs.push((label, e)),
+                    },
+                    Err(e) => errs.push((label, e)),
                 }
             }
         }
 
-        let user_msg = select_user_stream_error(&raw_errs);
-        tracing::warn!(
-            video_id,
-            clients = %debug_errs.join(" | "),
-            user_msg = %user_msg,
-            "authed stream fallback failed"
-        );
-        Err(YtError::StreamUnavailable {
-            video_id: video_id.to_string(),
-            details: user_msg,
-        })
+        Err(errs)
     }
 
     async fn finalize_authed_player(
@@ -584,6 +931,17 @@ impl YtClient {
     }
 }
 
+fn should_probe_url(raw_url: &str) -> bool {
+    let Ok(parsed) = url::Url::parse(raw_url) else {
+        return false;
+    };
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    let host = host.to_ascii_lowercase();
+    host.ends_with("googlevideo.com") || host == "127.0.0.1"
+}
+
 fn is_terminal_playability_error(err: &YtError) -> bool {
     let YtError::Playability { reason, .. } = err else {
         return false;
@@ -604,6 +962,8 @@ fn classify_stream_reason(raw: &str) -> Option<(u8, String)> {
     if trimmed.is_empty()
         || trimmed == "no playable HLS or direct formats in response"
         || trimmed == "no playable formats"
+        || trimmed == "Unable to load video stream"
+        || trimmed == "Network error while loading video stream"
     {
         return None;
     }
@@ -619,6 +979,8 @@ fn classify_stream_reason(raw: &str) -> Option<(u8, String)> {
 fn select_user_stream_error(errs: &[YtError]) -> String {
     let mut best: Option<(u8, String)> = None;
     let mut saw_network = false;
+    let mut saw_forbidden = false;
+    let mut saw_rate_limit = false;
 
     let mut consider = |tier: u8, msg: String| {
         if best.as_ref().is_none_or(|(b_tier, _)| tier >= *b_tier) {
@@ -647,14 +1009,28 @@ fn select_user_stream_error(errs: &[YtError]) -> String {
             YtError::Http(_) | YtError::Timeout => {
                 saw_network = true;
             }
+            YtError::HttpStatus { status, .. } => match *status {
+                429 => saw_rate_limit = true,
+                403 => saw_forbidden = true,
+                500..=599 => saw_network = true,
+                _ => {}
+            },
             _ => {}
         }
     }
 
-    if let Some((_, msg)) = best {
-        msg
+    if let Some((tier, msg)) = &best
+        && *tier >= 2
+    {
+        msg.clone()
+    } else if saw_rate_limit {
+        "Too many requests (HTTP 429)".to_string()
     } else if saw_network {
         "Network error while loading video stream".to_string()
+    } else if saw_forbidden {
+        "Stream access blocked (HTTP 403)".to_string()
+    } else if let Some((_, msg)) = best {
+        msg
     } else {
         "Unable to load video stream".to_string()
     }
@@ -1567,5 +1943,181 @@ v60.m3u8
             },
         ];
         assert_eq!(select_user_stream_error(&errs), "This video is unavailable");
+    }
+
+    #[test]
+    fn stream_user_agent_and_source_cover_all_variants() {
+        let cases = [
+            (StreamSource::VisionOs, VISION_UA),
+            (StreamSource::Ios, IOS_UA),
+            (StreamSource::IosProducer, IOS_PRODUCER_UA),
+            (StreamSource::Android, ANDROID_UA),
+            (StreamSource::AndroidVr, ANDROID_VR_UA),
+            (StreamSource::TvHtml5, crate::auth::TV_UA),
+            (StreamSource::WebSafari, WEB_SAFARI_UA),
+            (StreamSource::Mweb, MWEB_UA),
+            (StreamSource::WebAuthed, crate::config::BROWSER_UA),
+        ];
+        for (source, expected) in cases {
+            assert_eq!(source.user_agent(), expected, "source={source}");
+        }
+        assert_eq!(
+            stream_user_agent("https://r1.googlevideo.com/videoplayback?c=ANDROID_VR"),
+            ANDROID_VR_UA
+        );
+        assert_eq!(
+            stream_user_agent("https://r1.googlevideo.com/videoplayback?c=ANDROID"),
+            ANDROID_UA
+        );
+        assert_eq!(
+            stream_user_agent("https://r1.googlevideo.com/videoplayback?c=IOS_PRODUCER"),
+            IOS_PRODUCER_UA
+        );
+        assert_eq!(
+            stream_user_agent("https://r1.googlevideo.com/videoplayback?c=IOS"),
+            IOS_UA
+        );
+        assert_eq!(
+            stream_user_agent("https://manifest.googlevideo.com/api/manifest/hls_playlist/c/VISIONOS"),
+            VISION_UA
+        );
+        assert_eq!(
+            stream_user_agent("https://r1.googlevideo.com/videoplayback?c=TVHTML5"),
+            crate::auth::TV_UA
+        );
+        assert_eq!(
+            stream_user_agent("https://r1.googlevideo.com/videoplayback?c=WEB"),
+            crate::config::BROWSER_UA
+        );
+    }
+
+    #[test]
+    fn select_user_stream_error_preserves_login_network_and_http_statuses() {
+        let login_and_wrapper = vec![
+            YtError::Playability {
+                client: "visionOS",
+                reason: "LOGIN_REQUIRED".into(),
+            },
+            YtError::StreamUnavailable {
+                video_id: "vid12345678".into(),
+                details: "Unable to load video stream".into(),
+            },
+        ];
+        assert_eq!(
+            select_user_stream_error(&login_and_wrapper),
+            "Sign in required to watch this video"
+        );
+
+        let http_err = reqwest::Client::new()
+            .get("://invalid")
+            .build()
+            .unwrap_err();
+        let http_and_wrapper = vec![
+            YtError::Http(http_err),
+            YtError::StreamUnavailable {
+                video_id: "vid12345678".into(),
+                details: "Unable to load video stream".into(),
+            },
+        ];
+        assert_eq!(
+            select_user_stream_error(&http_and_wrapper),
+            "Network error while loading video stream"
+        );
+
+        let timeout_and_wrapper = vec![
+            YtError::Timeout,
+            YtError::StreamUnavailable {
+                video_id: "vid12345678".into(),
+                details: "Unable to load video stream".into(),
+            },
+        ];
+        assert_eq!(
+            select_user_stream_error(&timeout_and_wrapper),
+            "Network error while loading video stream"
+        );
+
+        let forbidden = vec![YtError::HttpStatus {
+            status: 403,
+            url: "https://r1.googlevideo.com/videoplayback".into(),
+            body: String::new(),
+        }];
+        assert_eq!(
+            select_user_stream_error(&forbidden),
+            "Stream access blocked (HTTP 403)"
+        );
+
+        let rate_limited = vec![
+            YtError::HttpStatus {
+                status: 403,
+                url: "https://r1.googlevideo.com/videoplayback".into(),
+                body: String::new(),
+            },
+            YtError::HttpStatus {
+                status: 429,
+                url: "https://www.youtube.com/youtubei/v1/player".into(),
+                body: String::new(),
+            },
+        ];
+        assert_eq!(
+            select_user_stream_error(&rate_limited),
+            "Too many requests (HTTP 429)"
+        );
+
+        let server_err = vec![YtError::HttpStatus {
+            status: 503,
+            url: "https://r1.googlevideo.com/videoplayback".into(),
+            body: String::new(),
+        }];
+        assert_eq!(
+            select_user_stream_error(&server_err),
+            "Network error while loading video stream"
+        );
+
+        let unplayable_plus_network = vec![
+            YtError::Playability {
+                client: "visionOS",
+                reason: "ERROR".into(),
+            },
+            YtError::Timeout,
+        ];
+        assert_eq!(
+            select_user_stream_error(&unplayable_plus_network),
+            "Network error while loading video stream"
+        );
+    }
+
+    #[tokio::test]
+    async fn probe_stream_url_accepts_206_and_rejects_403() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            for status_line in [
+                "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-0/10\r\nContent-Length: 1\r\nConnection: close\r\n\r\na",
+                "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            ] {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 1024];
+                let _ = sock.read(&mut buf).await;
+                sock.write_all(status_line.as_bytes()).await.unwrap();
+            }
+        });
+
+        let client = YtClient::new(Default::default()).unwrap();
+        let url_ok = format!("http://{addr}/ok");
+        let url_forbidden = format!("http://{addr}/forbidden");
+
+        client.probe_stream_url(&url_ok, ANDROID_UA).await.unwrap();
+        let err = client
+            .probe_stream_url(&url_forbidden, ANDROID_UA)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, YtError::HttpStatus { status: 403, .. }),
+            "unexpected err: {err:?}"
+        );
+        server.await.unwrap();
     }
 }

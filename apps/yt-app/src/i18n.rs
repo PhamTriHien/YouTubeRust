@@ -1,4 +1,8 @@
 pub fn tr(lang: &str, key: &'static str) -> &'static str {
+    tr_str(lang, key)
+}
+
+pub fn tr_str<'a>(lang: &str, key: &'a str) -> &'a str {
     if lang != "vi" {
         return key;
     }
@@ -580,6 +584,14 @@ pub fn tr(lang: &str, key: &'static str) -> &'static str {
         "Open release page" => "Mở trang phát hành",
         "Update ready" => "Đã tải xong bản cập nhật",
         "Last checked" => "Kiểm tra lúc",
+
+        // Stream errors
+        "Unable to load video stream" => "Không thể tải luồng video",
+        "Network error while loading video stream" => "Lỗi mạng khi tải luồng video",
+        "Stream access blocked (HTTP 403)" => "Luồng video bị chặn truy cập (HTTP 403)",
+        "Too many requests (HTTP 429)" => "Quá nhiều yêu cầu (HTTP 429)",
+        "Sign in required to watch this video" => "Cần đăng nhập để xem video này",
+        "This video is unavailable" => "Video này không khả dụng",
 
         _ => key,
     }

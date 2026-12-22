@@ -15,6 +15,11 @@ import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.graphics.Color
 import android.graphics.drawable.Icon
+import android.net.ConnectivityManager
+import android.net.LinkProperties
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.ProxyInfo
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -56,6 +61,11 @@ class MainActivity : WryActivity() {
     private var notificationPermissionRequested = false
     private var pipReceiverRegistered = false
     private var pendingInstallApkPath: String? = null
+    private var connectivityManager: ConnectivityManager? = null
+    private var networkCallback: ConnectivityManager.NetworkCallback? = null
+
+    @Volatile
+    private var lastNetworkFingerprint: String? = null
 
     private val pipActionReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -101,6 +111,40 @@ class MainActivity : WryActivity() {
             ContextCompat.RECEIVER_NOT_EXPORTED
         )
         pipReceiverRegistered = true
+
+        try {
+            val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+            if (cm != null) {
+                val callback = object : ConnectivityManager.NetworkCallback() {
+                    override fun onAvailable(network: Network) {
+                        notifyNetworkChange(cm, network, false)
+                    }
+
+                    override fun onCapabilitiesChanged(
+                        network: Network,
+                        networkCapabilities: NetworkCapabilities
+                    ) {
+                        notifyNetworkChange(cm, network, false)
+                    }
+
+                    override fun onLinkPropertiesChanged(
+                        network: Network,
+                        linkProperties: LinkProperties
+                    ) {
+                        notifyNetworkChange(cm, network, false)
+                    }
+
+                    override fun onLost(network: Network) {
+                        notifyNetworkChange(cm, network, true)
+                    }
+                }
+                cm.registerDefaultNetworkCallback(callback)
+                connectivityManager = cm
+                networkCallback = callback
+            }
+        } catch (ex: Exception) {
+            Logger.warn("Failed to register network callback: ${ex.message}")
+        }
 
         onBackPressedDispatcher.addCallback(
             this,
@@ -171,6 +215,16 @@ class MainActivity : WryActivity() {
     }
 
     override fun onDestroy() {
+        val cb = networkCallback
+        val cm = connectivityManager
+        if (cb != null && cm != null) {
+            try {
+                cm.unregisterNetworkCallback(cb)
+            } catch (_: Exception) {
+            }
+        }
+        networkCallback = null
+        connectivityManager = null
         if (pipReceiverRegistered) {
             try {
                 unregisterReceiver(pipActionReceiver)
@@ -185,6 +239,93 @@ class MainActivity : WryActivity() {
     }
 
     fun filesDirPath(): String = filesDir.absolutePath
+
+    private fun formatProxyInfo(proxy: ProxyInfo?): String {
+        if (proxy == null) return ""
+        val pac = proxy.pacFileUrl
+        if (pac != null && pac != Uri.EMPTY) return ""
+        val host = proxy.host?.trim().orEmpty()
+        if (host.isEmpty()) return ""
+        val port = proxy.port
+        if (port <= 0) return ""
+        val formattedHost = if (host.contains(":") && !host.startsWith("[")) {
+            "[$host]"
+        } else {
+            host
+        }
+        return "http://$formattedHost:$port"
+    }
+
+    fun defaultSystemProxy(): String {
+        return try {
+            val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+            formatProxyInfo(cm?.defaultProxy)
+        } catch (_: Exception) {
+            ""
+        }
+    }
+
+    private fun buildNetworkFingerprint(cm: ConnectivityManager, network: Network?): String {
+        val handle = try {
+            network?.networkHandle ?: 0L
+        } catch (_: Exception) {
+            0L
+        }
+        val caps = if (network != null) {
+            try {
+                cm.getNetworkCapabilities(network)
+            } catch (_: Exception) {
+                null
+            }
+        } else {
+            null
+        }
+        val hasVpn = caps?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true
+        val hasWifi = caps?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true
+        val hasCell = caps?.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) == true
+        val proxyUrl = try {
+            formatProxyInfo(cm.defaultProxy)
+        } catch (_: Exception) {
+            ""
+        }
+        val linkProps: LinkProperties? = if (network != null) {
+            try {
+                cm.getLinkProperties(network)
+            } catch (_: Exception) {
+                null
+            }
+        } else {
+            null
+        }
+        val addrs = linkProps
+            ?.linkAddresses
+            ?.mapNotNull { it.address?.hostAddress }
+            ?.sorted()
+            ?.joinToString(",")
+            .orEmpty()
+        return "$handle|$hasVpn|$hasWifi|$hasCell|$proxyUrl|$addrs"
+    }
+
+    private fun notifyNetworkChange(cm: ConnectivityManager, network: Network?, isLost: Boolean) {
+        val proxyUrl = try {
+            formatProxyInfo(cm.defaultProxy)
+        } catch (_: Exception) {
+            ""
+        }
+        val fp = buildNetworkFingerprint(cm, if (isLost) null else network)
+        val prev = lastNetworkFingerprint
+        if (prev == null) {
+            lastNetworkFingerprint = fp
+            return
+        }
+        if (prev != fp) {
+            lastNetworkFingerprint = fp
+            try {
+                onNetworkChanged(proxyUrl)
+            } catch (_: UnsatisfiedLinkError) {
+            }
+        }
+    }
 
     fun openExternalUrl(url: String) {
         try {
@@ -750,6 +891,7 @@ class MainActivity : WryActivity() {
     private external fun onMediaAction(action: String)
     private external fun onMediaPicked(payloadJson: String)
     private external fun onMediaPickFailed(reason: String)
+    private external fun onNetworkChanged(systemProxyUrl: String)
 
     companion object {
         @Volatile

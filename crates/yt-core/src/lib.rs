@@ -12,13 +12,18 @@ pub mod types;
 #[cfg(feature = "browser-login")]
 pub use auth::detected_browser_name;
 pub use auth::{AuthSession, TvOAuthTokens, WatchtimeSession, WebCookieSession};
-pub use config::{BROWSER_UA, ClientConfig, REGION_ALL, WORLD_REGIONS, build_http_client, effective_gl};
+pub use config::{
+    BROWSER_UA, ClientConfig, IpFamily, REGION_ALL, StreamHttpClients, WORLD_REGIONS,
+    build_api_http_clients, build_http_client, build_stream_http_clients, effective_gl,
+    extract_url_ip_family,
+};
 pub use error::{Result, YtError};
 pub use innertube::{backfill_items_channel_meta, explore_categories};
 pub use potoken::{ColdStartPoTokenProvider, PoToken, PoTokenProvider, create_cold_start_token};
 pub use streams::{
-    ANDROID_VR_UA, FormatPreferences, fmt_class, hls_audio_choice, hls_media_name, is_hdr_codecs,
-    normalize_codec_pref, parse_hls_master, pick_formats, quality_class, stream_user_agent,
+    ANDROID_UA, ANDROID_VR_UA, FormatPreferences, IOS_PRODUCER_UA, MWEB_UA, WEB_SAFARI_UA,
+    fmt_class, hls_audio_choice, hls_media_name, is_hdr_codecs, normalize_codec_pref,
+    parse_hls_master, pick_formats, quality_class, stream_user_agent,
 };
 pub use studio::{
     StudioBackend, StudioChunkResult, StudioOAuthConfig, StudioOAuthPending, StudioOAuthTokens,
@@ -35,15 +40,18 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Instant;
 
 pub(crate) struct YtClientInner {
-    pub(crate) http: RwLock<reqwest::Client>,
+    pub(crate) api_clients: RwLock<config::StreamHttpClients>,
+    pub(crate) stream_clients: RwLock<config::StreamHttpClients>,
+    pub(crate) system_proxy: RwLock<Option<String>>,
+    pub(crate) network_epoch: AtomicU64,
     pub(crate) config: RwLock<ClientConfig>,
-    pub(crate) visitor_cache: tokio::sync::Mutex<Option<(String, Instant)>>,
+    pub(crate) visitor_cache: tokio::sync::Mutex<Option<(String, Instant, u64)>>,
     pub(crate) ios_visitor: Mutex<String>,
     pub(crate) stream_cache: Mutex<HashMap<String, (StreamInfo, Instant)>>,
     pub(crate) inflight_streams: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     pub(crate) po_provider: Arc<dyn PoTokenProvider>,
     pub(crate) auth: RwLock<auth::AuthSession>,
-    pub(crate) sts_cache: tokio::sync::Mutex<Option<(u64, Instant)>>,
+    pub(crate) sts_cache: tokio::sync::Mutex<Option<(u64, Instant, u64)>>,
     pub(crate) history_removal_tokens: Mutex<HashMap<String, String>>,
     pub(crate) tv_refresh_lock: tokio::sync::Mutex<()>,
     pub(crate) auth_dirty: AtomicBool,
@@ -66,12 +74,17 @@ impl YtClient {
 
     fn from_parts(
         config: ClientConfig,
-        http: reqwest::Client,
+        api_clients: StreamHttpClients,
+        stream_clients: StreamHttpClients,
+        system_proxy: Option<String>,
         po_provider: Arc<dyn PoTokenProvider>,
     ) -> Self {
         Self {
             inner: Arc::new(YtClientInner {
-                http: RwLock::new(http),
+                api_clients: RwLock::new(api_clients),
+                stream_clients: RwLock::new(stream_clients),
+                system_proxy: RwLock::new(system_proxy),
+                network_epoch: AtomicU64::new(1),
                 config: RwLock::new(config),
                 visitor_cache: tokio::sync::Mutex::new(None),
                 ios_visitor: Mutex::new(String::new()),
@@ -96,8 +109,15 @@ impl YtClient {
         config: ClientConfig,
         po_provider: Arc<dyn PoTokenProvider>,
     ) -> Result<Self> {
-        let http = build_http_client(&config)?;
-        Ok(Self::from_parts(config, http, po_provider))
+        let api_clients = build_api_http_clients(&config, None)?;
+        let stream_clients = build_stream_http_clients(&config, None)?;
+        Ok(Self::from_parts(
+            config,
+            api_clients,
+            stream_clients,
+            None,
+            po_provider,
+        ))
     }
 
     pub fn auth_generation(&self) -> u64 {
@@ -110,8 +130,18 @@ impl YtClient {
 
     pub fn detached_client(&self) -> Self {
         let config = self.config();
-        let http = build_http_client(&config).unwrap_or_else(|_| self.http_client());
-        Self::from_parts(config, http, Arc::clone(&self.inner.po_provider))
+        let system_proxy = self.inner.system_proxy.read().clone();
+        let api_clients = build_api_http_clients(&config, system_proxy.as_deref())
+            .unwrap_or_else(|_| self.api_http_clients());
+        let stream_clients = build_stream_http_clients(&config, system_proxy.as_deref())
+            .unwrap_or_else(|_| self.stream_http_clients());
+        Self::from_parts(
+            config,
+            api_clients,
+            stream_clients,
+            system_proxy,
+            Arc::clone(&self.inner.po_provider),
+        )
     }
 
     pub fn swap_account_session(
@@ -148,7 +178,57 @@ impl YtClient {
     }
 
     pub fn http_client(&self) -> reqwest::Client {
-        self.inner.http.read().clone()
+        self.inner.api_clients.read().default_client()
+    }
+
+    pub fn stream_http_clients(&self) -> StreamHttpClients {
+        self.inner.stream_clients.read().clone()
+    }
+
+    pub(crate) fn api_http_clients(&self) -> StreamHttpClients {
+        self.inner.api_clients.read().clone()
+    }
+
+    pub(crate) fn network_epoch(&self) -> u64 {
+        self.inner.network_epoch.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn bump_network_epoch(&self) {
+        self.inner.network_epoch.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn rebuild_clients(&self, cfg: &ClientConfig, sys_proxy: Option<&str>) -> Result<()> {
+        let api_clients = build_api_http_clients(cfg, sys_proxy)?;
+        let stream_clients = build_stream_http_clients(cfg, sys_proxy)?;
+        *self.inner.api_clients.write() = api_clients;
+        *self.inner.stream_clients.write() = stream_clients;
+        Ok(())
+    }
+
+    pub fn set_system_proxy(&self, proxy: Option<String>) -> Result<bool> {
+        let normalized = proxy
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        if *self.inner.system_proxy.read() == normalized {
+            return Ok(false);
+        }
+        let cfg = self.config();
+        self.rebuild_clients(&cfg, normalized.as_deref())?;
+        *self.inner.system_proxy.write() = normalized;
+        self.bump_network_epoch();
+        self.clear_stream_cache();
+        self.inner.ios_visitor.lock().clear();
+        Ok(true)
+    }
+
+    pub fn reset_network_state(&self) -> Result<()> {
+        let cfg = self.config();
+        let sys_proxy = self.inner.system_proxy.read().clone();
+        self.rebuild_clients(&cfg, sys_proxy.as_deref())?;
+        self.bump_network_epoch();
+        self.clear_stream_cache();
+        self.inner.ios_visitor.lock().clear();
+        Ok(())
     }
 
     pub fn config(&self) -> ClientConfig {
@@ -156,15 +236,21 @@ impl YtClient {
     }
 
     pub fn update_config(&self, new_config: ClientConfig) -> Result<()> {
-        let rebuild_http = {
+        let (rebuild_http, network_changed) = {
             let cur = self.inner.config.read();
-            cur.ipv4_only != new_config.ipv4_only
-                || cur.proxy_url != new_config.proxy_url
-                || cur.timeout_secs != new_config.timeout_secs
+            let network_changed =
+                cur.ipv4_only != new_config.ipv4_only || cur.proxy_url != new_config.proxy_url;
+            let rebuild_http = network_changed || cur.timeout_secs != new_config.timeout_secs;
+            (rebuild_http, network_changed)
         };
         if rebuild_http {
-            let next_http = build_http_client(&new_config)?;
-            *self.inner.http.write() = next_http;
+            let sys_proxy = self.inner.system_proxy.read().clone();
+            self.rebuild_clients(&new_config, sys_proxy.as_deref())?;
+        }
+        if network_changed {
+            self.bump_network_epoch();
+            self.clear_stream_cache();
+            self.inner.ios_visitor.lock().clear();
         }
         *self.inner.config.write() = new_config;
         Ok(())

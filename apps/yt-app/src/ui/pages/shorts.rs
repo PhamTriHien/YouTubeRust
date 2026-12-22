@@ -1057,7 +1057,7 @@ pub fn ShortsPage(initial_id: Option<String>) -> Element {
                             }
                         } else if let Some(err) = active_error {
                             div { class: "status-box status-err",
-                                p { "{err}" }
+                                p { {crate::i18n::tr_str(&ui_lang, &err)} }
                                 button {
                                     class: "btn",
                                     style: "margin-top: 8px;",

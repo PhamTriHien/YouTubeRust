@@ -24,6 +24,7 @@ static MEDIA_PICK_TX: Mutex<Option<oneshot::Sender<Result<PickedMediaFile, Strin
     Mutex::new(None);
 static PIP_TX: OnceLock<Mutex<Option<mpsc::UnboundedSender<bool>>>> = OnceLock::new();
 static MEDIA_ACTION_TX: OnceLock<Mutex<Option<mpsc::UnboundedSender<String>>>> = OnceLock::new();
+static NETWORK_CHANGE_TX: OnceLock<Mutex<Option<mpsc::UnboundedSender<String>>>> = OnceLock::new();
 
 #[derive(Clone, Debug, serde::Deserialize)]
 pub struct PickedMediaFile {
@@ -197,6 +198,34 @@ pub fn take_pip_receiver() -> mpsc::UnboundedReceiver<bool> {
 pub fn take_media_action_receiver() -> mpsc::UnboundedReceiver<String> {
     let (tx, rx) = mpsc::unbounded_channel();
     if let Ok(mut guard) = MEDIA_ACTION_TX.get_or_init(|| Mutex::new(None)).lock() {
+        *guard = Some(tx);
+    }
+    rx
+}
+
+pub fn default_system_proxy() -> Option<String> {
+    with_activity(|env, activity| {
+        let obj = env
+            .call_method(activity, "defaultSystemProxy", "()Ljava/lang/String;", &[])?
+            .l()?;
+        if obj.is_null() {
+            return Ok(None);
+        }
+        let jstr = JString::from(obj);
+        let text: String = env.get_string(&jstr)?.into();
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(trimmed.to_string()))
+        }
+    })
+    .flatten()
+}
+
+pub fn take_network_change_receiver() -> mpsc::UnboundedReceiver<String> {
+    let (tx, rx) = mpsc::unbounded_channel();
+    if let Ok(mut guard) = NETWORK_CHANGE_TX.get_or_init(|| Mutex::new(None)).lock() {
         *guard = Some(tx);
     }
     rx
@@ -405,5 +434,23 @@ pub extern "system" fn Java_dev_dioxus_main_MainActivity_onMediaPickFailed(
         } else {
             reason_str
         }));
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_dioxus_main_MainActivity_onNetworkChanged(
+    mut env: JNIEnv<'_>,
+    _obj: JObject<'_>,
+    system_proxy: JString<'_>,
+) {
+    let proxy_str = env
+        .get_string(&system_proxy)
+        .map(String::from)
+        .unwrap_or_default();
+    if let Some(lock) = NETWORK_CHANGE_TX.get()
+        && let Ok(guard) = lock.lock()
+        && let Some(tx) = guard.as_ref()
+    {
+        let _ = tx.send(proxy_str);
     }
 }

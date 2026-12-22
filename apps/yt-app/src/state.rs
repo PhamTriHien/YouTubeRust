@@ -73,6 +73,25 @@ pub struct AppContext {
 }
 
 impl AppContext {
+    pub fn sync_http_clients(&self) {
+        self.proxy
+            .update_http_clients(self.yt.stream_http_clients());
+        self.services.update_http_client(self.yt.http_client());
+    }
+
+    pub fn reset_network_state(&self, system_proxy_override: Option<Option<String>>) {
+        if let Some(sp) = system_proxy_override
+            && let Err(err) = self.yt.set_system_proxy(sp)
+        {
+            tracing::warn!(error = %err, "failed to apply system proxy");
+        }
+        if let Err(err) = self.yt.reset_network_state() {
+            tracing::warn!(error = %err, "failed to reset network state");
+        }
+        self.proxy.clear_remote_entries();
+        self.sync_http_clients();
+    }
+
     pub fn apply_settings(&self, f: impl FnOnce(&mut Settings)) -> Settings {
         let updated = match self.store.update_settings(f) {
             Ok(s) => s,
@@ -85,9 +104,7 @@ impl AppContext {
         if let Err(err) = self.yt.update_config(cfg) {
             tracing::warn!(error = %err, "failed to update HTTP client configuration");
         } else {
-            let http = self.yt.http_client();
-            self.proxy.update_http_client(http.clone());
-            self.services.update_http_client(http);
+            self.sync_http_clients();
         }
         (*updated).clone()
     }

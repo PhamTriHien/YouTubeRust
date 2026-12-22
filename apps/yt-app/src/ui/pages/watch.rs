@@ -1188,7 +1188,7 @@ pub fn WatchPage(
     let meta_panel = rsx! {
         if player_undocked && let Some(err) = active_error.filter(|_| stream.is_none() && !is_offline) {
             div { class: "status-box status-err",
-                p { "{err}" }
+                p { {crate::i18n::tr_str(&ui_lang, &err)} }
                 div { class: "row-gap", style: "margin-top: 10px;",
                     button {
                         class: "btn",

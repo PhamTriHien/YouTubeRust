@@ -1,4 +1,4 @@
-use crate::i18n::tr;
+use crate::i18n::{tr, tr_str};
 use crate::state::{
     AppContext, AuthState, NavState, PlayerState, Route, set_native_fullscreen, set_pip_window,
     set_window_title,
@@ -46,6 +46,27 @@ struct CaptionEntry {
     base_url: String,
     is_translatable: bool,
     proxy_url: String,
+}
+
+fn build_caption_entries(proxy: &yt_proxy::StreamProxy, stream: &StreamInfo) -> Vec<CaptionEntry> {
+    stream
+        .captions
+        .iter()
+        .map(|c| {
+            let base_url = if c.base_url.is_empty() {
+                c.url.clone()
+            } else {
+                c.base_url.clone()
+            };
+            CaptionEntry {
+                name: c.name.clone(),
+                lang: c.lang.clone(),
+                base_url,
+                is_translatable: c.is_translatable,
+                proxy_url: proxy.register_caption(&c.url),
+            }
+        })
+        .collect()
 }
 
 fn rebuild_caption_urls(
@@ -151,8 +172,12 @@ fn format_stream_source(src: yt_core::StreamSource) -> &'static str {
     match src {
         yt_core::StreamSource::VisionOs => "VisionOS",
         yt_core::StreamSource::Ios => "iOS",
+        yt_core::StreamSource::IosProducer => "iOS Producer",
         yt_core::StreamSource::AndroidVr => "Android VR",
+        yt_core::StreamSource::Android => "Android",
         yt_core::StreamSource::TvHtml5 => "TV HTML5",
+        yt_core::StreamSource::WebSafari => "Web (Safari)",
+        yt_core::StreamSource::Mweb => "Mobile Web",
         yt_core::StreamSource::WebAuthed => "Web (Signed in)",
     }
 }
@@ -468,6 +493,7 @@ fn resolve_online_playback(
     audio_only: bool,
     st: &yt_store::Settings,
 ) -> Option<OnlinePlaybackTarget> {
+    let ua = stream.source.user_agent();
     let mut prefs = settings_to_format_prefs(st);
     prefs.max_height = q;
     prefs.audio_lang = audio.map(str::to_string);
@@ -481,7 +507,12 @@ fn resolve_online_playback(
                 a_fmt.codecs.clone()
             };
             return Some(OnlinePlaybackTarget {
-                video_url: proxy.register_stream(&a_fmt.url, a_fmt.content_length, &a_fmt.mime),
+                video_url: proxy.register_stream_with_ua(
+                    &a_fmt.url,
+                    a_fmt.content_length,
+                    &a_fmt.mime,
+                    ua,
+                ),
                 audio_url: None,
                 is_hls: false,
                 mode_label: "Audio Only",
@@ -492,7 +523,13 @@ fn resolve_online_playback(
         if let Some(hls) = &stream.hls_url {
             let audio_pick = hls_audio_choice(stream, audio, st.original_audio, &st.language);
             return Some(OnlinePlaybackTarget {
-                video_url: proxy.register_hls(hls, q, audio_pick.as_deref(), &st.codec_pref),
+                video_url: proxy.register_hls_with_ua(
+                    hls,
+                    q,
+                    audio_pick.as_deref(),
+                    &st.codec_pref,
+                    ua,
+                ),
                 audio_url: None,
                 is_hls: true,
                 mode_label: "Audio Only (HLS)",
@@ -505,7 +542,13 @@ fn resolve_online_playback(
     if let Some(hls) = &stream.hls_url {
         let audio_pick = hls_audio_choice(stream, audio, st.original_audio, &st.language);
         return Some(OnlinePlaybackTarget {
-            video_url: proxy.register_hls(hls, q, audio_pick.as_deref(), &st.codec_pref),
+            video_url: proxy.register_hls_with_ua(
+                hls,
+                q,
+                audio_pick.as_deref(),
+                &st.codec_pref,
+                ua,
+            ),
             audio_url: None,
             is_hls: true,
             mode_label: "HLS",
@@ -534,8 +577,8 @@ fn resolve_online_playback(
 
     if prefer_dash && let (Some(v), Some(a)) = (v_usable, a_usable) {
         return Some(OnlinePlaybackTarget {
-            video_url: proxy.register_stream(&v.url, v.content_length, &v.mime),
-            audio_url: Some(proxy.register_stream(&a.url, a.content_length, &a.mime)),
+            video_url: proxy.register_stream_with_ua(&v.url, v.content_length, &v.mime, ua),
+            audio_url: Some(proxy.register_stream_with_ua(&a.url, a.content_length, &a.mime, ua)),
             is_hls: false,
             mode_label: "DASH",
             resolution_label: format_fmt_res(v),
@@ -551,7 +594,7 @@ fn resolve_online_playback(
         .or_else(|| stream.muxed.iter().find(|f| !f.url.is_empty()));
     if let Some(fmt) = muxed {
         return Some(OnlinePlaybackTarget {
-            video_url: proxy.register_stream(&fmt.url, fmt.content_length, &fmt.mime),
+            video_url: proxy.register_stream_with_ua(&fmt.url, fmt.content_length, &fmt.mime, ua),
             audio_url: None,
             is_hls: false,
             mode_label: "Muxed",
@@ -562,8 +605,9 @@ fn resolve_online_playback(
 
     if let Some(v) = v_usable {
         return Some(OnlinePlaybackTarget {
-            video_url: proxy.register_stream(&v.url, v.content_length, &v.mime),
-            audio_url: a_usable.map(|a| proxy.register_stream(&a.url, a.content_length, &a.mime)),
+            video_url: proxy.register_stream_with_ua(&v.url, v.content_length, &v.mime, ua),
+            audio_url: a_usable
+                .map(|a| proxy.register_stream_with_ua(&a.url, a.content_length, &a.mime, ua)),
             is_hls: false,
             mode_label: if a_usable.is_some() { "DASH" } else { "Video Only" },
             resolution_label: format_fmt_res(v),
@@ -575,7 +619,7 @@ fn resolve_online_playback(
     }
 
     a_usable.map(|a| OnlinePlaybackTarget {
-        video_url: proxy.register_stream(&a.url, a.content_length, &a.mime),
+        video_url: proxy.register_stream_with_ua(&a.url, a.content_length, &a.mime, ua),
         audio_url: None,
         is_hls: false,
         mode_label: "Audio Only",
@@ -1261,6 +1305,13 @@ fn build_playback_script(
                     const hls = new HlsCtor({{
                         enableWorker: true,
                         startPosition: resumeAt > 0 ? resumeAt : -1,
+                        manifestLoadingTimeOut: 20000,
+                        manifestLoadingMaxRetry: 3,
+                        manifestLoadingRetryDelay: 1000,
+                        levelLoadingTimeOut: 20000,
+                        levelLoadingMaxRetry: 4,
+                        fragLoadingTimeOut: 30000,
+                        fragLoadingMaxRetry: 6,
                     }});
                     window.__ytHls = hls;
                     let lastNetRecover = 0;
@@ -1809,8 +1860,11 @@ pub fn PersistentPlayer() -> Element {
     let mut heatmap_path = use_signal(|| None::<String>);
     let mut offline_target = use_signal(|| None::<OfflineTarget>);
 
-    let mut loaded_key = use_signal(|| (0u64, 0u64));
-    let mut last_engine_loaded = use_signal(|| (0u64, 0u64));
+    let mut loaded_key = use_signal(|| (0u64, 0u64, 0u64));
+    let mut last_engine_loaded = use_signal(|| (0u64, 0u64, 0u64));
+    let mut failed_sources = use_signal(Vec::<yt_core::StreamSource>::new);
+    let mut fallback_in_flight = use_signal(|| false);
+    let mut fallback_gen = use_signal(|| 0u64);
     let mut prev_epoch = use_signal(|| 0u64);
     let mut prev_tick = use_signal(|| 0u64);
     let mut engine_seq = use_signal(|| 0u64);
@@ -2838,8 +2892,11 @@ pub fn PersistentPlayer() -> Element {
             buffering.set(false);
             controls_visible.set(true);
             cursor_hidden.set(false);
-            loaded_key.set((0, 0));
-            last_engine_loaded.set((0, 0));
+            failed_sources.set(Vec::new());
+            fallback_in_flight.set(false);
+            fallback_gen.set(0);
+            loaded_key.set((0, 0, 0));
+            last_engine_loaded.set((0, 0, 0));
             return;
         };
 
@@ -2875,8 +2932,16 @@ pub fn PersistentPlayer() -> Element {
             buffering.set(false);
             controls_visible.set(true);
             cursor_hidden.set(false);
-            loaded_key.set((0, 0));
-            last_engine_loaded.set((0, 0));
+            failed_sources.set(Vec::new());
+            fallback_in_flight.set(false);
+            fallback_gen.set(0);
+            loaded_key.set((0, 0, 0));
+            last_engine_loaded.set((0, 0, 0));
+        }
+        if is_reload {
+            failed_sources.set(Vec::new());
+            fallback_in_flight.set(false);
+            fallback_gen.set(0);
         }
         playback_error.set(None);
 
@@ -2941,14 +3006,14 @@ pub fn PersistentPlayer() -> Element {
                 is_hls: is_hls_bundle,
                 resume_secs,
             }));
-            loaded_key.set((epoch, tick));
+            loaded_key.set((epoch, tick, 0));
             return;
         }
 
         let vid = media.video.id.clone();
         let pl = media.playlist_id.clone();
         if is_reload && tick > 0 {
-            ctx_loader.yt.invalidate_stream(&vid);
+            ctx_loader.reset_network_state(None);
         }
 
         // Task A: Stream resolution (starts playback immediately on completion)
@@ -2975,24 +3040,7 @@ pub fn PersistentPlayer() -> Element {
                             player.duration.set(s.length_secs as f64);
                         }
 
-                        let caps: Vec<CaptionEntry> = s
-                            .captions
-                            .iter()
-                            .map(|c| {
-                                let base_url = if c.base_url.is_empty() {
-                                    c.url.clone()
-                                } else {
-                                    c.base_url.clone()
-                                };
-                                CaptionEntry {
-                                    name: c.name.clone(),
-                                    lang: c.lang.clone(),
-                                    base_url,
-                                    is_translatable: c.is_translatable,
-                                    proxy_url: proxy.register_caption(&c.url),
-                                }
-                            })
-                            .collect();
+                        let caps = build_caption_entries(&proxy, &s);
                         let sheets = register_storyboard_sheets(&proxy, &s);
                         let q_opts = compute_quality_options(&s);
                         let a_opts = compute_audio_options(&s);
@@ -3090,7 +3138,7 @@ pub fn PersistentPlayer() -> Element {
                             rt.spawn(run_watchtime_loop(wt_yt, wt_store, wt_vid, wt_dur, rx));
                         }
 
-                        loaded_key.set((epoch, tick));
+                        loaded_key.set((epoch, tick, 0));
                     }
                     Err(err) => {
                         if let Some(a) = player.active.write().as_mut() {
@@ -3176,7 +3224,8 @@ pub fn PersistentPlayer() -> Element {
                     if let Some(a) = player.active.write().as_mut() {
                         a.segments = segs.clone();
                     }
-                    if *loaded_key.peek() == (epoch, tick) {
+                    let cur_loaded = *loaded_key.peek();
+                    if cur_loaded.0 == epoch && cur_loaded.1 == tick {
                         let active_segs = filter_active_sb(&segs, &st_sb);
                         let sb_json =
                             serde_json::to_string(&active_segs).unwrap_or_else(|_| "[]".into());
@@ -3297,7 +3346,7 @@ pub fn PersistentPlayer() -> Element {
     // 3. Playback Engine
     let ctx_engine = ctx.clone();
     use_effect(move || {
-        let (epoch, tick) = loaded_key();
+        let (epoch, tick, fb_gen) = loaded_key();
         let q = selected_quality();
         let audio = selected_audio();
         let audio_only = (player.audio_only)();
@@ -3306,8 +3355,8 @@ pub fn PersistentPlayer() -> Element {
             return;
         }
 
-        let is_track_switch = *last_engine_loaded.peek() == (epoch, tick);
-        last_engine_loaded.set((epoch, tick));
+        let is_track_switch = *last_engine_loaded.peek() == (epoch, tick, fb_gen);
+        last_engine_loaded.set((epoch, tick, fb_gen));
 
         let Some(media) = player.active.peek().clone() else {
             return;
@@ -3423,6 +3472,7 @@ pub fn PersistentPlayer() -> Element {
 
         let store = ctx_engine.store.clone();
         let yt = ctx_engine.yt.clone();
+        let proxy = ctx_engine.proxy.clone();
         let services = ctx_engine.services.clone();
         let rt = ctx_engine.rt.clone();
         let sb_server = st.sponsorblock_server.clone();
@@ -3596,13 +3646,113 @@ pub fn PersistentPlayer() -> Element {
                         }
                     }
                     "error" => {
-                        buffering.set(false);
+                        if *fallback_in_flight.peek() {
+                            continue;
+                        }
                         let msg = val
                             .get("message")
                             .and_then(|v| v.as_str())
                             .unwrap_or("Playback failed")
                             .to_string();
-                        playback_error.set(Some(msg));
+                        let can_fallback = offline_target.peek().is_none()
+                            && failed_sources.peek().len() < 3;
+                        let active_fb = if can_fallback {
+                            player.active.peek().as_ref().and_then(|a| {
+                                a.stream
+                                    .as_ref()
+                                    .map(|s| (a.video.id.clone(), s.source))
+                            })
+                        } else {
+                            None
+                        };
+                        if let Some((vid, cur_source)) = active_fb {
+                            let mut excluded = failed_sources.peek().clone();
+                            if !excluded.contains(&cur_source) {
+                                excluded.push(cur_source);
+                            }
+                            failed_sources.set(excluded.clone());
+                            fallback_in_flight.set(true);
+                            buffering.set(true);
+                            playback_error.set(None);
+                            let yt_fb = yt.clone();
+                            let proxy_fb = proxy.clone();
+                            let st_s = (*nav.settings.peek()).clone();
+                            let mut auth_fb = auth;
+                            let store_fb = store.clone();
+                            spawn(async move {
+                                yt_fb.invalidate_stream(&vid);
+                                let res = yt_fb.get_streams_excluding(&vid, &excluded).await;
+                                if yt_fb.take_auth_dirty() {
+                                    auth_fb.refresh_from_client(&yt_fb, &store_fb);
+                                }
+                                if *player.load_epoch.peek() != epoch
+                                    || *player.reload_tick.peek() != tick
+                                {
+                                    return;
+                                }
+                                fallback_in_flight.set(false);
+                                match res {
+                                    Ok(s) => {
+                                        if s.length_secs > 0 {
+                                            player.duration.set(s.length_secs as f64);
+                                        }
+                                        let caps = build_caption_entries(&proxy_fb, &s);
+                                        let sheets = register_storyboard_sheets(&proxy_fb, &s);
+                                        let q_opts = compute_quality_options(&s);
+                                        let a_opts = compute_audio_options(&s);
+                                        caption_urls.set(caps);
+                                        storyboard_sheets.set(sheets);
+                                        quality_options.set(q_opts.clone());
+                                        audio_options.set(a_opts.clone());
+                                        let cur_q = *selected_quality.peek();
+                                        if cur_q != 0
+                                            && !q_opts.is_empty()
+                                            && !q_opts.contains(&cur_q)
+                                        {
+                                            let fallback_q = q_opts
+                                                .iter()
+                                                .copied()
+                                                .find(|&h| h <= cur_q)
+                                                .or_else(|| q_opts.first().copied())
+                                                .unwrap_or(cur_q);
+                                            selected_quality.set(fallback_q);
+                                        }
+                                        let cur_a = selected_audio.peek().clone();
+                                        if let Some(ref lang) = cur_a
+                                            && !a_opts.is_empty()
+                                            && !a_opts.contains(lang)
+                                        {
+                                            selected_audio.set(hls_audio_choice(
+                                                &s,
+                                                None,
+                                                st_s.original_audio,
+                                                &st_s.language,
+                                            ));
+                                        }
+                                        if let Some(a) = player.active.write().as_mut() {
+                                            a.stream = Some(s);
+                                            a.loading = false;
+                                            a.error = None;
+                                        }
+                                        let next_fb = *fallback_gen.peek() + 1;
+                                        fallback_gen.set(next_fb);
+                                        loaded_key.set((epoch, tick, next_fb));
+                                    }
+                                    Err(err) => {
+                                        buffering.set(false);
+                                        let err_text = err.to_string();
+                                        playback_error.set(Some(if err_text.trim().is_empty() {
+                                            msg
+                                        } else {
+                                            err_text
+                                        }));
+                                    }
+                                }
+                            });
+                        } else {
+                            buffering.set(false);
+                            playback_error.set(Some(msg));
+                        }
                     }
                     _ => {}
                 }
@@ -4271,7 +4421,7 @@ pub fn PersistentPlayer() -> Element {
                     }
                 } else if let Some(err) = active_err {
                     div { class: "player-status-overlay",
-                        span { class: "player-status-msg", "{err}" }
+                        span { class: "player-status-msg", {tr_str(&ui_lang, &err)} }
                         div { class: "player-status-actions",
                             button {
                                 class: "btn btn-primary",

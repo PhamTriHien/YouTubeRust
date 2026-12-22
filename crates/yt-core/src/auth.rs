@@ -1248,7 +1248,15 @@ impl YtClient {
         Ok(())
     }
 
-    pub async fn call_web_authed(&self, endpoint: &str, mut body: Value) -> Result<Value> {
+    pub(crate) async fn call_web_authed_with_client(
+        &self,
+        endpoint: &str,
+        mut body: Value,
+        client_name: &str,
+        client_id: &str,
+        client_version: &str,
+        user_agent: &str,
+    ) -> Result<Value> {
         let (auth_gen, web, active_page_id) = {
             let auth = self.inner.auth.read();
             let auth_gen = self.auth_generation();
@@ -1269,6 +1277,11 @@ impl YtClient {
         .ok_or_else(|| YtError::AuthRequired("missing SAPISID cookie".into()))?;
 
         let mut ctx = self.web_context();
+        ctx["client"]["clientName"] = json!(client_name);
+        ctx["client"]["clientVersion"] = json!(client_version);
+        if user_agent != crate::config::BROWSER_UA {
+            ctx["client"]["userAgent"] = json!(user_agent);
+        }
         let on_behalf = active_page_id
             .as_deref()
             .or(web.channel_syncid.as_deref())
@@ -1284,6 +1297,7 @@ impl YtClient {
         let mut req = self
             .http_client()
             .post(&url)
+            .header("User-Agent", user_agent)
             .header("Cookie", cookie)
             .header("Authorization", authorization)
             .header("Origin", YOUTUBE_ORIGIN)
@@ -1291,8 +1305,8 @@ impl YtClient {
             .header("Referer", "https://www.youtube.com/")
             .header("X-Goog-AuthUser", web.session_index.to_string())
             .header("X-Youtube-Bootstrap-Logged-In", "true")
-            .header("X-YouTube-Client-Name", "1")
-            .header("X-YouTube-Client-Version", WEB_CLIENT_VERSION);
+            .header("X-YouTube-Client-Name", client_id)
+            .header("X-YouTube-Client-Version", client_version);
         if let Some(page_id) = on_behalf {
             req = req.header("X-Goog-PageId", page_id);
         }
@@ -1321,6 +1335,18 @@ impl YtClient {
             });
         }
         Ok(serde_json::from_str(&text_body)?)
+    }
+
+    pub async fn call_web_authed(&self, endpoint: &str, body: Value) -> Result<Value> {
+        self.call_web_authed_with_client(
+            endpoint,
+            body,
+            "WEB",
+            "1",
+            WEB_CLIENT_VERSION,
+            crate::config::BROWSER_UA,
+        )
+        .await
     }
 
     pub async fn call_web_prefer_auth(&self, endpoint: &str, body: Value) -> Result<Value> {
@@ -2261,9 +2287,11 @@ impl YtClient {
     }
 
     pub(crate) async fn signature_timestamp(&self) -> Option<u64> {
+        let epoch = self.network_epoch();
         {
             let guard = self.inner.sts_cache.lock().await;
-            if let Some((val, at)) = *guard
+            if let Some((val, at, cached_epoch)) = *guard
+                && cached_epoch == epoch
                 && at.elapsed() < STS_CACHE_TTL
             {
                 return Some(val);
@@ -2306,7 +2334,9 @@ impl YtClient {
                     .ok()
             })
         })?;
-        *self.inner.sts_cache.lock().await = Some((sts, Instant::now()));
+        if self.network_epoch() == epoch {
+            *self.inner.sts_cache.lock().await = Some((sts, Instant::now(), epoch));
+        }
         Some(sts)
     }
 

@@ -15,10 +15,10 @@ use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncSeekExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use url::Url;
-use yt_core::stream_user_agent;
+use yt_core::{StreamHttpClients, stream_user_agent};
 
-const FIRST_CHUNK: u64 = 1 << 20;
-const CHUNK: u64 = 8 << 20;
+const FIRST_CHUNK: u64 = 512 << 10;
+const CHUNK: u64 = 2 << 20;
 const LOCAL_FILE_CHUNK: usize = 64 * 1024;
 const MAX_REGISTRY_ENTRIES: usize = 20_000;
 const KEEP_WINDOW: u64 = 10_000;
@@ -38,14 +38,17 @@ pub enum ProxyError {
 enum StreamEntry {
     Hls {
         url: String,
+        ua: &'static str,
     },
     Pass {
         url: String,
+        ua: &'static str,
     },
     Stream {
         url: String,
         len: Option<u64>,
         mime: String,
+        ua: &'static str,
     },
     Caption {
         url: String,
@@ -64,7 +67,7 @@ struct Registry {
     touch_seq: u64,
     long_lived: HashMap<u64, StreamEntry>,
     hls_by_url: HashMap<String, u64>,
-    pass: HashMap<u64, (String, u64)>,
+    pass: HashMap<u64, (String, &'static str, u64)>,
     pass_by_url: HashMap<String, u64>,
 }
 
@@ -82,18 +85,19 @@ impl Registry {
 
     fn insert(&mut self, entry: StreamEntry) -> u64 {
         match entry {
-            StreamEntry::Pass { url } => {
+            StreamEntry::Pass { url, ua } => {
                 self.touch_seq = self.touch_seq.wrapping_add(1);
                 if let Some(&existing_id) = self.pass_by_url.get(&url)
                     && let Some(slot) = self.pass.get_mut(&existing_id)
                 {
-                    slot.1 = self.touch_seq;
+                    slot.1 = ua;
+                    slot.2 = self.touch_seq;
                     return existing_id;
                 }
                 if self.pass.len() >= MAX_REGISTRY_ENTRIES {
                     let min_keep = self.touch_seq.saturating_sub(KEEP_WINDOW);
                     let pass_by_url = &mut self.pass_by_url;
-                    self.pass.retain(|_, (entry_url, last_used)| {
+                    self.pass.retain(|_, (entry_url, _, last_used)| {
                         if *last_used >= min_keep {
                             true
                         } else {
@@ -106,32 +110,43 @@ impl Registry {
                     let mut oldest: Vec<(u64, u64)> = self
                         .pass
                         .iter()
-                        .map(|(&id, (_, last_used))| (id, *last_used))
+                        .map(|(&id, (_, _, last_used))| (id, *last_used))
                         .collect();
                     oldest.sort_unstable_by_key(|&(_, last_used)| last_used);
                     let remove_count = oldest.len() / 2;
                     for (id, _) in oldest.into_iter().take(remove_count) {
-                        if let Some((entry_url, _)) = self.pass.remove(&id) {
+                        if let Some((entry_url, _, _)) = self.pass.remove(&id) {
                             self.pass_by_url.remove(&entry_url);
                         }
                     }
                 }
                 self.next_id += 1;
                 let id = self.next_id;
-                self.pass.insert(id, (url.clone(), self.touch_seq));
+                self.pass.insert(id, (url.clone(), ua, self.touch_seq));
                 self.pass_by_url.insert(url, id);
                 id
             }
-            StreamEntry::Hls { url } => {
+            StreamEntry::Hls { url, ua } => {
                 if let Some(&existing_id) = self.hls_by_url.get(&url)
-                    && self.long_lived.contains_key(&existing_id)
+                    && let Some(slot) = self.long_lived.get_mut(&existing_id)
                 {
+                    if let StreamEntry::Hls {
+                        ua: existing_ua, ..
+                    } = slot
+                    {
+                        *existing_ua = ua;
+                    }
                     return existing_id;
                 }
                 self.next_id += 1;
                 let id = self.next_id;
-                self.long_lived
-                    .insert(id, StreamEntry::Hls { url: url.clone() });
+                self.long_lived.insert(
+                    id,
+                    StreamEntry::Hls {
+                        url: url.clone(),
+                        ua,
+                    },
+                );
                 self.hls_by_url.insert(url, id);
                 id
             }
@@ -145,20 +160,18 @@ impl Registry {
     }
 
     fn get(&self, id: u64) -> Option<StreamEntry> {
-        self.long_lived
-            .get(&id)
-            .cloned()
-            .or_else(|| {
-                self.pass
-                    .get(&id)
-                    .map(|(url, _)| StreamEntry::Pass { url: url.clone() })
+        self.long_lived.get(&id).cloned().or_else(|| {
+            self.pass.get(&id).map(|(url, ua, _)| StreamEntry::Pass {
+                url: url.clone(),
+                ua,
             })
+        })
     }
 }
 
 pub struct StreamProxy {
     port: u16,
-    http: RwLock<reqwest::Client>,
+    http: RwLock<StreamHttpClients>,
     hls_js_bytes: &'static [u8],
     registry: Mutex<Registry>,
 }
@@ -168,11 +181,18 @@ impl StreamProxy {
         http: reqwest::Client,
         hls_js_bytes: &'static [u8],
     ) -> Result<Arc<Self>, ProxyError> {
+        Self::start_with_clients(StreamHttpClients::single(http), hls_js_bytes).await
+    }
+
+    pub async fn start_with_clients(
+        clients: StreamHttpClients,
+        hls_js_bytes: &'static [u8],
+    ) -> Result<Arc<Self>, ProxyError> {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let port = listener.local_addr()?.port();
         let proxy = Arc::new(Self {
             port,
-            http: RwLock::new(http),
+            http: RwLock::new(clients),
             hls_js_bytes,
             registry: Mutex::new(Registry::new()),
         });
@@ -201,7 +221,11 @@ impl StreamProxy {
     }
 
     pub fn update_http_client(&self, http: reqwest::Client) {
-        *self.http.write() = http;
+        self.update_http_clients(StreamHttpClients::single(http));
+    }
+
+    pub fn update_http_clients(&self, clients: StreamHttpClients) {
+        *self.http.write() = clients;
     }
 
     pub fn clear_remote_entries(&self) {
@@ -236,8 +260,20 @@ impl StreamProxy {
         audio: Option<&str>,
         codec_pref: &str,
     ) -> String {
+        self.register_hls_with_ua(url, max_height, audio, codec_pref, stream_user_agent(url))
+    }
+
+    pub fn register_hls_with_ua(
+        &self,
+        url: &str,
+        max_height: u32,
+        audio: Option<&str>,
+        codec_pref: &str,
+        ua: &'static str,
+    ) -> String {
         let id = self.insert_entry(StreamEntry::Hls {
             url: url.to_string(),
+            ua,
         });
         let mut local = Url::parse(&format!("http://127.0.0.1:{}/h/{id}", self.port))
             .expect("valid loopback proxy URL");
@@ -253,6 +289,16 @@ impl StreamProxy {
     }
 
     pub fn register_stream(&self, url: &str, len: Option<u64>, mime: &str) -> String {
+        self.register_stream_with_ua(url, len, mime, stream_user_agent(url))
+    }
+
+    pub fn register_stream_with_ua(
+        &self,
+        url: &str,
+        len: Option<u64>,
+        mime: &str,
+        ua: &'static str,
+    ) -> String {
         if !url.contains("googlevideo.com") {
             return url.to_string();
         }
@@ -260,6 +306,7 @@ impl StreamProxy {
             url: url.to_string(),
             len,
             mime: mime.to_string(),
+            ua,
         });
         format!("http://127.0.0.1:{}/s/{id}", self.port)
     }
@@ -272,8 +319,13 @@ impl StreamProxy {
     }
 
     pub fn register_pass(&self, url: &str) -> String {
+        self.register_pass_with_ua(url, stream_user_agent(url))
+    }
+
+    pub fn register_pass_with_ua(&self, url: &str, ua: &'static str) -> String {
         let id = self.insert_entry(StreamEntry::Pass {
             url: url.to_string(),
+            ua,
         });
         format!("http://127.0.0.1:{}/p/{id}", self.port)
     }
@@ -296,7 +348,7 @@ impl StreamProxy {
         format!("http://127.0.0.1:{}/offline/{id}/master.m3u8", self.port)
     }
 
-    fn http_client(&self) -> reqwest::Client {
+    fn http_clients(&self) -> StreamHttpClients {
         self.http.read().clone()
     }
 
@@ -315,17 +367,18 @@ impl StreamProxy {
         }
     }
 
-    fn register_sub_playlist(&self, url: &str) -> String {
+    fn register_sub_playlist_with_ua(&self, url: &str, ua: &'static str) -> String {
         let id = self.insert_entry(StreamEntry::Hls {
             url: url.to_string(),
+            ua,
         });
         format!("http://127.0.0.1:{}/h/{id}?max=0", self.port)
     }
 
-    fn rewrite_media_line(&self, line: &str, base_url: Option<&Url>) -> String {
+    fn rewrite_media_line(&self, line: &str, base_url: Option<&Url>, ua: &'static str) -> String {
         rewrite_uri_attr(line, |u| {
             let resolved = resolve_uri(base_url, u);
-            self.register_sub_playlist(&resolved)
+            self.register_sub_playlist_with_ua(&resolved, ua)
         })
         .unwrap_or_else(|| line.to_string())
     }
@@ -337,6 +390,7 @@ impl StreamProxy {
         audio_name: Option<&str>,
         codec_pref: &str,
         base_url: Option<&Url>,
+        ua: &'static str,
     ) -> String {
         let lines: Vec<&str> = text
             .lines()
@@ -449,7 +503,7 @@ impl StreamProxy {
         };
 
         let Some(&(inf, uri)) = chosen else {
-            return self.rewrite_playlist(text, max_height, base_url);
+            return self.rewrite_playlist(text, max_height, base_url, ua);
         };
 
         let mut out = String::new();
@@ -502,7 +556,7 @@ impl StreamProxy {
                 .or_else(|| in_group.first())
                 .copied();
             if let Some(m) = audio {
-                let rewritten = self.rewrite_media_line(m, base_url);
+                let rewritten = self.rewrite_media_line(m, base_url, ua);
                 out.push_str(&force_hls_audio_default(&rewritten));
                 out.push('\n');
             }
@@ -513,19 +567,25 @@ impl StreamProxy {
                 hls_attr(m, "TYPE").as_deref() == Some("SUBTITLES")
                     && hls_attr(m, "GROUP-ID").as_deref() == Some(sub_group.as_str())
             }) {
-                out.push_str(&self.rewrite_media_line(m, base_url));
+                out.push_str(&self.rewrite_media_line(m, base_url, ua));
                 out.push('\n');
             }
         }
 
         out.push_str(inf);
         out.push('\n');
-        out.push_str(&self.register_sub_playlist(&resolve_uri(base_url, uri)));
+        out.push_str(&self.register_sub_playlist_with_ua(&resolve_uri(base_url, uri), ua));
         out.push('\n');
         out
     }
 
-    fn rewrite_playlist(&self, text: &str, max_height: u32, base_url: Option<&Url>) -> String {
+    fn rewrite_playlist(
+        &self,
+        text: &str,
+        max_height: u32,
+        base_url: Option<&Url>,
+        ua: &'static str,
+    ) -> String {
         let lines: Vec<&str> = text.lines().collect();
         let height_of = |l: &str| -> Option<u32> {
             let r = hls_attr(l, "RESOLUTION")?;
@@ -568,9 +628,9 @@ impl StreamProxy {
                 let resolved = resolve_uri(base_url, t);
                 let rewritten = if next_is_playlist {
                     next_is_playlist = false;
-                    self.register_sub_playlist(&resolved)
+                    self.register_sub_playlist_with_ua(&resolved, ua)
                 } else {
-                    self.register_pass(&resolved)
+                    self.register_pass_with_ua(&resolved, ua)
                 };
                 out.push_str(&rewritten);
                 out.push('\n');
@@ -582,9 +642,9 @@ impl StreamProxy {
             if let Some(rewritten) = rewrite_uri_attr(t, |u| {
                 let resolved = resolve_uri(base_url, u);
                 if is_playlist_tag {
-                    self.register_sub_playlist(&resolved)
+                    self.register_sub_playlist_with_ua(&resolved, ua)
                 } else {
-                    self.register_pass(&resolved)
+                    self.register_pass_with_ua(&resolved, ua)
                 }
             }) {
                 out.push_str(&rewritten);
@@ -874,7 +934,7 @@ async fn serve_connection(stream: TcpStream, proxy: Arc<StreamProxy>) -> std::io
         let Ok(id) = id_str.parse::<u64>() else {
             return send_empty(&mut writer, 404, "Not Found").await;
         };
-        let Some(StreamEntry::Hls { url }) = proxy.get_entry(id) else {
+        let Some(StreamEntry::Hls { url, ua }) = proxy.get_entry(id) else {
             return send_empty(&mut writer, 404, "Not Found").await;
         };
         let mut max_height = 0u32;
@@ -896,6 +956,7 @@ async fn serve_connection(stream: TcpStream, proxy: Arc<StreamProxy>) -> std::io
             &mut writer,
             &proxy,
             &url,
+            ua,
             max_height,
             audio.as_deref(),
             &codec_pref,
@@ -908,17 +969,25 @@ async fn serve_connection(stream: TcpStream, proxy: Arc<StreamProxy>) -> std::io
         let Ok(id) = id_str.parse::<u64>() else {
             return send_empty(&mut writer, 404, "Not Found").await;
         };
-        let Some(StreamEntry::Pass { url }) = proxy.get_entry(id) else {
+        let Some(StreamEntry::Pass { url, ua }) = proxy.get_entry(id) else {
             return send_empty(&mut writer, 404, "Not Found").await;
         };
-        return serve_pass(&mut writer, &proxy, &url, raw_range.as_deref(), head_only).await;
+        return serve_pass(
+            &mut writer,
+            &proxy,
+            &url,
+            ua,
+            raw_range.as_deref(),
+            head_only,
+        )
+        .await;
     }
 
     if let Some(id_str) = path.strip_prefix("/s/") {
         let Ok(id) = id_str.parse::<u64>() else {
             return send_empty(&mut writer, 404, "Not Found").await;
         };
-        let Some(StreamEntry::Stream { url, len, mime }) = proxy.get_entry(id) else {
+        let Some(StreamEntry::Stream { url, len, mime, ua }) = proxy.get_entry(id) else {
             return send_empty(&mut writer, 404, "Not Found").await;
         };
         return serve_stream(
@@ -926,6 +995,7 @@ async fn serve_connection(stream: TcpStream, proxy: Arc<StreamProxy>) -> std::io
             &proxy,
             id,
             &url,
+            ua,
             len,
             &mime,
             raw_range.as_deref(),
@@ -996,23 +1066,75 @@ async fn serve_connection(stream: TcpStream, proxy: Arc<StreamProxy>) -> std::io
     send_empty(&mut writer, 404, "Not Found").await
 }
 
-async fn fetch_bytes_with_retries(proxy: &StreamProxy, url: &str) -> Option<(Url, Bytes)> {
+fn is_retryable_status(status: StatusCode) -> bool {
+    matches!(status.as_u16(), 408 | 429 | 500 | 502 | 503 | 504)
+}
+
+async fn send_upstream_get(
+    proxy: &StreamProxy,
+    url: &str,
+    ua: &str,
+    range: Option<&str>,
+) -> Result<reqwest::Response, reqwest::Error> {
+    let clients = proxy.http_clients();
+    let (client, pinned) = clients.client_for_url(url);
+    let send = |c: reqwest::Client| {
+        let mut req = c.get(url).header(USER_AGENT, ua);
+        if let Some(range) = range {
+            req = req.header(RANGE, range);
+        }
+        req.send()
+    };
+    match send(client).await {
+        Err(err) if pinned && err.is_connect() => {
+            tracing::debug!(url, error = %err, "pinned upstream connect failed, retrying default client");
+            send(clients.default_client()).await
+        }
+        res => res,
+    }
+}
+
+async fn send_upstream_error<W: AsyncWriteExt + Unpin>(
+    writer: &mut W,
+    status: Option<StatusCode>,
+) -> std::io::Result<()> {
+    if let Some(s) = status
+        && s.is_client_error()
+    {
+        return send_empty(writer, s.as_u16(), s.canonical_reason().unwrap_or("Error")).await;
+    }
+    send_empty(writer, 502, "Bad Gateway").await
+}
+
+async fn fetch_bytes_with_retries(
+    proxy: &StreamProxy,
+    url: &str,
+    ua: &str,
+) -> Result<(Url, Bytes), Option<StatusCode>> {
+    let mut last_status = None;
     for attempt in 0..=MAX_RETRIES {
-        let http = proxy.http_client();
-        match http.get(url).header(USER_AGENT, stream_user_agent(url)).send().await {
+        match send_upstream_get(proxy, url, ua, None).await {
             Ok(resp) if resp.status().as_u16() < 400 => {
                 let resolved = resp.url().clone();
                 match resp.bytes().await {
-                    Ok(body) => return Some((resolved, body)),
+                    Ok(body) => return Ok((resolved, body)),
                     Err(err) => {
                         tracing::debug!(url, error = %err, attempt, "upstream body read failed");
+                        last_status = None;
                     }
                 }
             }
             Ok(resp) => {
-                tracing::debug!(url, status = %resp.status(), attempt, "upstream fetch failed");
+                let status = resp.status();
+                last_status = Some(status);
+                if !is_retryable_status(status) {
+                    tracing::warn!(url, status = %status, "upstream fetch failed with non-retryable status");
+                    return Err(Some(status));
+                }
+                tracing::debug!(url, status = %status, attempt, "upstream fetch failed");
             }
             Err(err) => {
+                last_status = None;
                 tracing::debug!(url, error = %err, attempt, "upstream request failed");
             }
         }
@@ -1020,29 +1142,33 @@ async fn fetch_bytes_with_retries(proxy: &StreamProxy, url: &str) -> Option<(Url
             tokio::time::sleep(Duration::from_millis(RETRY_BASE_MS * (attempt + 1))).await;
         }
     }
-    None
+    tracing::warn!(url, status = ?last_status, "upstream fetch exhausted retries");
+    Err(last_status)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn serve_playlist<W: AsyncWriteExt + Unpin>(
     writer: &mut W,
     proxy: &StreamProxy,
     url: &str,
+    ua: &'static str,
     max_height: u32,
     audio: Option<&str>,
     codec_pref: &str,
     head_only: bool,
 ) -> std::io::Result<()> {
-    let Some((resolved_url, body_bytes)) = fetch_bytes_with_retries(proxy, url).await else {
-        return send_empty(writer, 502, "Bad Gateway").await;
+    let (resolved_url, body_bytes) = match fetch_bytes_with_retries(proxy, url, ua).await {
+        Ok(res) => res,
+        Err(status) => return send_upstream_error(writer, status).await,
     };
     let text = String::from_utf8_lossy(&body_bytes);
     if !text.trim_start_matches('\u{feff}').trim_start().starts_with("#EXTM3U") {
         return send_empty(writer, 502, "Bad Gateway").await;
     }
     let body = if text.contains("#EXT-X-STREAM-INF") {
-        proxy.rewrite_master(&text, max_height, audio, codec_pref, Some(&resolved_url))
+        proxy.rewrite_master(&text, max_height, audio, codec_pref, Some(&resolved_url), ua)
     } else {
-        proxy.rewrite_playlist(&text, max_height, Some(&resolved_url))
+        proxy.rewrite_playlist(&text, max_height, Some(&resolved_url), ua)
     };
 
     let mut head = String::new();
@@ -1068,8 +1194,9 @@ async fn serve_caption<W: AsyncWriteExt + Unpin>(
     url: &str,
     head_only: bool,
 ) -> std::io::Result<()> {
-    let Some((_, body_bytes)) = fetch_bytes_with_retries(proxy, url).await else {
-        return send_empty(writer, 502, "Bad Gateway").await;
+    let (_, body_bytes) = match fetch_bytes_with_retries(proxy, url, stream_user_agent(url)).await {
+        Ok(res) => res,
+        Err(status) => return send_upstream_error(writer, status).await,
     };
 
     let mut head = String::new();
@@ -1092,17 +1219,14 @@ async fn serve_pass<W: AsyncWriteExt + Unpin>(
     writer: &mut W,
     proxy: &StreamProxy,
     url: &str,
+    ua: &str,
     range_header: Option<&str>,
     head_only: bool,
 ) -> std::io::Result<()> {
     let mut upstream = None;
+    let mut last_status = None;
     for attempt in 0..=MAX_RETRIES {
-        let http = proxy.http_client();
-        let mut req = http.get(url).header(USER_AGENT, stream_user_agent(url));
-        if let Some(range) = range_header {
-            req = req.header(RANGE, range);
-        }
-        match req.send().await {
+        match send_upstream_get(proxy, url, ua, range_header).await {
             Ok(resp)
                 if resp.status().as_u16() < 400
                     || resp.status() == StatusCode::RANGE_NOT_SATISFIABLE =>
@@ -1111,14 +1235,25 @@ async fn serve_pass<W: AsyncWriteExt + Unpin>(
                 break;
             }
             Ok(resp) => {
+                let status = resp.status();
+                last_status = Some(status);
+                if !is_retryable_status(status) {
+                    tracing::warn!(
+                        url,
+                        status = %status,
+                        "pass-through upstream failed with non-retryable status"
+                    );
+                    return send_upstream_error(writer, Some(status)).await;
+                }
                 tracing::debug!(
                     url,
-                    status = %resp.status(),
+                    status = %status,
                     attempt,
                     "pass-through upstream error status"
                 );
             }
             Err(err) => {
+                last_status = None;
                 tracing::debug!(
                     url,
                     error = %err,
@@ -1133,7 +1268,8 @@ async fn serve_pass<W: AsyncWriteExt + Unpin>(
     }
 
     let Some(resp) = upstream else {
-        return send_empty(writer, 502, "Bad Gateway").await;
+        tracing::warn!(url, status = ?last_status, "pass-through upstream exhausted retries");
+        return send_upstream_error(writer, last_status).await;
     };
 
     let status = resp.status();
@@ -1193,33 +1329,53 @@ async fn serve_pass<W: AsyncWriteExt + Unpin>(
     writer.flush().await
 }
 
-async fn probe_content_length(proxy: &StreamProxy, url: &str) -> Option<u64> {
+async fn probe_content_length(
+    proxy: &StreamProxy,
+    url: &str,
+    ua: &str,
+) -> Result<u64, Option<StatusCode>> {
+    let mut last_status = None;
     for attempt in 0..=MAX_RETRIES {
-        let http = proxy.http_client();
-        if let Ok(resp) = http
-            .get(url)
-            .header(USER_AGENT, stream_user_agent(url))
-            .header(RANGE, "bytes=0-0")
-            .send()
-            .await
-        {
-            if let Some(cr) = header_str(resp.headers(), CONTENT_RANGE)
-                && let Some(total) = cr.rsplit('/').next().and_then(|s| s.trim().parse().ok())
-            {
-                return Some(total);
+        match send_upstream_get(proxy, url, ua, Some("bytes=0-0")).await {
+            Ok(resp) => {
+                if let Some(cr) = header_str(resp.headers(), CONTENT_RANGE)
+                    && let Some(total) = cr.rsplit('/').next().and_then(|s| s.trim().parse().ok())
+                {
+                    return Ok(total);
+                }
+                let status = resp.status();
+                if status == StatusCode::OK
+                    && let Some(cl) = header_str(resp.headers(), CONTENT_LENGTH)
+                    && let Ok(total) = cl.parse::<u64>()
+                {
+                    return Ok(total);
+                }
+                if status.as_u16() >= 400 {
+                    last_status = Some(status);
+                    if !is_retryable_status(status) {
+                        tracing::warn!(
+                            url,
+                            status = %status,
+                            "content-length probe failed with non-retryable status"
+                        );
+                        return Err(Some(status));
+                    }
+                    tracing::debug!(url, status = %status, attempt, "content-length probe error status");
+                } else {
+                    last_status = None;
+                }
             }
-            if resp.status() == StatusCode::OK
-                && let Some(cl) = header_str(resp.headers(), CONTENT_LENGTH)
-                && let Ok(total) = cl.parse::<u64>()
-            {
-                return Some(total);
+            Err(err) => {
+                last_status = None;
+                tracing::debug!(url, error = %err, attempt, "content-length probe request failed");
             }
         }
         if attempt < MAX_RETRIES {
             tokio::time::sleep(Duration::from_millis(RETRY_BASE_MS * (attempt + 1))).await;
         }
     }
-    None
+    tracing::warn!(url, status = ?last_status, "content-length probe exhausted retries");
+    Err(last_status)
 }
 
 fn is_safe_single_filename(rel_path: &str) -> bool {
@@ -1392,86 +1548,86 @@ async fn serve_stream<W: AsyncWriteExt + Unpin>(
     proxy: &StreamProxy,
     id: u64,
     url: &str,
-    mut len: Option<u64>,
+    ua: &str,
+    len: Option<u64>,
     mime: &str,
     range_header: Option<&str>,
     head_only: bool,
 ) -> std::io::Result<()> {
-    if len.is_none() {
-        len = probe_content_length(proxy, url).await;
-        if let Some(total) = len {
-            proxy.set_stream_len(id, total);
-        }
-    }
-
-    let Some(total) = len else {
-        return send_empty(writer, 502, "Bad Gateway").await;
+    let total = match len {
+        Some(total) => total,
+        None => match probe_content_length(proxy, url, ua).await {
+            Ok(total) => {
+                proxy.set_stream_len(id, total);
+                total
+            }
+            Err(status) => return send_upstream_error(writer, status).await,
+        },
     };
 
-    let RangeResponse::Body { start, end } =
-        write_ranged_head(writer, total, mime, range_header, head_only).await?
-    else {
-        return Ok(());
+    let parsed_range = range_header.and_then(parse_byte_range);
+    let (start, end) = match resolve_range(parsed_range, total) {
+        ResolvedRange::EmptyFull | ResolvedRange::Unsatisfiable => {
+            let _ = write_ranged_head(writer, total, mime, range_header, head_only).await?;
+            return Ok(());
+        }
+        ResolvedRange::Full(s, e) | ResolvedRange::Partial(s, e) => {
+            if head_only {
+                let _ = write_ranged_head(writer, total, mime, range_header, true).await?;
+                return Ok(());
+            }
+            (s, e)
+        }
     };
 
     let mut pos = start;
     let mut first = true;
+    let mut headers_sent = false;
     let mut stalls = 0usize;
     while pos <= end {
         let size = if first { FIRST_CHUNK } else { CHUNK };
         first = false;
+        let chunk_start = pos;
         let chunk_end = pos.saturating_add(size - 1).min(end);
-        let mut chunk_ok = false;
+        let range_val = format!("bytes={pos}-{chunk_end}");
+        let mut chunk_resp = None;
+        let mut last_status = None;
 
         for attempt in 0..=MAX_RETRIES {
-            let http = proxy.http_client();
-            let resp = http
-                .get(url)
-                .header(USER_AGENT, stream_user_agent(url))
-                .header(RANGE, format!("bytes={pos}-{chunk_end}"))
-                .send()
-                .await;
-            match resp {
+            match send_upstream_get(proxy, url, ua, Some(&range_val)).await {
                 Ok(r)
                     if r.status() == StatusCode::PARTIAL_CONTENT
                         || (r.status() == StatusCode::OK && pos == 0) =>
                 {
-                    let mut stream = r.bytes_stream();
-                    while let Some(item) = stream.next().await {
-                        let bytes: Bytes = match item {
-                            Ok(b) => b,
-                            Err(err) => {
-                                tracing::debug!(pos, error = %err, "ranged chunk stream error");
-                                break;
-                            }
-                        };
-                        if bytes.is_empty() {
-                            continue;
-                        }
-                        let remaining = (end - pos + 1) as usize;
-                        let slice = &bytes[..bytes.len().min(remaining)];
-                        if let Err(err) = writer.write_all(slice).await {
-                            tracing::debug!(pos, error = %err, "ranged client disconnected");
-                            return Ok(());
-                        }
-                        pos += slice.len() as u64;
-                        if pos > end {
-                            break;
-                        }
-                    }
-                    chunk_ok = true;
+                    chunk_resp = Some(r);
                     break;
                 }
                 Ok(r) => {
+                    let status = r.status();
+                    last_status = Some(status);
+                    if !is_retryable_status(status) {
+                        tracing::warn!(
+                            url,
+                            pos,
+                            chunk_end,
+                            status = %status,
+                            "ranged upstream failed with non-retryable status"
+                        );
+                        if !headers_sent {
+                            return send_upstream_error(writer, Some(status)).await;
+                        }
+                        return Ok(());
+                    }
                     tracing::debug!(
                         pos,
                         chunk_end,
-                        status = %r.status(),
+                        status = %status,
                         attempt,
                         "ranged upstream status"
                     );
                 }
                 Err(err) => {
+                    last_status = None;
                     tracing::debug!(
                         pos,
                         chunk_end,
@@ -1486,10 +1642,54 @@ async fn serve_stream<W: AsyncWriteExt + Unpin>(
             }
         }
 
-        if !chunk_ok {
+        let Some(r) = chunk_resp else {
+            tracing::warn!(
+                url,
+                pos,
+                chunk_end,
+                status = ?last_status,
+                "ranged upstream exhausted retries"
+            );
+            if !headers_sent {
+                return send_upstream_error(writer, last_status).await;
+            }
             return Ok(());
+        };
+
+        if !headers_sent {
+            let RangeResponse::Body { .. } =
+                write_ranged_head(writer, total, mime, range_header, false).await?
+            else {
+                return Ok(());
+            };
+            headers_sent = true;
         }
-        if pos <= chunk_end {
+
+        let mut stream = r.bytes_stream();
+        while let Some(item) = stream.next().await {
+            let bytes: Bytes = match item {
+                Ok(b) => b,
+                Err(err) => {
+                    tracing::debug!(pos, error = %err, "ranged chunk stream error");
+                    break;
+                }
+            };
+            if bytes.is_empty() {
+                continue;
+            }
+            let remaining = (end - pos + 1) as usize;
+            let slice = &bytes[..bytes.len().min(remaining)];
+            if let Err(err) = writer.write_all(slice).await {
+                tracing::debug!(pos, error = %err, "ranged client disconnected");
+                return Ok(());
+            }
+            pos += slice.len() as u64;
+            if pos > end {
+                break;
+            }
+        }
+
+        if pos == chunk_start {
             stalls += 1;
             if stalls > MAX_STALLS {
                 tracing::warn!(pos, chunk_end, "ranged stream exceeded stall limit");
@@ -1556,7 +1756,14 @@ video/1080_hdr.m3u8
 video/2160_vp9.m3u8
 ";
 
-        let rewritten = proxy.rewrite_master(master, 1080, Some("Spanish"), "vp9", Some(&base));
+        let rewritten = proxy.rewrite_master(
+            master,
+            1080,
+            Some("Spanish"),
+            "vp9",
+            Some(&base),
+            stream_user_agent(base.as_str()),
+        );
         let stream_inf_lines: Vec<&str> = rewritten
             .lines()
             .filter(|l| l.starts_with("#EXT-X-STREAM-INF"))
@@ -1599,7 +1806,7 @@ video/2160_vp9.m3u8
             .parse()
             .unwrap();
         match proxy.get_entry(var_id) {
-            Some(StreamEntry::Hls { url }) => assert_eq!(
+            Some(StreamEntry::Hls { url, .. }) => assert_eq!(
                 url,
                 "https://manifest.googlevideo.com/api/manifest/hls_playlist/video/1080_vp9.m3u8"
             ),
@@ -1621,7 +1828,14 @@ video/1080_h264.m3u8
 video/2160_hevc.m3u8
 ";
 
-        let rewritten = proxy.rewrite_master(master, 0, None, "vp9", Some(&base));
+        let rewritten = proxy.rewrite_master(
+            master,
+            0,
+            None,
+            "vp9",
+            Some(&base),
+            stream_user_agent(base.as_str()),
+        );
         let stream_inf = rewritten
             .lines()
             .find(|l| l.starts_with("#EXT-X-STREAM-INF"))
@@ -1638,7 +1852,14 @@ video/1080_vp9.m3u8
 #EXT-X-STREAM-INF:BANDWIDTH=18000000,CODECS=\"hev1.1.6.L153.90,mp4a.40.2\",RESOLUTION=3840x2160
 video/2160_hevc.m3u8
 ";
-        let rewritten_vp9 = proxy.rewrite_master(master_with_vp9, 2160, None, "vp9", Some(&base));
+        let rewritten_vp9 = proxy.rewrite_master(
+            master_with_vp9,
+            2160,
+            None,
+            "vp9",
+            Some(&base),
+            stream_user_agent(base.as_str()),
+        );
         let stream_inf_vp9 = rewritten_vp9
             .lines()
             .find(|l| l.starts_with("#EXT-X-STREAM-INF"))
@@ -1665,7 +1886,12 @@ https://cdn.example.com/abs/seg2.m4s
 #EXT-X-ENDLIST
 ";
 
-        let rewritten = proxy.rewrite_playlist(playlist, 0, Some(&base));
+        let rewritten = proxy.rewrite_playlist(
+            playlist,
+            0,
+            Some(&base),
+            stream_user_agent(base.as_str()),
+        );
         let prefix = format!("{}/p/", proxy.base_url());
 
         let map_line = rewritten
@@ -1677,7 +1903,7 @@ https://cdn.example.com/abs/seg2.m4s
         let map_uri = hls_attr(map_line, "URI").unwrap();
         let map_id: u64 = map_uri.strip_prefix(&prefix).unwrap().parse().unwrap();
         match proxy.get_entry(map_id) {
-            Some(StreamEntry::Pass { url }) => {
+            Some(StreamEntry::Pass { url, .. }) => {
                 assert_eq!(url, "https://cdn.example.com/hls/variant/init.mp4")
             }
             _ => panic!("expected Pass entry for init map"),
@@ -1699,7 +1925,7 @@ https://cdn.example.com/abs/seg2.m4s
 
         let seg1_id: u64 = segments[0].strip_prefix(&prefix).unwrap().parse().unwrap();
         match proxy.get_entry(seg1_id) {
-            Some(StreamEntry::Pass { url }) => {
+            Some(StreamEntry::Pass { url, .. }) => {
                 assert_eq!(url, "https://cdn.example.com/hls/variant/seg1.m4s")
             }
             _ => panic!("expected Pass entry for seg1"),
@@ -2078,15 +2304,28 @@ v30.m3u8
 #EXT-X-STREAM-INF:BANDWIDTH=2900000,CODECS=\"avc1.64002a\",RESOLUTION=1920x1080,FRAME-RATE=59.94,AUDIO=\"ag\"
 v60.m3u8
 ";
-        let rewritten = proxy.rewrite_master(master, 1080, Some("Spanish"), "vp9", Some(&base));
+        let rewritten = proxy.rewrite_master(
+            master,
+            1080,
+            Some("Spanish"),
+            "vp9",
+            Some(&base),
+            stream_user_agent(base.as_str()),
+        );
         let stream_inf = rewritten
             .lines()
             .find(|l| l.starts_with("#EXT-X-STREAM-INF"))
             .unwrap();
         assert!(stream_inf.contains("FRAME-RATE=59.94"), "{stream_inf}");
 
-        let rewritten_by_code =
-            proxy.rewrite_master(master, 1080, Some("es-MX"), "vp9", Some(&base));
+        let rewritten_by_code = proxy.rewrite_master(
+            master,
+            1080,
+            Some("es-MX"),
+            "vp9",
+            Some(&base),
+            stream_user_agent(base.as_str()),
+        );
         let audio_line = rewritten_by_code
             .lines()
             .find(|l| l.starts_with("#EXT-X-MEDIA"))
@@ -2129,8 +2368,8 @@ https://cdn.example.com/seg/102.ts
 https://cdn.example.com/seg/103.ts
 ";
 
-        let r1 = proxy.rewrite_playlist(playlist_1, 0, Some(&base));
-        let r2 = proxy.rewrite_playlist(playlist_2, 0, Some(&base));
+        let r1 = proxy.rewrite_playlist(playlist_1, 0, Some(&base), stream_user_agent(base.as_str()));
+        let r2 = proxy.rewrite_playlist(playlist_2, 0, Some(&base), stream_user_agent(base.as_str()));
 
         let map1 = hls_attr(
             r1.lines().find(|l| l.starts_with("#EXT-X-MAP:")).unwrap(),
@@ -2175,7 +2414,7 @@ https://cdn.example.com/seg/103.ts
 
         assert_eq!(proxy.register_pass(init_url), initial_proxy_url);
         match proxy.get_entry(initial_id) {
-            Some(StreamEntry::Pass { url }) => assert_eq!(url, init_url),
+            Some(StreamEntry::Pass { url, .. }) => assert_eq!(url, init_url),
             _ => panic!("expected touched init entry to remain active"),
         }
 
@@ -2273,5 +2512,194 @@ https://cdn.example.com/seg/103.ts
         assert!(reg.hls_by_url.is_empty());
         assert!(reg.pass.is_empty());
         assert!(reg.pass_by_url.is_empty());
+    }
+
+    async fn read_http_request_head(sock: &mut TcpStream) -> (String, Option<String>) {
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 1024];
+        while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+            let n = sock.read(&mut chunk).await.unwrap();
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&chunk[..n]);
+        }
+        let head = String::from_utf8_lossy(&buf);
+        let path = head
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .unwrap_or("")
+            .to_string();
+        let ua = head.lines().find_map(|l| {
+            let (name, val) = l.split_once(':')?;
+            name.trim()
+                .eq_ignore_ascii_case("user-agent")
+                .then(|| val.trim().to_string())
+        });
+        (path, ua)
+    }
+
+    #[tokio::test]
+    async fn visionos_ua_propagates_to_sub_playlists_and_segments_without_c_param() {
+        let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_port = upstream.local_addr().unwrap().port();
+        let recorded = Arc::new(Mutex::new(Vec::<(String, Option<String>)>::new()));
+        let recorded_srv = Arc::clone(&recorded);
+        let server_task = tokio::spawn(async move {
+            for _ in 0..3 {
+                let (mut sock, _) = upstream.accept().await.unwrap();
+                let (path, ua) = read_http_request_head(&mut sock).await;
+                recorded_srv.lock().push((path.clone(), ua));
+                let (content_type, body): (&str, &[u8]) = match path.as_str() {
+                    "/master.m3u8" => (
+                        "application/vnd.apple.mpegurl",
+                        b"#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=2000000,CODECS=\"avc1.640028\",RESOLUTION=1920x1080\nsub/video.m3u8\n",
+                    ),
+                    "/sub/video.m3u8" => (
+                        "application/vnd.apple.mpegurl",
+                        b"#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXTINF:4.0,\nseg0.m4s\n#EXT-X-ENDLIST\n",
+                    ),
+                    "/sub/seg0.m4s" => ("video/mp4", b"segment-bytes"),
+                    _ => ("text/plain", b"not found"),
+                };
+                let status = if matches!(
+                    path.as_str(),
+                    "/master.m3u8" | "/sub/video.m3u8" | "/sub/seg0.m4s"
+                ) {
+                    "200 OK"
+                } else {
+                    "404 Not Found"
+                };
+                let resp_head = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                sock.write_all(resp_head.as_bytes()).await.unwrap();
+                sock.write_all(body).await.unwrap();
+                sock.flush().await.unwrap();
+            }
+        });
+
+        let vision_ua = yt_core::StreamSource::VisionOs.user_agent();
+        let proxy = StreamProxy::start(reqwest::Client::new(), b"")
+            .await
+            .unwrap();
+        let master_url = proxy.register_hls_with_ua(
+            &format!("http://127.0.0.1:{upstream_port}/master.m3u8"),
+            1080,
+            None,
+            "vp9",
+            vision_ua,
+        );
+
+        let http = reqwest::Client::new();
+        let master_body = http.get(&master_url).send().await.unwrap().text().await.unwrap();
+        let variant_url = master_body
+            .lines()
+            .find(|l| !l.trim().is_empty() && !l.starts_with('#'))
+            .unwrap()
+            .trim()
+            .to_string();
+        assert!(variant_url.starts_with(&format!("{}/h/", proxy.base_url())));
+
+        let variant_body = http.get(&variant_url).send().await.unwrap().text().await.unwrap();
+        let seg_url = variant_body
+            .lines()
+            .find(|l| !l.trim().is_empty() && !l.starts_with('#'))
+            .unwrap()
+            .trim()
+            .to_string();
+        assert!(seg_url.starts_with(&format!("{}/p/", proxy.base_url())));
+
+        let seg_bytes = http.get(&seg_url).send().await.unwrap().bytes().await.unwrap();
+        assert_eq!(seg_bytes.as_ref(), b"segment-bytes");
+        server_task.await.unwrap();
+
+        let seen = recorded.lock().clone();
+        assert_eq!(seen.len(), 3);
+        for (path, ua) in seen {
+            assert_eq!(
+                ua.as_deref(),
+                Some(vision_ua),
+                "unexpected User-Agent for {path}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn serve_stream_returns_403_without_sending_206_on_upstream_403() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_port = upstream.local_addr().unwrap().port();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = Arc::clone(&hits);
+        let server_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = upstream.accept().await else {
+                    break;
+                };
+                hits_srv.fetch_add(1, Ordering::SeqCst);
+                let _ = read_http_request_head(&mut sock).await;
+                let resp = "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.flush().await;
+            }
+        });
+
+        let proxy = StreamProxy::start(reqwest::Client::new(), b"")
+            .await
+            .unwrap();
+        let target_url = format!("http://127.0.0.1:{upstream_port}/videoplayback");
+        let id = proxy.insert_entry(StreamEntry::Stream {
+            ua: stream_user_agent(&target_url),
+            url: target_url,
+            len: Some(1024),
+            mime: "video/mp4".to_string(),
+        });
+        let local_url = format!("{}/s/{id}", proxy.base_url());
+
+        let resp = reqwest::Client::new()
+            .get(&local_url)
+            .header(RANGE, "bytes=0-511")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn serve_pass_does_not_retry_403_and_returns_403() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_port = upstream.local_addr().unwrap().port();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = Arc::clone(&hits);
+        let server_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = upstream.accept().await else {
+                    break;
+                };
+                hits_srv.fetch_add(1, Ordering::SeqCst);
+                let _ = read_http_request_head(&mut sock).await;
+                let resp = "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.flush().await;
+            }
+        });
+
+        let proxy = StreamProxy::start(reqwest::Client::new(), b"")
+            .await
+            .unwrap();
+        let pass_url = proxy.register_pass(&format!("http://127.0.0.1:{upstream_port}/seg.m4s"));
+
+        let resp = reqwest::Client::new().get(&pass_url).send().await.unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        server_task.abort();
     }
 }

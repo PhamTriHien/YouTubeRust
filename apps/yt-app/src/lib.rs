@@ -171,6 +171,10 @@ pub fn run() {
     let settings = store.settings_snapshot();
     let cfg = settings_to_client_config(&settings);
     let yt = YtClient::new(cfg).expect("initialize YouTube client");
+    #[cfg(target_os = "android")]
+    if let Err(err) = yt.set_system_proxy(android::default_system_proxy()) {
+        tracing::warn!(error = %err, "failed to set Android system proxy");
+    }
     let initial_vault = store.accounts_vault_load();
     if let Some(active) = initial_vault
         .active_id
@@ -190,7 +194,10 @@ pub fn run() {
         yt_store::UploadManager::new(Arc::clone(&store), yt.clone())
     };
     let proxy = rt
-        .block_on(StreamProxy::start(yt.http_client(), HLS_MIN_JS))
+        .block_on(StreamProxy::start_with_clients(
+            yt.stream_http_clients(),
+            HLS_MIN_JS,
+        ))
         .expect("start local stream proxy");
 
     let initial_theme = settings.theme.clone();
@@ -209,6 +216,23 @@ pub fn run() {
         uploads,
         rt,
     };
+
+    #[cfg(target_os = "android")]
+    {
+        let mut net_rx = android::take_network_change_receiver();
+        let net_ctx = app_ctx.clone();
+        app_ctx.rt.spawn(async move {
+            while let Some(mut latest) = net_rx.recv().await {
+                tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+                while let Ok(next) = net_rx.try_recv() {
+                    latest = next;
+                }
+                let trimmed = latest.trim();
+                let proxy_opt = (!trimmed.is_empty()).then(|| trimmed.to_string());
+                net_ctx.reset_network_state(Some(proxy_opt));
+            }
+        });
+    }
 
     #[cfg(feature = "desktop")]
     {

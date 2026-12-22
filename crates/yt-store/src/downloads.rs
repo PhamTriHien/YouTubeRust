@@ -1046,7 +1046,7 @@ impl DownloadManager {
             &req.video.title
         };
         let stem = sanitize_stem(title, &req.video.id, &tag);
-        let http = self.yt.http_client();
+        let http = self.yt.stream_http_clients().default_client();
         let duration_secs = (info.length_secs > 0)
             .then_some(info.length_secs)
             .or_else(|| req.video.duration_secs.filter(|&d| d > 0));
@@ -4349,7 +4349,7 @@ https://cdn.example.com/a1.m4s
         let dir = TempDir::new("dl_http_resume");
         let store = Store::open(dir.path().to_path_buf()).unwrap();
         let yt = YtClient::new(Default::default()).unwrap();
-        let http = yt.http_client();
+        let http = yt.stream_http_clients().default_client();
         let mgr = DownloadManager::new(Arc::clone(&store), yt);
         let cancel = Arc::new(AtomicBool::new(false));
 
@@ -4702,7 +4702,7 @@ media.mp4
         });
 
         let yt = YtClient::new(Default::default()).unwrap();
-        let http = yt.http_client();
+        let http = yt.stream_http_clients().default_client();
         let cancel = AtomicBool::new(false);
         let url = format!("http://{addr}/media.mp4");
         let slice = fetch_bytes_with_retries(&http, &url, Some((10, 14)), &cancel)
@@ -4888,7 +4888,7 @@ media.mp4
         let dl_dir = store.downloads_dir();
         std::fs::create_dir_all(&dl_dir).unwrap();
         let yt = YtClient::new(Default::default()).unwrap();
-        let http = yt.http_client();
+        let http = yt.stream_http_clients().default_client();
         let mgr = DownloadManager::new(Arc::clone(&store), yt);
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -5126,7 +5126,7 @@ vp9_720.m3u8
         let dir = TempDir::new("dl_stalls_reset");
         let store = Store::open(dir.path().to_path_buf()).unwrap();
         let yt = YtClient::new(Default::default()).unwrap();
-        let http = yt.http_client();
+        let http = yt.stream_http_clients().default_client();
         let mgr = DownloadManager::new(Arc::clone(&store), yt);
         let cancel = Arc::new(AtomicBool::new(false));
 
