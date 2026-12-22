@@ -74,7 +74,7 @@ jobs:
 
   check-ios:
     name: iOS ARM64 Clippy
-    runs-on: macos-15
+    runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable

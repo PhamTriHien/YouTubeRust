@@ -201,7 +201,7 @@ jobs:
   build-macos:
     name: Build macOS (${{ matrix.arch }})
     needs: prepare
-    runs-on: macos-15
+    runs-on: macos-15-intel
     strategy:
       fail-fast: false
       matrix:
@@ -433,7 +433,7 @@ jobs:
   build-ios:
     name: Build iOS (ARM64 IPA)
     needs: prepare
-    runs-on: macos-15
+    runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable

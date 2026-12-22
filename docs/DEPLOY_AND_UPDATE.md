@@ -43,7 +43,7 @@ All four files below must advance together in the same release commit before cre
    - Packages both:
      - `YouTubeRust-${RELEASE_TAG}-linux-x86_64.tar.gz` (`youtuberust`, `youtuberust.desktop`, `youtuberust.png`, `LICENSE`)
      - `YouTubeRust-${RELEASE_TAG}-linux-x86_64.deb` (package `youtuberust`, arch `amd64`, installs binary to `/usr/bin/youtuberust`, depends on `libwebkit2gtk-4.1-0`, `libgtk-3-0`, `libayatana-appindicator3-1`).
-4. **`build-macos` (`macos-15`, matrix `arm64` & `x86_64`)**
+4. **`build-macos` (`macos-15-intel`, matrix `arm64` & `x86_64`)**
    - Targets `aarch64-apple-darwin` and `x86_64-apple-darwin` with `MACOSX_DEPLOYMENT_TARGET=11.0`.
    - Builds `cargo build --release --bin yt-app -p yt-app --target <target>`, assembles `YouTubeRust.app` (`CFBundleIdentifier: dev.youtuberust.app`), generates `AppIcon.icns`, and signs with Developer ID (`MACOS_CERT_P12_BASE64`, `MACOS_SIGN_IDENTITY`, `MACOS_CERT_PASSWORD`) or ad-hoc (`codesign --force --deep --sign -`).
    - Builds `YouTubeRust-${RELEASE_TAG}-macos-${MACOS_ARCH}.dmg` (`hdiutil create ... -format UDZO`), then optionally notarizes (`xcrun notarytool submit --wait`) and staples (`xcrun stapler staple`) when Apple credentials are configured.
@@ -52,7 +52,7 @@ All four files below must advance together in the same release commit before cre
    - Builds `cargo build --release --lib --target aarch64-linux-android --no-default-features --features mobile -p yt-app` and copies `libyt_app.so` into `android/app/src/main/jniLibs/arm64-v8a/libyt_app.so`.
    - Decodes `ANDROID_KEYSTORE_BASE64` (required) and runs `gradle -p android assembleRelease --no-daemon`, enabling v1/v2/v3 APK signing.
    - Verifies the signed output with `apksigner verify --verbose` and uploads `YouTubeRust-${RELEASE_TAG}-android-arm64.apk`.
-6. **`build-ios` (`macos-15`)**
+6. **`build-ios` (`macos-15-intel`)**
    - Targets `aarch64-apple-ios` with `IPHONEOS_DEPLOYMENT_TARGET=15.0` and builds `cargo build --release --bin yt-app --target aarch64-apple-ios --no-default-features --features mobile -p yt-app`.
    - Assembles `Payload/YouTubeRust.app` (`CFBundleIdentifier: dev.youtuberust.app`), signs with `IOS_CERT_P12_BASE64` + `IOS_SIGN_IDENTITY` + `IOS_PROVISIONING_PROFILE_BASE64` (or ad-hoc `codesign --force --sign -`), packages `YouTubeRust-${RELEASE_TAG}-ios-arm64.ipa`, and validates with `unzip -t`.
 7. **`publish-release` (`ubuntu-latest`)**
