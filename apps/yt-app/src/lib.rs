@@ -215,6 +215,7 @@ pub fn run() {
         downloads,
         uploads,
         rt,
+        network_gen: Arc::new(tokio::sync::watch::channel(0u64).0),
     };
 
     #[cfg(target_os = "android")]
@@ -229,7 +230,7 @@ pub fn run() {
                 }
                 let trimmed = latest.trim();
                 let proxy_opt = (!trimmed.is_empty()).then(|| trimmed.to_string());
-                net_ctx.reset_network_state(Some(proxy_opt));
+                net_ctx.refresh_network_on_change(Some(proxy_opt));
             }
         });
     }

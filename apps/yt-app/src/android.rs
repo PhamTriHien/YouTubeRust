@@ -18,6 +18,7 @@ unsafe extern "C" {
 
 static PANIC_HOOK_ONCE: Once = Once::new();
 static CAN_HANDLE_BACK: AtomicBool = AtomicBool::new(false);
+static APP_BACKGROUNDED: AtomicBool = AtomicBool::new(false);
 static BACK_TX: Mutex<Option<mpsc::UnboundedSender<()>>> = Mutex::new(None);
 static GOOGLE_LOGIN_TX: Mutex<Option<oneshot::Sender<Result<String, String>>>> = Mutex::new(None);
 static MEDIA_PICK_TX: Mutex<Option<oneshot::Sender<Result<PickedMediaFile, String>>>> =
@@ -25,6 +26,7 @@ static MEDIA_PICK_TX: Mutex<Option<oneshot::Sender<Result<PickedMediaFile, Strin
 static PIP_TX: OnceLock<Mutex<Option<mpsc::UnboundedSender<bool>>>> = OnceLock::new();
 static MEDIA_ACTION_TX: OnceLock<Mutex<Option<mpsc::UnboundedSender<String>>>> = OnceLock::new();
 static NETWORK_CHANGE_TX: OnceLock<Mutex<Option<mpsc::UnboundedSender<String>>>> = OnceLock::new();
+static BACKGROUND_TX: OnceLock<Mutex<Option<mpsc::UnboundedSender<bool>>>> = OnceLock::new();
 
 #[derive(Clone, Debug, serde::Deserialize)]
 pub struct PickedMediaFile {
@@ -62,7 +64,7 @@ where
     let vm = unsafe { JavaVM::from_raw(vm_ptr.cast()) }.ok()?;
     let mut env = vm.attach_current_thread().ok()?;
     let activity = ManuallyDrop::new(unsafe { JObject::from_raw(act_ptr.cast()) });
-    match f(&mut env, &activity) {
+    match env.with_local_frame(16, |env| f(env, &activity)) {
         Ok(res) => Some(res),
         Err(err) => {
             let _ = env.exception_clear();
@@ -156,14 +158,18 @@ pub fn enter_pip() {
     });
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn update_playback_service(
     has_active: bool,
     playing: bool,
+    keep_alive: bool,
+    audio_only: bool,
     title: &str,
     author: &str,
     thumb_url: &str,
     duration_ms: i64,
     position_ms: i64,
+    playback_speed: f32,
 ) {
     with_activity(|env, activity| {
         let jtitle = env.new_string(title)?;
@@ -172,19 +178,34 @@ pub fn update_playback_service(
         env.call_method(
             activity,
             "updatePlaybackService",
-            "(ZZLjava/lang/String;Ljava/lang/String;Ljava/lang/String;JJ)V",
+            "(ZZZZLjava/lang/String;Ljava/lang/String;Ljava/lang/String;JJF)V",
             &[
                 JValue::Bool(u8::from(has_active)),
                 JValue::Bool(u8::from(playing)),
+                JValue::Bool(u8::from(keep_alive)),
+                JValue::Bool(u8::from(audio_only)),
                 JValue::Object(&jtitle),
                 JValue::Object(&jauthor),
                 JValue::Object(&jthumb),
                 JValue::Long(duration_ms),
                 JValue::Long(position_ms),
+                JValue::Float(playback_speed),
             ],
         )?;
         Ok(())
     });
+}
+
+pub fn is_app_backgrounded() -> bool {
+    APP_BACKGROUNDED.load(Ordering::SeqCst)
+}
+
+pub fn take_background_receiver() -> mpsc::UnboundedReceiver<bool> {
+    let (tx, rx) = mpsc::unbounded_channel();
+    if let Ok(mut guard) = BACKGROUND_TX.get_or_init(|| Mutex::new(None)).lock() {
+        *guard = Some(tx);
+    }
+    rx
 }
 
 pub fn take_pip_receiver() -> mpsc::UnboundedReceiver<bool> {
@@ -452,5 +473,21 @@ pub extern "system" fn Java_dev_dioxus_main_MainActivity_onNetworkChanged(
         && let Some(tx) = guard.as_ref()
     {
         let _ = tx.send(proxy_str);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_dioxus_main_MainActivity_onAppBackgroundChanged(
+    _env: JNIEnv<'_>,
+    _obj: JObject<'_>,
+    backgrounded: jboolean,
+) {
+    let is_bg = backgrounded != JNI_FALSE;
+    APP_BACKGROUNDED.store(is_bg, Ordering::SeqCst);
+    if let Some(lock) = BACKGROUND_TX.get()
+        && let Ok(guard) = lock.lock()
+        && let Some(tx) = guard.as_ref()
+    {
+        let _ = tx.send(is_bg);
     }
 }

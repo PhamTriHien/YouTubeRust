@@ -9,6 +9,7 @@ package dev.dioxus.main
 import android.annotation.SuppressLint
 import android.content.Context
 import android.content.res.Configuration
+import android.os.Build
 import android.webkit.*
 import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
@@ -18,6 +19,7 @@ import kotlin.math.roundToInt
 @SuppressLint("RestrictedApi")
 class RustWebView(context: Context, val initScripts: Array<String>, val id: String): WebView(context) {
     val isDocumentStartScriptEnabled: Boolean
+    private var realWindowVisibility: Int = android.view.View.VISIBLE
 
     init {
         settings.javaScriptEnabled = true
@@ -109,11 +111,26 @@ class RustWebView(context: Context, val initScripts: Array<String>, val id: Stri
     }
 
     override fun onWindowVisibilityChanged(visibility: Int) {
-        if (visibility != android.view.View.VISIBLE && MainActivity.isMediaPlaying) {
+        realWindowVisibility = visibility
+        if (visibility != android.view.View.VISIBLE && MainActivity.keepBackgroundAlive) {
             super.onWindowVisibilityChanged(android.view.View.VISIBLE)
             return
         }
         super.onWindowVisibilityChanged(visibility)
+    }
+
+    fun syncBackgroundVisibility(keepAlive: Boolean) {
+        if (realWindowVisibility != android.view.View.VISIBLE) {
+            super.onWindowVisibilityChanged(
+                if (keepAlive) android.view.View.VISIBLE else realWindowVisibility
+            )
+        }
+    }
+
+    fun setPlaybackRendererPinned(pinned: Boolean) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, !pinned)
+        }
     }
 
     private external fun shouldOverride(url: String): Boolean

@@ -11,11 +11,22 @@ import android.graphics.Bitmap
 import android.os.Handler
 import android.os.Looper
 import androidx.webkit.WebViewAssetLoader
+import java.util.Collections
+import java.util.LinkedHashMap
 
 class RustWebViewClient(context: Context): WebViewClient() {
-    private val interceptedState = mutableMapOf<String, Boolean>()
+    private val interceptedState: MutableMap<String, Boolean> = Collections.synchronizedMap(
+        object : LinkedHashMap<String, Boolean>(64, 0.75f, true) {
+            override fun removeEldestEntry(
+                eldest: MutableMap.MutableEntry<String, Boolean>?
+            ): Boolean = size > 128
+        }
+    )
+    @Volatile
     var currentUrl: String = "about:blank"
+    @Volatile
     private var lastInterceptedUrl: Uri? = null
+    @Volatile
     private var pendingUrlRedirect: String? = null
 
     private val assetLoader = WebViewAssetLoader.Builder()
@@ -27,21 +38,25 @@ class RustWebViewClient(context: Context): WebViewClient() {
         view: WebView,
         request: WebResourceRequest
     ): WebResourceResponse? {
-        pendingUrlRedirect?.let {
-            Handler(Looper.getMainLooper()).post {
-              view.loadUrl(it)
-            }
+        pendingUrlRedirect?.let { redirectUrl ->
             pendingUrlRedirect = null
+            Handler(Looper.getMainLooper()).post {
+                view.loadUrl(redirectUrl)
+            }
             return null
         }
 
-        lastInterceptedUrl = request.url
+        if (request.isForMainFrame) {
+            lastInterceptedUrl = request.url
+        }
         return if (withAssetLoader()) {
             assetLoader.shouldInterceptRequest(request.url)
         } else {
             val rustWebview = view as RustWebView
             val response = handleRequest(rustWebview.id, request, rustWebview.isDocumentStartScriptEnabled)
-            interceptedState[request.url.toString()] = response != null
+            if (request.isForMainFrame) {
+                interceptedState[request.url.toString()] = response != null
+            }
             return response
         }
     }
@@ -80,6 +95,15 @@ class RustWebViewClient(context: Context): WebViewClient() {
         } else {
             super.onReceivedError(view, request, error)
         }
+    }
+
+    override fun onRenderProcessGone(view: WebView, detail: RenderProcessGoneDetail): Boolean {
+        android.util.Log.e(
+            "YouTubeRust",
+            "WebView renderer process gone (didCrash=${detail.didCrash()}, priority=${detail.rendererPriorityAtExit()})"
+        )
+        MediaPlaybackService.stopIfRunning(view.context)
+        return false
     }
 
     companion object {

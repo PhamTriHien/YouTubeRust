@@ -5,9 +5,10 @@ use crate::types::{CaptionTrack, Storyboard, StreamFormat, StreamInfo, StreamSou
 use crate::YtClient;
 use serde_json::{Value, json};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const STREAM_CACHE_TTL: Duration = Duration::from_secs(4 * 3600);
+const STREAM_EXPIRE_MARGIN_SECS: u64 = 300;
 const VISITOR_CACHE_TTL: Duration = Duration::from_secs(6 * 3600);
 
 const VISION_VERSION: &str = "1.02";
@@ -98,6 +99,58 @@ struct HlsClientSpec {
     use_cached_visitor: bool,
 }
 
+fn current_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+pub(crate) fn extract_url_expire(raw_url: &str) -> Option<u64> {
+    let parsed = url::Url::parse(raw_url).ok()?;
+    for (k, v) in parsed.query_pairs() {
+        if k == "expire"
+            && let Ok(ts) = v.trim().parse::<u64>()
+        {
+            return Some(ts);
+        }
+    }
+    let mut segments = parsed.path_segments()?;
+    while let Some(seg) = segments.next() {
+        if seg == "expire"
+            && let Some(val) = segments.next()
+            && let Ok(ts) = val.trim().parse::<u64>()
+        {
+            return Some(ts);
+        }
+    }
+    None
+}
+
+fn stream_is_expired(info: &StreamInfo, now_unix: u64) -> bool {
+    let mut earliest: Option<u64> = None;
+    let mut consider = |raw_url: &str| {
+        if raw_url.is_empty() {
+            return;
+        }
+        if let Some(exp) = extract_url_expire(raw_url) {
+            earliest = Some(earliest.map_or(exp, |cur| cur.min(exp)));
+        }
+    };
+    if let Some(hls) = info.hls_url.as_deref() {
+        consider(hls);
+    }
+    for fmt in info
+        .audio
+        .iter()
+        .chain(info.video.iter())
+        .chain(info.muxed.iter())
+    {
+        consider(&fmt.url);
+    }
+    earliest.is_some_and(|exp| exp <= now_unix.saturating_add(STREAM_EXPIRE_MARGIN_SECS))
+}
+
 impl YtClient {
     pub fn invalidate_stream(&self, video_id: &str) {
         self.inner.stream_cache.lock().remove(video_id);
@@ -108,10 +161,13 @@ impl YtClient {
     }
 
     fn cache_get_stream(&self, video_id: &str) -> Option<StreamInfo> {
+        let now_unix = current_unix_secs();
         let cache = self.inner.stream_cache.lock();
         cache
             .get(video_id)
-            .filter(|(_, ts)| ts.elapsed() < STREAM_CACHE_TTL)
+            .filter(|(info, ts)| {
+                ts.elapsed() < STREAM_CACHE_TTL && !stream_is_expired(info, now_unix)
+            })
             .map(|(info, _)| info.clone())
     }
 
@@ -119,8 +175,11 @@ impl YtClient {
         if info.is_live {
             return;
         }
+        let now_unix = current_unix_secs();
         let mut cache = self.inner.stream_cache.lock();
-        cache.retain(|_, (_, ts)| ts.elapsed() < STREAM_CACHE_TTL);
+        cache.retain(|_, (cached, ts)| {
+            ts.elapsed() < STREAM_CACHE_TTL && !stream_is_expired(cached, now_unix)
+        });
         cache.insert(video_id.to_string(), (info.clone(), Instant::now()));
     }
 
@@ -2119,5 +2178,82 @@ v60.m3u8
             "unexpected err: {err:?}"
         );
         server.await.unwrap();
+    }
+
+    #[test]
+    fn extract_url_expire_parses_query_path_and_missing() {
+        assert_eq!(
+            extract_url_expire("https://r1.googlevideo.com/videoplayback?expire=1700000500&itag=18"),
+            Some(1700000500)
+        );
+        assert_eq!(
+            extract_url_expire(
+                "https://manifest.googlevideo.com/api/manifest/hls_playlist/expire/1700000900/id/abc/playlist/index.m3u8"
+            ),
+            Some(1700000900)
+        );
+        assert_eq!(
+            extract_url_expire("https://r1.googlevideo.com/videoplayback?itag=18"),
+            None
+        );
+        assert_eq!(
+            extract_url_expire("https://r1.googlevideo.com/videoplayback?expire=invalid"),
+            None
+        );
+    }
+
+    #[test]
+    fn stream_is_expired_respects_margin_and_earliest_url() {
+        let now = 1_700_000_000;
+        let fmt = |url: &str| StreamFormat {
+            url: url.to_string(),
+            ..Default::default()
+        };
+
+        let no_expire = StreamInfo {
+            hls_url: Some("https://manifest.googlevideo.com/master.m3u8".into()),
+            audio: vec![fmt("https://r1.googlevideo.com/videoplayback?itag=140")],
+            ..Default::default()
+        };
+        assert!(!stream_is_expired(&no_expire, now));
+
+        let valid = StreamInfo {
+            hls_url: Some(format!(
+                "https://manifest.googlevideo.com/api/manifest/expire/{}/master.m3u8",
+                now + 301
+            )),
+            video: vec![fmt(&format!(
+                "https://r1.googlevideo.com/videoplayback?expire={}",
+                now + 600
+            ))],
+            ..Default::default()
+        };
+        assert!(!stream_is_expired(&valid, now));
+
+        let within_margin = StreamInfo {
+            hls_url: Some(format!(
+                "https://manifest.googlevideo.com/api/manifest/expire/{}/master.m3u8",
+                now + 300
+            )),
+            video: vec![fmt(&format!(
+                "https://r1.googlevideo.com/videoplayback?expire={}",
+                now + 3600
+            ))],
+            ..Default::default()
+        };
+        assert!(stream_is_expired(&within_margin, now));
+
+        let expired_audio = StreamInfo {
+            audio: vec![fmt(&format!(
+                "https://r1.googlevideo.com/videoplayback?expire={}",
+                now - 10
+            ))],
+            muxed: vec![fmt(&format!(
+                "https://r1.googlevideo.com/videoplayback?expire={}",
+                now + 3600
+            ))],
+            ..Default::default()
+        };
+        assert!(stream_is_expired(&expired_audio, now));
     }
 }

@@ -70,6 +70,7 @@ pub struct AppContext {
     pub downloads: Arc<DownloadManager>,
     pub uploads: Arc<UploadManager>,
     pub rt: Arc<tokio::runtime::Runtime>,
+    pub network_gen: Arc<tokio::sync::watch::Sender<u64>>,
 }
 
 impl AppContext {
@@ -88,8 +89,12 @@ impl AppContext {
         if let Err(err) = self.yt.reset_network_state() {
             tracing::warn!(error = %err, "failed to reset network state");
         }
-        self.proxy.clear_remote_entries();
         self.sync_http_clients();
+    }
+
+    pub fn refresh_network_on_change(&self, system_proxy_override: Option<Option<String>>) {
+        self.reset_network_state(system_proxy_override);
+        self.network_gen.send_modify(|v| *v = v.wrapping_add(1));
     }
 
     pub fn apply_settings(&self, f: impl FnOnce(&mut Settings)) -> Settings {

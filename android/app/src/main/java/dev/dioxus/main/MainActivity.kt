@@ -30,6 +30,7 @@ import android.view.Gravity
 import android.view.KeyEvent
 import android.view.ViewGroup
 import android.webkit.CookieManager
+import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebResourceRequest
 import android.webkit.WebSettings
 import android.webkit.WebStorage
@@ -135,7 +136,6 @@ class MainActivity : WryActivity() {
                     }
 
                     override fun onLost(network: Network) {
-                        notifyNetworkChange(cm, network, true)
                     }
                 }
                 cm.registerDefaultNetworkCallback(callback)
@@ -175,9 +175,15 @@ class MainActivity : WryActivity() {
         cookieManager.setAcceptThirdPartyCookies(webView, true)
     }
 
+    override fun onStart() {
+        super.onStart()
+        isActivityInForeground = true
+        notifyBackgroundChanged(false)
+    }
+
     override fun onPause() {
         super.onPause()
-        if (isMediaPlaying && !isInPictureInPictureMode) {
+        if (keepBackgroundAlive) {
             activeWebView?.onResume()
             activeWebView?.resumeTimers()
         }
@@ -185,7 +191,9 @@ class MainActivity : WryActivity() {
 
     override fun onStop() {
         super.onStop()
-        if (isMediaPlaying && !isInPictureInPictureMode) {
+        isActivityInForeground = false
+        notifyBackgroundChanged(!isInPictureInPictureMode)
+        if (keepBackgroundAlive) {
             activeWebView?.onResume()
             activeWebView?.resumeTimers()
         }
@@ -193,7 +201,11 @@ class MainActivity : WryActivity() {
 
     override fun onUserLeaveHint() {
         super.onUserLeaveHint()
-        if (isMediaPlaying && !isInPictureInPictureMode) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S &&
+            isMediaPlaying &&
+            !isAudioOnly &&
+            !isInPictureInPictureMode
+        ) {
             enterPipMode()
         }
     }
@@ -208,6 +220,12 @@ class MainActivity : WryActivity() {
         newConfig: Configuration
     ) {
         super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
+        notifyBackgroundChanged(!isInPictureInPictureMode && !isActivityInForeground)
+        if (!isInPictureInPictureMode && keepBackgroundAlive && !isActivityInForeground) {
+            activeWebView?.onResume()
+            activeWebView?.resumeTimers()
+            activeWebView?.syncBackgroundVisibility(true)
+        }
         try {
             onPipModeChanged(isInPictureInPictureMode)
         } catch (_: UnsatisfiedLinkError) {
@@ -231,6 +249,14 @@ class MainActivity : WryActivity() {
             } catch (_: IllegalArgumentException) {
             }
             pipReceiverRegistered = false
+        }
+        if (instanceRef?.get() === this || isFinishing) {
+            isMediaPlaying = false
+            keepBackgroundAlive = false
+            hasActiveMedia = false
+            isAudioOnly = false
+            isActivityInForeground = false
+            MediaPlaybackService.stopIfRunning(this)
         }
         if (instanceRef?.get() === this) {
             instanceRef = null
@@ -299,6 +325,7 @@ class MainActivity : WryActivity() {
         }
         val addrs = linkProps
             ?.linkAddresses
+            ?.filter { it.address?.isLinkLocalAddress != true }
             ?.mapNotNull { it.address?.hostAddress }
             ?.sorted()
             ?.joinToString(",")
@@ -307,12 +334,21 @@ class MainActivity : WryActivity() {
     }
 
     private fun notifyNetworkChange(cm: ConnectivityManager, network: Network?, isLost: Boolean) {
+        if (isLost || network == null) return
+        val caps = try {
+            cm.getNetworkCapabilities(network)
+        } catch (_: Exception) {
+            null
+        }
+        if (caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) != true) {
+            return
+        }
         val proxyUrl = try {
             formatProxyInfo(cm.defaultProxy)
         } catch (_: Exception) {
             ""
         }
-        val fp = buildNetworkFingerprint(cm, if (isLost) null else network)
+        val fp = buildNetworkFingerprint(cm, network)
         val prev = lastNetworkFingerprint
         if (prev == null) {
             lastNetworkFingerprint = fp
@@ -383,7 +419,7 @@ class MainActivity : WryActivity() {
     }
 
     @RequiresApi(Build.VERSION_CODES.O)
-    private fun buildPipParams(playing: Boolean): PictureInPictureParams {
+    private fun buildPipParams(playing: Boolean, audioOnly: Boolean): PictureInPictureParams {
         val prevIntent = PendingIntent.getBroadcast(
             this,
             101,
@@ -436,7 +472,7 @@ class MainActivity : WryActivity() {
             .setActions(actions)
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            builder.setAutoEnterEnabled(playing)
+            builder.setAutoEnterEnabled(playing && !audioOnly)
             builder.setSeamlessResizeEnabled(true)
         }
 
@@ -449,7 +485,7 @@ class MainActivity : WryActivity() {
                 packageManager.hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE)
             ) {
                 try {
-                    enterPictureInPictureMode(buildPipParams(isMediaPlaying))
+                    enterPictureInPictureMode(buildPipParams(isMediaPlaying, isAudioOnly))
                 } catch (ex: Exception) {
                     Logger.error("Failed to enter PiP mode", ex)
                 }
@@ -460,29 +496,58 @@ class MainActivity : WryActivity() {
     fun updatePlaybackService(
         hasActive: Boolean,
         playing: Boolean,
+        keepAlive: Boolean,
+        audioOnly: Boolean,
         title: String,
         author: String,
         thumbUrl: String,
         durationMs: Long,
-        positionMs: Long
+        positionMs: Long,
+        playbackSpeed: Float
     ) {
+        hasActiveMedia = hasActive
+        isMediaPlaying = hasActive && playing
+        keepBackgroundAlive = hasActive && (playing || keepAlive)
+        isAudioOnly = audioOnly
+
         runOnUiThread {
             try {
-                isMediaPlaying = hasActive && playing
+                activeWebView?.setPlaybackRendererPinned(hasActive)
+                activeWebView?.syncBackgroundVisibility(keepBackgroundAlive)
+                if (keepBackgroundAlive) {
+                    activeWebView?.onResume()
+                    activeWebView?.resumeTimers()
+                }
+
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
                     packageManager.hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE)
                 ) {
                     try {
-                        setPictureInPictureParams(buildPipParams(isMediaPlaying))
+                        setPictureInPictureParams(buildPipParams(isMediaPlaying, isAudioOnly))
                     } catch (_: Exception) {
                     }
                 }
 
-                val intent = Intent(this, MediaPlaybackService::class.java)
                 if (!hasActive) {
-                    stopService(intent)
+                    MediaPlaybackService.stopIfRunning(this)
+                    return@runOnUiThread
+                }
+
+                val running = MediaPlaybackService.activeInstance
+                if (running != null) {
+                    running.updateFromActivity(
+                        playing = playing,
+                        keepAlive = keepAlive,
+                        title = title,
+                        author = author,
+                        thumbUrl = thumbUrl,
+                        durationMs = durationMs,
+                        positionMs = positionMs,
+                        playbackSpeed = playbackSpeed
+                    )
                 } else {
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                        isActivityInForeground &&
                         !notificationPermissionRequested &&
                         ContextCompat.checkSelfPermission(
                             this,
@@ -496,18 +561,34 @@ class MainActivity : WryActivity() {
                             REQ_POST_NOTIFICATIONS
                         )
                     }
-                    intent.action = MediaPlaybackService.ACTION_UPDATE
-                    intent.putExtra(MediaPlaybackService.EXTRA_HAS_ACTIVE, hasActive)
-                    intent.putExtra(MediaPlaybackService.EXTRA_PLAYING, playing)
-                    intent.putExtra(MediaPlaybackService.EXTRA_TITLE, title)
-                    intent.putExtra(MediaPlaybackService.EXTRA_AUTHOR, author)
-                    intent.putExtra(MediaPlaybackService.EXTRA_THUMB_URL, thumbUrl)
-                    intent.putExtra(MediaPlaybackService.EXTRA_DURATION_MS, durationMs)
-                    intent.putExtra(MediaPlaybackService.EXTRA_POSITION_MS, positionMs)
-                    ContextCompat.startForegroundService(this, intent)
+                    val intent = Intent(this, MediaPlaybackService::class.java).apply {
+                        action = MediaPlaybackService.ACTION_UPDATE
+                        putExtra(MediaPlaybackService.EXTRA_HAS_ACTIVE, hasActive)
+                        putExtra(MediaPlaybackService.EXTRA_PLAYING, playing)
+                        putExtra(MediaPlaybackService.EXTRA_KEEP_ALIVE, keepAlive)
+                        putExtra(MediaPlaybackService.EXTRA_TITLE, title)
+                        putExtra(MediaPlaybackService.EXTRA_AUTHOR, author)
+                        putExtra(MediaPlaybackService.EXTRA_THUMB_URL, thumbUrl)
+                        putExtra(MediaPlaybackService.EXTRA_DURATION_MS, durationMs)
+                        putExtra(MediaPlaybackService.EXTRA_POSITION_MS, positionMs)
+                        putExtra(MediaPlaybackService.EXTRA_PLAYBACK_SPEED, playbackSpeed)
+                    }
+                    try {
+                        ContextCompat.startForegroundService(this, intent)
+                    } catch (ex: Exception) {
+                        android.util.Log.e(
+                            "YouTubeRust",
+                            "Failed to start MediaPlaybackService: ${ex.message}",
+                            ex
+                        )
+                    }
                 }
             } catch (ex: Exception) {
-                Logger.error("Failed to update MediaPlaybackService", ex)
+                android.util.Log.e(
+                    "YouTubeRust",
+                    "Failed to update MediaPlaybackService: ${ex.message}",
+                    ex
+                )
             }
         }
     }
@@ -606,6 +687,22 @@ class MainActivity : WryActivity() {
                 override fun onPageFinished(view: WebView, url: String) {
                     super.onPageFinished(view, url)
                     tryExtractSessionCookies(url)
+                }
+
+                override fun onRenderProcessGone(
+                    view: WebView,
+                    detail: RenderProcessGoneDetail
+                ): Boolean {
+                    android.util.Log.e("YouTubeRust", "Login WebView renderer gone (didCrash=${detail.didCrash()})")
+                    if (completed.compareAndSet(false, true)) {
+                        try {
+                            dialog.dismiss()
+                        } catch (_: Exception) {
+                        }
+                        cleanupWebView(loginWebView)
+                        invokeGoogleLoginCancelled("renderer_gone")
+                    }
+                    return true
                 }
             }
 
@@ -876,6 +973,19 @@ class MainActivity : WryActivity() {
         }
     }
 
+    private fun wakeWebViewForPlayback() {
+        activeWebView?.syncBackgroundVisibility(true)
+        activeWebView?.onResume()
+        activeWebView?.resumeTimers()
+    }
+
+    private fun notifyBackgroundChanged(backgrounded: Boolean) {
+        try {
+            onAppBackgroundChanged(backgrounded)
+        } catch (_: UnsatisfiedLinkError) {
+        }
+    }
+
     fun invokeMediaAction(action: String) {
         try {
             onMediaAction(action)
@@ -892,16 +1002,44 @@ class MainActivity : WryActivity() {
     private external fun onMediaPicked(payloadJson: String)
     private external fun onMediaPickFailed(reason: String)
     private external fun onNetworkChanged(systemProxyUrl: String)
+    private external fun onAppBackgroundChanged(backgrounded: Boolean)
 
     companion object {
         @Volatile
         var isMediaPlaying: Boolean = false
 
         @Volatile
+        var keepBackgroundAlive: Boolean = false
+
+        @Volatile
+        var hasActiveMedia: Boolean = false
+
+        @Volatile
+        var isAudioOnly: Boolean = false
+
+        @Volatile
+        var isActivityInForeground: Boolean = false
+
+        @Volatile
         private var instanceRef: WeakReference<MainActivity>? = null
 
+        fun isAlive(): Boolean =
+            instanceRef?.get()?.let { !it.isFinishing && !it.isDestroyed } == true
+
         fun dispatchMediaAction(action: String) {
-            instanceRef?.get()?.invokeMediaAction(action)
+            val activity = instanceRef?.get() ?: return
+            val shouldWake = when (action) {
+                "play", "next", "prev", "focus_resume" -> true
+                "toggle" -> !isMediaPlaying
+                else -> false
+            }
+            if (shouldWake) {
+                keepBackgroundAlive = true
+                activity.runOnUiThread {
+                    activity.wakeWebViewForPlayback()
+                }
+            }
+            activity.invokeMediaAction(action)
         }
 
         const val ACTION_PIP_PREV = "dev.dioxus.main.action.PIP_PREV"

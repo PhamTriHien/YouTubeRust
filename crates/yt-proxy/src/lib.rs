@@ -21,8 +21,9 @@ const FIRST_CHUNK: u64 = 512 << 10;
 const CHUNK: u64 = 2 << 20;
 const LOCAL_FILE_CHUNK: usize = 64 * 1024;
 const MAX_REGISTRY_ENTRIES: usize = 20_000;
+const MAX_LONG_LIVED_REMOTE: usize = 2_000;
 const KEEP_WINDOW: u64 = 10_000;
-const MAX_RETRIES: u64 = 3;
+const MAX_RETRIES: u64 = 5;
 const RETRY_BASE_MS: u64 = 300;
 const MAX_STALLS: usize = 5;
 const REQUEST_HEADER_TIMEOUT: Duration = Duration::from_secs(10);
@@ -66,6 +67,7 @@ struct Registry {
     next_id: u64,
     touch_seq: u64,
     long_lived: HashMap<u64, StreamEntry>,
+    long_lived_seq: HashMap<u64, u64>,
     hls_by_url: HashMap<String, u64>,
     pass: HashMap<u64, (String, &'static str, u64)>,
     pass_by_url: HashMap<String, u64>,
@@ -77,9 +79,32 @@ impl Registry {
             next_id: 0,
             touch_seq: 0,
             long_lived: HashMap::new(),
+            long_lived_seq: HashMap::new(),
             hls_by_url: HashMap::new(),
             pass: HashMap::new(),
             pass_by_url: HashMap::new(),
+        }
+    }
+
+    fn evict_long_lived_remote_if_needed(&mut self) {
+        if self.long_lived_seq.len() < MAX_LONG_LIVED_REMOTE {
+            return;
+        }
+        let mut oldest: Vec<(u64, u64)> = self
+            .long_lived_seq
+            .iter()
+            .map(|(&id, &seq)| (id, seq))
+            .collect();
+        oldest.sort_unstable_by_key(|&(_, seq)| seq);
+        let remove_count = oldest.len() / 2;
+        for (id, _) in oldest.into_iter().take(remove_count) {
+            self.long_lived_seq.remove(&id);
+            if let Some(removed) = self.long_lived.remove(&id)
+                && let StreamEntry::Hls { url, .. } = removed
+                && self.hls_by_url.get(&url).copied() == Some(id)
+            {
+                self.hls_by_url.remove(&url);
+            }
         }
     }
 
@@ -127,6 +152,7 @@ impl Registry {
                 id
             }
             StreamEntry::Hls { url, ua } => {
+                self.touch_seq = self.touch_seq.wrapping_add(1);
                 if let Some(&existing_id) = self.hls_by_url.get(&url)
                     && let Some(slot) = self.long_lived.get_mut(&existing_id)
                 {
@@ -136,8 +162,10 @@ impl Registry {
                     {
                         *existing_ua = ua;
                     }
+                    self.long_lived_seq.insert(existing_id, self.touch_seq);
                     return existing_id;
                 }
+                self.evict_long_lived_remote_if_needed();
                 self.next_id += 1;
                 let id = self.next_id;
                 self.long_lived.insert(
@@ -147,13 +175,23 @@ impl Registry {
                         ua,
                     },
                 );
+                self.long_lived_seq.insert(id, self.touch_seq);
                 self.hls_by_url.insert(url, id);
                 id
             }
+            local @ (StreamEntry::LocalFile { .. } | StreamEntry::LocalDir { .. }) => {
+                self.next_id += 1;
+                let id = self.next_id;
+                self.long_lived.insert(id, local);
+                id
+            }
             other => {
+                self.evict_long_lived_remote_if_needed();
+                self.touch_seq = self.touch_seq.wrapping_add(1);
                 self.next_id += 1;
                 let id = self.next_id;
                 self.long_lived.insert(id, other);
+                self.long_lived_seq.insert(id, self.touch_seq);
                 id
             }
         }
@@ -236,6 +274,7 @@ impl StreamProxy {
                 StreamEntry::LocalFile { .. } | StreamEntry::LocalDir { .. }
             )
         });
+        reg.long_lived_seq.clear();
         reg.hls_by_url.clear();
         reg.pass.clear();
         reg.pass_by_url.clear();
@@ -271,6 +310,18 @@ impl StreamProxy {
         codec_pref: &str,
         ua: &'static str,
     ) -> String {
+        self.register_hls_with_options(url, max_height, audio, codec_pref, false, ua)
+    }
+
+    pub fn register_hls_with_options(
+        &self,
+        url: &str,
+        max_height: u32,
+        audio: Option<&str>,
+        codec_pref: &str,
+        audio_only: bool,
+        ua: &'static str,
+    ) -> String {
         let id = self.insert_entry(StreamEntry::Hls {
             url: url.to_string(),
             ua,
@@ -283,6 +334,9 @@ impl StreamProxy {
             qp.append_pair("codec", codec_pref);
             if let Some(audio) = audio {
                 qp.append_pair("audio", audio);
+            }
+            if audio_only {
+                qp.append_pair("audio_only", "1");
             }
         }
         local.into()
@@ -383,12 +437,27 @@ impl StreamProxy {
         .unwrap_or_else(|| line.to_string())
     }
 
+    #[cfg(test)]
     fn rewrite_master(
         &self,
         text: &str,
         max_height: u32,
         audio_name: Option<&str>,
         codec_pref: &str,
+        base_url: Option<&Url>,
+        ua: &'static str,
+    ) -> String {
+        self.rewrite_master_with_mode(text, max_height, audio_name, codec_pref, false, base_url, ua)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn rewrite_master_with_mode(
+        &self,
+        text: &str,
+        max_height: u32,
+        audio_name: Option<&str>,
+        codec_pref: &str,
+        audio_only: bool,
         base_url: Option<&Url>,
         ua: &'static str,
     ) -> String {
@@ -485,7 +554,7 @@ impl StreamProxy {
             .iter()
             .filter(|(l, _)| max_height == 0 || class(l) <= max_height)
             .collect();
-        let chosen = if fits.is_empty() {
+        let chosen = if audio_only || fits.is_empty() {
             variants
                 .iter()
                 .min_by_key(|(l, _)| (!is_playable(l), class(l), bw(l)))
@@ -513,49 +582,15 @@ impl StreamProxy {
         }
 
         if let Some(group) = hls_attr(inf, "AUDIO") {
-            let in_group: Vec<&&str> = medias
+            let in_group: Vec<&str> = medias
                 .iter()
+                .copied()
                 .filter(|m| {
                     hls_attr(m, "TYPE").as_deref() == Some("AUDIO")
                         && hls_attr(m, "GROUP-ID").as_deref() == Some(group.as_str())
                 })
                 .collect();
-            let name_of = |m: &str| -> String {
-                yt_core::hls_media_name(m)
-                    .or_else(|| hls_attr(m, "NAME"))
-                    .unwrap_or_default()
-            };
-            let audio = audio_name
-                .and_then(|want| {
-                    in_group
-                        .iter()
-                        .find(|m| name_of(m) == want)
-                        .or_else(|| {
-                            in_group.iter().find(|m| {
-                                hls_attr(m, "LANGUAGE").as_deref().is_some_and(|lang| {
-                                    yt_core::streams::audio_lang_matches(lang, want)
-                                })
-                            })
-                        })
-                        .or_else(|| {
-                            in_group.iter().find(|m| {
-                                yt_core::streams::audio_lang_matches(&name_of(m), want)
-                            })
-                        })
-                })
-                .or_else(|| {
-                    in_group
-                        .iter()
-                        .find(|m| name_of(m).to_ascii_lowercase().contains("original"))
-                })
-                .or_else(|| {
-                    in_group
-                        .iter()
-                        .find(|m| hls_attr(m, "DEFAULT").as_deref() == Some("YES"))
-                })
-                .or_else(|| in_group.first())
-                .copied();
-            if let Some(m) = audio {
+            if let Some(m) = pick_audio_media_line(&in_group, audio_name) {
                 let rewritten = self.rewrite_media_line(m, base_url, ua);
                 out.push_str(&force_hls_audio_default(&rewritten));
                 out.push('\n');
@@ -655,6 +690,44 @@ impl StreamProxy {
         }
         out
     }
+}
+
+fn pick_audio_media_line<'a>(medias: &[&'a str], audio_name: Option<&str>) -> Option<&'a str> {
+    let name_of = |m: &str| -> String {
+        yt_core::hls_media_name(m)
+            .or_else(|| hls_attr(m, "NAME"))
+            .unwrap_or_default()
+    };
+    audio_name
+        .and_then(|want| {
+            medias
+                .iter()
+                .find(|m| name_of(m) == want)
+                .or_else(|| {
+                    medias.iter().find(|m| {
+                        hls_attr(m, "LANGUAGE").as_deref().is_some_and(|lang| {
+                            yt_core::streams::audio_lang_matches(lang, want)
+                        })
+                    })
+                })
+                .or_else(|| {
+                    medias
+                        .iter()
+                        .find(|m| yt_core::streams::audio_lang_matches(&name_of(m), want))
+                })
+        })
+        .or_else(|| {
+            medias
+                .iter()
+                .find(|m| name_of(m).to_ascii_lowercase().contains("original"))
+        })
+        .or_else(|| {
+            medias
+                .iter()
+                .find(|m| hls_attr(m, "DEFAULT").as_deref() == Some("YES"))
+        })
+        .or_else(|| medias.first())
+        .copied()
 }
 
 fn force_hls_audio_default(line: &str) -> String {
@@ -940,6 +1013,7 @@ async fn serve_connection(stream: TcpStream, proxy: Arc<StreamProxy>) -> std::io
         let mut max_height = 0u32;
         let mut audio: Option<String> = None;
         let mut codec_pref = String::new();
+        let mut audio_only = false;
         for (k, v) in url::form_urlencoded::parse(query.as_bytes()) {
             match k.as_ref() {
                 "max" => {
@@ -949,6 +1023,7 @@ async fn serve_connection(stream: TcpStream, proxy: Arc<StreamProxy>) -> std::io
                 }
                 "audio" if !v.is_empty() => audio = Some(v.into_owned()),
                 "codec" => codec_pref = v.into_owned(),
+                "audio_only" => audio_only = matches!(v.as_ref(), "1" | "true"),
                 _ => {}
             }
         }
@@ -960,6 +1035,7 @@ async fn serve_connection(stream: TcpStream, proxy: Arc<StreamProxy>) -> std::io
             max_height,
             audio.as_deref(),
             &codec_pref,
+            audio_only,
             head_only,
         )
         .await;
@@ -1070,6 +1146,10 @@ fn is_retryable_status(status: StatusCode) -> bool {
     matches!(status.as_u16(), 408 | 429 | 500 | 502 | 503 | 504)
 }
 
+fn retry_backoff(attempt: u64) -> Duration {
+    Duration::from_millis((RETRY_BASE_MS * (1u64 << attempt.min(3))).min(2500))
+}
+
 async fn send_upstream_get(
     proxy: &StreamProxy,
     url: &str,
@@ -1139,7 +1219,7 @@ async fn fetch_bytes_with_retries(
             }
         }
         if attempt < MAX_RETRIES {
-            tokio::time::sleep(Duration::from_millis(RETRY_BASE_MS * (attempt + 1))).await;
+            tokio::time::sleep(retry_backoff(attempt)).await;
         }
     }
     tracing::warn!(url, status = ?last_status, "upstream fetch exhausted retries");
@@ -1155,6 +1235,7 @@ async fn serve_playlist<W: AsyncWriteExt + Unpin>(
     max_height: u32,
     audio: Option<&str>,
     codec_pref: &str,
+    audio_only: bool,
     head_only: bool,
 ) -> std::io::Result<()> {
     let (resolved_url, body_bytes) = match fetch_bytes_with_retries(proxy, url, ua).await {
@@ -1162,11 +1243,65 @@ async fn serve_playlist<W: AsyncWriteExt + Unpin>(
         Err(status) => return send_upstream_error(writer, status).await,
     };
     let text = String::from_utf8_lossy(&body_bytes);
-    if !text.trim_start_matches('\u{feff}').trim_start().starts_with("#EXTM3U") {
+    if !text
+        .trim_start_matches('\u{feff}')
+        .trim_start()
+        .starts_with("#EXTM3U")
+    {
         return send_empty(writer, 502, "Bad Gateway").await;
     }
     let body = if text.contains("#EXT-X-STREAM-INF") {
-        proxy.rewrite_master(&text, max_height, audio, codec_pref, Some(&resolved_url), ua)
+        if audio_only {
+            let audio_medias: Vec<&str> = text
+                .lines()
+                .map(str::trim)
+                .filter(|l| {
+                    l.starts_with("#EXT-X-MEDIA")
+                        && hls_attr(l, "TYPE").as_deref() == Some("AUDIO")
+                        && hls_attr(l, "URI").is_some_and(|u| !u.trim().is_empty())
+                })
+                .collect();
+            let mut served_audio = None;
+            if let Some(m) = pick_audio_media_line(&audio_medias, audio)
+                && let Some(raw_uri) = hls_attr(m, "URI")
+            {
+                let audio_uri = resolve_uri(Some(&resolved_url), &raw_uri);
+                if let Ok((audio_resolved, audio_bytes)) =
+                    fetch_bytes_with_retries(proxy, &audio_uri, ua).await
+                {
+                    let audio_text = String::from_utf8_lossy(&audio_bytes);
+                    if audio_text
+                        .trim_start_matches('\u{feff}')
+                        .trim_start()
+                        .starts_with("#EXTM3U")
+                    {
+                        served_audio =
+                            Some(proxy.rewrite_playlist(&audio_text, 0, Some(&audio_resolved), ua));
+                    }
+                }
+            }
+            served_audio.unwrap_or_else(|| {
+                proxy.rewrite_master_with_mode(
+                    &text,
+                    max_height,
+                    audio,
+                    codec_pref,
+                    true,
+                    Some(&resolved_url),
+                    ua,
+                )
+            })
+        } else {
+            proxy.rewrite_master_with_mode(
+                &text,
+                max_height,
+                audio,
+                codec_pref,
+                false,
+                Some(&resolved_url),
+                ua,
+            )
+        }
     } else {
         proxy.rewrite_playlist(&text, max_height, Some(&resolved_url), ua)
     };
@@ -1231,8 +1366,41 @@ async fn serve_pass<W: AsyncWriteExt + Unpin>(
                 if resp.status().as_u16() < 400
                     || resp.status() == StatusCode::RANGE_NOT_SATISFIABLE =>
             {
-                upstream = Some(resp);
-                break;
+                let status = resp.status();
+                let headers = resp.headers().clone();
+                if head_only || status == StatusCode::RANGE_NOT_SATISFIABLE {
+                    upstream = Some((status, headers, None, None));
+                    break;
+                }
+                let mut stream = resp.bytes_stream();
+                let mut first_chunk: Option<Bytes> = None;
+                let mut read_err = None;
+                while let Some(item) = stream.next().await {
+                    match item {
+                        Ok(b) if b.is_empty() => continue,
+                        Ok(b) => {
+                            first_chunk = Some(b);
+                            break;
+                        }
+                        Err(err) => {
+                            read_err = Some(err);
+                            break;
+                        }
+                    }
+                }
+                if let Some(err) = read_err {
+                    last_status = None;
+                    tracing::debug!(
+                        url,
+                        error = %err,
+                        attempt,
+                        "pass-through initial chunk read failed"
+                    );
+                } else {
+                    let remaining = first_chunk.as_ref().map(|_| stream);
+                    upstream = Some((status, headers, first_chunk, remaining));
+                    break;
+                }
             }
             Ok(resp) => {
                 let status = resp.status();
@@ -1263,16 +1431,15 @@ async fn serve_pass<W: AsyncWriteExt + Unpin>(
             }
         }
         if attempt < MAX_RETRIES {
-            tokio::time::sleep(Duration::from_millis(RETRY_BASE_MS * (attempt + 1))).await;
+            tokio::time::sleep(retry_backoff(attempt)).await;
         }
     }
 
-    let Some(resp) = upstream else {
+    let Some((status, headers, first_chunk, stream_opt)) = upstream else {
         tracing::warn!(url, status = ?last_status, "pass-through upstream exhausted retries");
         return send_upstream_error(writer, last_status).await;
     };
 
-    let status = resp.status();
     let code = status.as_u16();
     let reason = status.canonical_reason().unwrap_or(if code == 206 {
         "Partial Content"
@@ -1283,7 +1450,7 @@ async fn serve_pass<W: AsyncWriteExt + Unpin>(
     append_status_and_cors(&mut head, code, reason);
 
     if status == StatusCode::RANGE_NOT_SATISFIABLE {
-        if let Some(cr) = header_str(resp.headers(), CONTENT_RANGE) {
+        if let Some(cr) = header_str(&headers, CONTENT_RANGE) {
             let _ = write!(head, "Content-Range: {cr}\r\n");
         }
         head.push_str("Content-Length: 0\r\nConnection: close\r\n\r\n");
@@ -1291,16 +1458,15 @@ async fn serve_pass<W: AsyncWriteExt + Unpin>(
         return writer.flush().await;
     }
 
-    let content_type =
-        header_str(resp.headers(), CONTENT_TYPE).unwrap_or("application/octet-stream");
+    let content_type = header_str(&headers, CONTENT_TYPE).unwrap_or("application/octet-stream");
     let _ = write!(head, "Content-Type: {content_type}\r\n");
-    if let Some(cl) = header_str(resp.headers(), CONTENT_LENGTH) {
+    if let Some(cl) = header_str(&headers, CONTENT_LENGTH) {
         let _ = write!(head, "Content-Length: {cl}\r\n");
     }
-    if let Some(cr) = header_str(resp.headers(), CONTENT_RANGE) {
+    if let Some(cr) = header_str(&headers, CONTENT_RANGE) {
         let _ = write!(head, "Content-Range: {cr}\r\n");
     }
-    if let Some(ar) = header_str(resp.headers(), ACCEPT_RANGES) {
+    if let Some(ar) = header_str(&headers, ACCEPT_RANGES) {
         let _ = write!(head, "Accept-Ranges: {ar}\r\n");
     }
     head.push_str("Connection: close\r\n\r\n");
@@ -1310,20 +1476,27 @@ async fn serve_pass<W: AsyncWriteExt + Unpin>(
         return writer.flush().await;
     }
 
-    let mut stream = resp.bytes_stream();
-    while let Some(item) = stream.next().await {
-        let chunk: Bytes = match item {
-            Ok(b) => b,
-            Err(err) => {
-                tracing::warn!(url, error = %err, "pass-through stream read failed");
-                return Err(std::io::Error::other(err));
+    if let Some(chunk) = first_chunk
+        && let Err(err) = writer.write_all(&chunk).await
+    {
+        tracing::debug!(url, error = %err, "pass-through client write aborted");
+        return Ok(());
+    }
+    if let Some(mut stream) = stream_opt {
+        while let Some(item) = stream.next().await {
+            let chunk: Bytes = match item {
+                Ok(b) => b,
+                Err(err) => {
+                    tracing::warn!(url, error = %err, "pass-through stream read failed");
+                    return Err(std::io::Error::other(err));
+                }
+            };
+            if !chunk.is_empty()
+                && let Err(err) = writer.write_all(&chunk).await
+            {
+                tracing::debug!(url, error = %err, "pass-through client write aborted");
+                return Ok(());
             }
-        };
-        if !chunk.is_empty()
-            && let Err(err) = writer.write_all(&chunk).await
-        {
-            tracing::debug!(url, error = %err, "pass-through client write aborted");
-            return Ok(());
         }
     }
     writer.flush().await
@@ -1371,7 +1544,7 @@ async fn probe_content_length(
             }
         }
         if attempt < MAX_RETRIES {
-            tokio::time::sleep(Duration::from_millis(RETRY_BASE_MS * (attempt + 1))).await;
+            tokio::time::sleep(retry_backoff(attempt)).await;
         }
     }
     tracing::warn!(url, status = ?last_status, "content-length probe exhausted retries");
@@ -1638,7 +1811,7 @@ async fn serve_stream<W: AsyncWriteExt + Unpin>(
                 }
             }
             if attempt < MAX_RETRIES {
-                tokio::time::sleep(Duration::from_millis(RETRY_BASE_MS * (attempt + 1))).await;
+                tokio::time::sleep(retry_backoff(attempt)).await;
             }
         }
 
@@ -2701,5 +2874,144 @@ https://cdn.example.com/seg/103.ts
         assert_eq!(resp.status(), StatusCode::FORBIDDEN);
         assert_eq!(hits.load(Ordering::SeqCst), 1);
         server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn serve_playlist_audio_only_serves_audio_sub_playlist_and_falls_back_to_lowest() {
+        let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_port = upstream.local_addr().unwrap().port();
+        let server_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = upstream.accept().await else {
+                    break;
+                };
+                let (path, _) = read_http_request_head(&mut sock).await;
+                let (status, body) = match path.as_str() {
+                    "/master_with_audio.m3u8" => (
+                        "200 OK",
+                        "#EXTM3U\n\
+                         #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"aud\",NAME=\"English\",LANGUAGE=\"en\",DEFAULT=YES,URI=\"audio/en.m3u8\"\n\
+                         #EXT-X-STREAM-INF:BANDWIDTH=3000000,CODECS=\"avc1.640028\",RESOLUTION=1920x1080,AUDIO=\"aud\"\n\
+                         v1080.m3u8\n",
+                    ),
+                    "/audio/en.m3u8" => (
+                        "200 OK",
+                        "#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXTINF:4.0,\naudio0.m4s\n#EXT-X-ENDLIST\n",
+                    ),
+                    "/master_muxed_only.m3u8" => (
+                        "200 OK",
+                        "#EXTM3U\n\
+                         #EXT-X-STREAM-INF:BANDWIDTH=3000000,CODECS=\"avc1.640028\",RESOLUTION=1920x1080\n\
+                         v1080.m3u8\n\
+                         #EXT-X-STREAM-INF:BANDWIDTH=400000,CODECS=\"avc1.4d4015\",RESOLUTION=256x144\n\
+                         v144.m3u8\n",
+                    ),
+                    _ => ("404 Not Found", ""),
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/vnd.apple.mpegurl\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.flush().await;
+            }
+        });
+
+        let proxy = StreamProxy::start(reqwest::Client::new(), b"")
+            .await
+            .unwrap();
+        let http = reqwest::Client::new();
+
+        let audio_master = proxy.register_hls_with_options(
+            &format!("http://127.0.0.1:{upstream_port}/master_with_audio.m3u8"),
+            1080,
+            Some("en"),
+            "vp9",
+            true,
+            yt_core::StreamSource::VisionOs.user_agent(),
+        );
+        let audio_body = http
+            .get(&audio_master)
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(audio_body.starts_with("#EXTM3U"));
+        assert!(!audio_body.contains("#EXT-X-STREAM-INF"));
+        assert!(audio_body.contains(&format!("{}/p/", proxy.base_url())));
+
+        let fallback_master = proxy.register_hls_with_options(
+            &format!("http://127.0.0.1:{upstream_port}/master_muxed_only.m3u8"),
+            1080,
+            None,
+            "vp9",
+            true,
+            yt_core::StreamSource::VisionOs.user_agent(),
+        );
+        let fallback_body = http
+            .get(&fallback_master)
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(fallback_body.contains("RESOLUTION=256x144"));
+        assert!(!fallback_body.contains("RESOLUTION=1920x1080"));
+        server_task.abort();
+    }
+
+    #[test]
+    fn long_lived_eviction_preserves_local_entries_and_evicts_oldest_remote() {
+        let mut reg = Registry::new();
+        let local_file_id = reg.insert(StreamEntry::LocalFile {
+            path: PathBuf::from("local.mp4"),
+            mime: "video/mp4".into(),
+        });
+        let local_dir_id = reg.insert(StreamEntry::LocalDir {
+            dir: PathBuf::from("local_hls"),
+        });
+
+        let first_hls_url = "https://manifest.googlevideo.com/0.m3u8".to_string();
+        let first_hls_id = reg.insert(StreamEntry::Hls {
+            url: first_hls_url.clone(),
+            ua: "ua",
+        });
+        for i in 1..MAX_LONG_LIVED_REMOTE {
+            let entry = match i % 3 {
+                0 => StreamEntry::Hls {
+                    url: format!("https://manifest.googlevideo.com/{i}.m3u8"),
+                    ua: "ua",
+                },
+                1 => StreamEntry::Stream {
+                    url: format!("https://rr1.googlevideo.com/videoplayback?id={i}"),
+                    len: Some(100),
+                    mime: "video/mp4".into(),
+                    ua: "ua",
+                },
+                _ => StreamEntry::Caption {
+                    url: format!("https://www.youtube.com/api/timedtext?v={i}"),
+                },
+            };
+            reg.insert(entry);
+        }
+        let newest_id = reg.insert(StreamEntry::Caption {
+            url: "https://www.youtube.com/api/timedtext?v=newest".into(),
+        });
+
+        assert!(matches!(
+            reg.get(local_file_id),
+            Some(StreamEntry::LocalFile { .. })
+        ));
+        assert!(matches!(
+            reg.get(local_dir_id),
+            Some(StreamEntry::LocalDir { .. })
+        ));
+        assert!(reg.get(first_hls_id).is_none());
+        assert!(!reg.hls_by_url.contains_key(&first_hls_url));
+        assert!(reg.get(newest_id).is_some());
+        assert!(reg.long_lived_seq.len() <= MAX_LONG_LIVED_REMOTE);
     }
 }
