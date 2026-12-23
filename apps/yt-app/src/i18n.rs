@@ -592,6 +592,8 @@ pub fn tr_str<'a>(lang: &str, key: &'a str) -> &'a str {
         "Too many requests (HTTP 429)" => "Quá nhiều yêu cầu (HTTP 429)",
         "Sign in required to watch this video" => "Cần đăng nhập để xem video này",
         "This video is unavailable" => "Video này không khả dụng",
+        "Invalid proxy configuration" => "Cấu hình proxy không hợp lệ",
+        "Playback engine failed to start" => "Không thể khởi chạy trình phát video",
 
         _ => key,
     }

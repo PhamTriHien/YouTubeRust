@@ -904,7 +904,7 @@ fn build_playback_script(
         if (sameVideo && video.currentTime > 0) {{
             resumeAt = video.currentTime;
         }}
-        let mut wasPaused = false;
+        let wasPaused = false;
         if (isTrackSwitch && sameVideo) {{
             const autoBgPaused = !!window.__ytAndroidBg
                 && video.dataset.ytFocusPaused !== '1'
@@ -1389,7 +1389,10 @@ fn build_playback_script(
             }}
             if (window.Hls) return resolve(window.Hls);
             s.addEventListener('load', () => resolve(window.Hls), {{ once: true }});
-            s.addEventListener('error', () => reject(new Error('Failed to load playback engine')), {{ once: true }});
+            s.addEventListener('error', () => {{
+                try {{ s.remove(); }} catch (_) {{}}
+                reject(new Error('Failed to load playback engine'));
+            }}, {{ once: true }});
         }});
 
         try {{
@@ -3349,11 +3352,22 @@ pub fn PersistentPlayer() -> Element {
             let store = ctx_loader.store.clone();
             let proxy = ctx_loader.proxy.clone();
             let rt = ctx_loader.rt.clone();
+            let net_gen_tx = ctx_loader.network_gen.clone();
+            let start_net_gen = *net_gen_tx.borrow();
             let st_s = st.clone();
             let vid_s = vid.clone();
             let mut auth = auth;
             spawn(async move {
-                let stream_res = yt.get_streams(&vid_s).await;
+                let mut stream_res = yt.get_streams(&vid_s).await;
+                let net_changed = *net_gen_tx.borrow() != start_net_gen;
+                if stream_res.is_err()
+                    && net_changed
+                    && *player.load_epoch.peek() == epoch
+                    && *player.reload_tick.peek() == tick
+                {
+                    yt.invalidate_stream(&vid_s);
+                    stream_res = yt.get_streams(&vid_s).await;
+                }
                 if yt.take_auth_dirty() {
                     auth.refresh_from_client(&yt, &store);
                 }
@@ -4124,6 +4138,16 @@ pub fn PersistentPlayer() -> Element {
                     }
                     _ => {}
                 }
+            }
+            if *engine_seq.peek() == seq
+                && *player.load_epoch.peek() == epoch
+                && *player.reload_tick.peek() == tick
+                && playback_error.peek().is_none()
+                && let Err(dioxus::document::EvalError::InvalidJs(err_msg)) = eval.await
+            {
+                tracing::error!(error = %err_msg, "playback script evaluation failed");
+                buffering.set(false);
+                playback_error.set(Some("Playback engine failed to start".into()));
             }
         });
     });
@@ -6089,6 +6113,39 @@ pub fn PersistentPlayer() -> Element {
                     }
                 }
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::build_playback_script;
+
+    #[test]
+    fn playback_script_has_valid_js_tokens() {
+        for is_hls in [true, false] {
+            let script = build_playback_script(
+                1,
+                r#""dQw4w9WgXcQ""#,
+                r#""http://127.0.0.1:8080/stream""#,
+                "null",
+                is_hls,
+                false,
+                r#""http://127.0.0.1:8080/hls.js""#,
+                "[]",
+                0.0,
+                1.0,
+                1.0,
+                false,
+                -1,
+            );
+            assert!(!script.contains("let mut "));
+            assert!(!script.contains("{{"));
+            assert!(!script.contains("}}"));
+            assert!(script.contains("let wasPaused = false;"));
+            assert!(script.contains("s.remove()"));
+            assert!(script.contains("ensureHls"));
+            assert!(script.contains("hls.loadSource"));
         }
     }
 }

@@ -64,10 +64,24 @@ pub fn is_valid_video_id(id: &str) -> bool {
 }
 
 pub fn is_promo_or_non_watch_command(val: &Value) -> bool {
-    if find(val, "watchEndpoint").is_some() || find(val, "reelWatchEndpoint").is_some() {
+    if has_valid_watch_endpoint(val) {
         return false;
     }
     contains_promo_command(val)
+}
+
+fn has_valid_watch_endpoint(val: &Value) -> bool {
+    match val {
+        Value::Object(m) => m.iter().any(|(k, c)| {
+            ((k == "watchEndpoint" || k == "reelWatchEndpoint")
+                && c.get("videoId")
+                    .and_then(Value::as_str)
+                    .is_some_and(is_valid_video_id))
+                || has_valid_watch_endpoint(c)
+        }),
+        Value::Array(a) => a.iter().any(has_valid_watch_endpoint),
+        _ => false,
+    }
 }
 
 fn contains_promo_command(val: &Value) -> bool {
@@ -140,6 +154,12 @@ pub const AD_RENDERERS: &[&str] = &[
     "feedAdMetadataViewModel",
     "miniGameCardViewModel",
     "genAiFeedbackFormViewModel",
+    "singleActionEmergencySupportRenderer",
+    "fullWidthPortraitAdLayoutRenderer",
+    "clarificationRenderer",
+    "emergencyOneboxRenderer",
+    "infoPanelContainerRenderer",
+    "infoPanelContentRenderer",
 ];
 
 pub const AD_MARKERS: &[&str] = &[

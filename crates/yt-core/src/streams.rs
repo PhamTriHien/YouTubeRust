@@ -220,25 +220,48 @@ impl YtClient {
                 "client": client
             }
         });
-        let resp = self
-            .http_client()
-            .post(format!("{INNERTUBE_BASE}/visitor_id?prettyPrint=false"))
-            .json(&body)
-            .send()
-            .await
-            .ok()?;
-        if !resp.status().is_success() {
-            return None;
+        for attempt in 0..2 {
+            let resp = match self
+                .http_client()
+                .post(format!("{INNERTUBE_BASE}/visitor_id?prettyPrint=false"))
+                .json(&body)
+                .send()
+                .await
+            {
+                Ok(r) => r,
+                Err(_) if attempt == 0 => {
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    continue;
+                }
+                Err(_) => return None,
+            };
+            let status = resp.status().as_u16();
+            if !resp.status().is_success() {
+                if attempt == 0 && (status >= 500 || status == 429 || status == 408) {
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    continue;
+                }
+                return None;
+            }
+            let v: Value = match resp.json().await {
+                Ok(v) => v,
+                Err(_) if attempt == 0 => {
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    continue;
+                }
+                Err(_) => return None,
+            };
+            let visitor = v
+                .pointer("/responseContext/visitorData")
+                .and_then(Value::as_str)?
+                .to_string();
+            if self.network_epoch() == epoch {
+                *self.inner.visitor_cache.lock().await =
+                    Some((visitor.clone(), Instant::now(), epoch));
+            }
+            return Some(visitor);
         }
-        let v: Value = resp.json().await.ok()?;
-        let visitor = v
-            .pointer("/responseContext/visitorData")
-            .and_then(Value::as_str)?
-            .to_string();
-        if self.network_epoch() == epoch {
-            *self.inner.visitor_cache.lock().await = Some((visitor.clone(), Instant::now(), epoch));
-        }
-        Some(visitor)
+        None
     }
 
     pub async fn get_streams(&self, video_id: &str) -> Result<StreamInfo> {
@@ -453,19 +476,24 @@ impl YtClient {
     ) -> Result<reqwest::Response> {
         let clients = self.api_http_clients();
         let (client, pinned) = clients.client_for_url(url);
-        let send = |c: &reqwest::Client| {
+        let send = |c: &reqwest::Client, req_timeout: Option<Duration>| {
             let mut req = c.get(url).header("User-Agent", ua);
             if let Some(r) = range {
                 req = req.header("Range", r);
             }
-            if let Some(t) = timeout {
+            if let Some(t) = req_timeout {
                 req = req.timeout(t);
             }
             req.send()
         };
-        match send(&client).await {
+        let attempt_timeout = if pinned {
+            timeout.map(|t| t.min(Duration::from_secs(6)))
+        } else {
+            timeout
+        };
+        match send(&client, attempt_timeout).await {
             Ok(resp) => Ok(resp),
-            Err(err) if pinned && err.is_connect() => Ok(send(&clients.default_client()).await?),
+            Err(_) if pinned => Ok(send(&clients.default_client(), timeout).await?),
             Err(err) => Err(err.into()),
         }
     }
@@ -475,7 +503,7 @@ impl YtClient {
             return Ok(());
         }
         let resp = self
-            .send_get_ip_matched(url, ua, Some("bytes=0-0"), Some(Duration::from_secs(8)))
+            .send_get_ip_matched(url, ua, Some("bytes=0-0"), Some(Duration::from_secs(10)))
             .await?;
         let status = resp.status().as_u16();
         if status < 400 || status == 416 {
@@ -488,14 +516,35 @@ impl YtClient {
         })
     }
 
-    async fn probe_stream_info(&self, info: &StreamInfo, ua: &str) -> Result<()> {
-        if let Some(fmt) = info
-            .video
-            .first()
-            .or_else(|| info.muxed.first())
-            .or_else(|| info.audio.first())
-        {
-            self.probe_stream_url(&fmt.url, ua).await?;
+    async fn probe_stream_info(&self, info: &mut StreamInfo, ua: &str) -> Result<()> {
+        if !info.video.is_empty() {
+            let first_url = info.video[0].url.clone();
+            match self.probe_stream_url(&first_url, ua).await {
+                Ok(()) => return Ok(()),
+                Err(first_err) => {
+                    if info.video.len() > 1 {
+                        let last_url = info.video[info.video.len() - 1].url.clone();
+                        if last_url != first_url
+                            && self.probe_stream_url(&last_url, ua).await.is_ok()
+                        {
+                            info.video.retain(|f| f.url != first_url);
+                            return Ok(());
+                        }
+                    }
+                    if !info.muxed.is_empty() {
+                        let muxed_url = info.muxed[0].url.clone();
+                        if self.probe_stream_url(&muxed_url, ua).await.is_ok() {
+                            info.video.clear();
+                            return Ok(());
+                        }
+                    }
+                    return Err(first_err);
+                }
+            }
+        }
+        if let Some(fmt) = info.muxed.first().or_else(|| info.audio.first()) {
+            let url = fmt.url.clone();
+            self.probe_stream_url(&url, ua).await?;
         }
         Ok(())
     }
@@ -554,11 +603,12 @@ impl YtClient {
             let vd = self.visitor_data().await.unwrap_or_default();
             match call(vd.clone()).await {
                 Ok(resp) => resp,
-                Err(err @ YtError::Playability { .. })
-                    if !vd.is_empty() && !is_terminal_playability_error(&err) =>
-                {
-                    self.clear_visitor_cache().await;
+                Err(err @ YtError::Playability { .. }) if !is_terminal_playability_error(&err) => {
+                    if !vd.is_empty() {
+                        self.clear_visitor_cache().await;
+                    }
                     if let Some(vd2) = self.visitor_data().await
+                        && !vd2.is_empty()
                         && vd2 != vd
                     {
                         call(vd2).await?
@@ -648,16 +698,27 @@ impl YtClient {
             };
             if !info.video.is_empty() || !info.muxed.is_empty() {
                 info.hls_url = None;
-                if self.probe_stream_info(&info, spec.ua).await.is_ok() {
-                    info.hls_only = false;
-                    info.source = spec.source;
-                    return Ok(info);
+                match self.probe_stream_info(&mut info, spec.ua).await {
+                    Ok(()) => {
+                        info.hls_only = false;
+                        info.source = spec.source;
+                        return Ok(info);
+                    }
+                    Err(probe_err) => {
+                        if matches!(
+                            &hls_err,
+                            YtError::Playability { reason, .. }
+                                if reason.trim() == "no playable HLS or direct formats in response"
+                        ) {
+                            return Err(probe_err);
+                        }
+                    }
                 }
             }
             return Err(hls_err);
         }
         if !info.muxed.is_empty() || !info.video.is_empty() {
-            self.probe_stream_info(&info, spec.ua).await?;
+            self.probe_stream_info(&mut info, spec.ua).await?;
             info.hls_only = false;
             info.source = spec.source;
             return Ok(info);
@@ -716,53 +777,89 @@ impl YtClient {
 
     async fn android_streams(&self, video_id: &str) -> Result<StreamInfo> {
         let cfg = self.config();
-        let vd = self.visitor_data().await.unwrap_or_default();
+        let http = self.http_client();
+        let url = format!("{INNERTUBE_BASE}/player?prettyPrint=false");
         let po_token = self
             .inner
             .po_provider
             .mint_token(video_id)
             .await
             .map(|tok| tok.to_websafe_base64());
-        let mut client = json!({
-            "clientName": "ANDROID",
-            "clientVersion": ANDROID_VERSION,
-            "androidSdkVersion": 30,
-            "osName": "Android",
-            "osVersion": "11",
-            "hl": cfg.language,
-        });
-        if !vd.is_empty() {
-            client["visitorData"] = json!(vd);
-        }
-        if let Some(gl) = crate::config::effective_gl(&cfg.region) {
-            client["gl"] = json!(gl);
-        }
-        let body = build_player_payload(video_id, Some(client), po_token.as_deref(), None);
-        let url = format!("{INNERTUBE_BASE}/player?prettyPrint=false");
-        let mut req = self
-            .http_client()
-            .post(&url)
-            .header("User-Agent", ANDROID_UA)
-            .header("X-YouTube-Client-Name", "3")
-            .header("X-YouTube-Client-Version", ANDROID_VERSION);
-        if !vd.is_empty() {
-            req = req.header("X-Goog-Visitor-Id", &vd);
-        }
-        let resp = req.json(&body).send().await?;
-        let status_code = resp.status().as_u16();
-        let txt = resp.text().await?;
-        if status_code >= 400 {
-            return Err(YtError::HttpStatus {
-                status: status_code,
-                url,
-                body: txt.chars().take(300).collect(),
+
+        let call = |vd: String| {
+            let mut client = json!({
+                "clientName": "ANDROID",
+                "clientVersion": ANDROID_VERSION,
+                "androidSdkVersion": 30,
+                "osName": "Android",
+                "osVersion": "11",
+                "hl": cfg.language,
             });
-        }
-        let r: Value = serde_json::from_str(&txt)?;
-        check_playability(&r, "Android")?;
+            if !vd.is_empty() {
+                client["visitorData"] = json!(vd);
+            }
+            if let Some(gl) = crate::config::effective_gl(&cfg.region) {
+                client["gl"] = json!(gl);
+            }
+            let body = build_player_payload(video_id, Some(client), po_token.as_deref(), None);
+            let mut req = http
+                .post(&url)
+                .header("User-Agent", ANDROID_UA)
+                .header("X-YouTube-Client-Name", "3")
+                .header("X-YouTube-Client-Version", ANDROID_VERSION);
+            if !vd.is_empty() {
+                req = req.header("X-Goog-Visitor-Id", &vd);
+            }
+            let url_ref = url.clone();
+            async move {
+                let resp = req.json(&body).send().await?;
+                let status_code = resp.status().as_u16();
+                let txt = resp.text().await?;
+                if status_code >= 400 {
+                    return Err(YtError::HttpStatus {
+                        status: status_code,
+                        url: url_ref,
+                        body: txt.chars().take(300).collect(),
+                    });
+                }
+                let r: Value = serde_json::from_str(&txt)?;
+                check_playability(&r, "Android")?;
+                Ok(r)
+            }
+        };
+
+        let vd = self.visitor_data().await.unwrap_or_default();
+        let r = match call(vd.clone()).await {
+            Ok(resp) => resp,
+            Err(err @ YtError::Playability { .. }) if !is_terminal_playability_error(&err) => {
+                if !vd.is_empty() {
+                    self.clear_visitor_cache().await;
+                }
+                if let Some(vd2) = self.visitor_data().await
+                    && !vd2.is_empty()
+                    && vd2 != vd
+                {
+                    call(vd2).await?
+                } else {
+                    return Err(err);
+                }
+            }
+            Err(err) => return Err(err),
+        };
         let mut info = parse_player(&r);
-        if !info.video.is_empty() || !info.muxed.is_empty() {
-            self.probe_stream_info(&info, ANDROID_UA).await?;
+        if info.video.is_empty()
+            && info.muxed.is_empty()
+            && let Some(hls) = info.hls_url.clone()
+            && let Ok((video, audio)) = self.fetch_hls_variants(&hls, ANDROID_UA).await
+            && !video.is_empty()
+        {
+            info.audio = audio;
+            info.muxed.clear();
+            info.video = video;
+            info.hls_only = true;
+        }
+        if !info.hls_only && (!info.video.is_empty() || !info.muxed.is_empty()) {
+            self.probe_stream_info(&mut info, ANDROID_UA).await?;
         }
         info.source = StreamSource::Android;
         Ok(info)
@@ -770,55 +867,91 @@ impl YtClient {
 
     pub async fn android_vr_streams(&self, video_id: &str) -> Result<StreamInfo> {
         let cfg = self.config();
-        let vd = self.visitor_data().await.unwrap_or_default();
+        let http = self.http_client();
+        let url = format!("{INNERTUBE_BASE}/player?prettyPrint=false");
         let po_token = self
             .inner
             .po_provider
             .mint_token(video_id)
             .await
             .map(|tok| tok.to_websafe_base64());
-        let mut client = json!({
-            "clientName": "ANDROID_VR",
-            "clientVersion": VR_VERSION,
-            "deviceMake": "Oculus",
-            "deviceModel": "Quest 3",
-            "androidSdkVersion": 32,
-            "osName": "Android",
-            "osVersion": "12L",
-            "hl": cfg.language,
-        });
-        if !vd.is_empty() {
-            client["visitorData"] = json!(vd);
-        }
-        if let Some(gl) = crate::config::effective_gl(&cfg.region) {
-            client["gl"] = json!(gl);
-        }
-        let body = build_player_payload(video_id, Some(client), po_token.as_deref(), None);
-        let url = format!("{INNERTUBE_BASE}/player?prettyPrint=false");
-        let mut req = self
-            .http_client()
-            .post(&url)
-            .header("User-Agent", VR_UA)
-            .header("X-YouTube-Client-Name", "28")
-            .header("X-YouTube-Client-Version", VR_VERSION);
-        if !vd.is_empty() {
-            req = req.header("X-Goog-Visitor-Id", &vd);
-        }
-        let resp = req.json(&body).send().await?;
-        let status_code = resp.status().as_u16();
-        let txt = resp.text().await?;
-        if status_code >= 400 {
-            return Err(YtError::HttpStatus {
-                status: status_code,
-                url,
-                body: txt.chars().take(300).collect(),
+
+        let call = |vd: String| {
+            let mut client = json!({
+                "clientName": "ANDROID_VR",
+                "clientVersion": VR_VERSION,
+                "deviceMake": "Oculus",
+                "deviceModel": "Quest 3",
+                "androidSdkVersion": 32,
+                "osName": "Android",
+                "osVersion": "12L",
+                "hl": cfg.language,
             });
-        }
-        let r: Value = serde_json::from_str(&txt)?;
-        check_playability(&r, "AndroidVR")?;
+            if !vd.is_empty() {
+                client["visitorData"] = json!(vd);
+            }
+            if let Some(gl) = crate::config::effective_gl(&cfg.region) {
+                client["gl"] = json!(gl);
+            }
+            let body = build_player_payload(video_id, Some(client), po_token.as_deref(), None);
+            let mut req = http
+                .post(&url)
+                .header("User-Agent", VR_UA)
+                .header("X-YouTube-Client-Name", "28")
+                .header("X-YouTube-Client-Version", VR_VERSION);
+            if !vd.is_empty() {
+                req = req.header("X-Goog-Visitor-Id", &vd);
+            }
+            let url_ref = url.clone();
+            async move {
+                let resp = req.json(&body).send().await?;
+                let status_code = resp.status().as_u16();
+                let txt = resp.text().await?;
+                if status_code >= 400 {
+                    return Err(YtError::HttpStatus {
+                        status: status_code,
+                        url: url_ref,
+                        body: txt.chars().take(300).collect(),
+                    });
+                }
+                let r: Value = serde_json::from_str(&txt)?;
+                check_playability(&r, "AndroidVR")?;
+                Ok(r)
+            }
+        };
+
+        let vd = self.visitor_data().await.unwrap_or_default();
+        let r = match call(vd.clone()).await {
+            Ok(resp) => resp,
+            Err(err @ YtError::Playability { .. }) if !is_terminal_playability_error(&err) => {
+                if !vd.is_empty() {
+                    self.clear_visitor_cache().await;
+                }
+                if let Some(vd2) = self.visitor_data().await
+                    && !vd2.is_empty()
+                    && vd2 != vd
+                {
+                    call(vd2).await?
+                } else {
+                    return Err(err);
+                }
+            }
+            Err(err) => return Err(err),
+        };
         let mut info = parse_player(&r);
-        if !info.video.is_empty() || !info.muxed.is_empty() {
-            self.probe_stream_info(&info, VR_UA).await?;
+        if info.video.is_empty()
+            && info.muxed.is_empty()
+            && let Some(hls) = info.hls_url.clone()
+            && let Ok((video, audio)) = self.fetch_hls_variants(&hls, VR_UA).await
+            && !video.is_empty()
+        {
+            info.audio = audio;
+            info.muxed.clear();
+            info.video = video;
+            info.hls_only = true;
+        }
+        if !info.hls_only && (!info.video.is_empty() || !info.muxed.is_empty()) {
+            self.probe_stream_info(&mut info, VR_UA).await?;
         }
         info.source = StreamSource::AndroidVr;
         Ok(info)
@@ -883,9 +1016,10 @@ impl YtClient {
                     )
                     .await
                 {
-                    Ok(info) => {
+                    Ok(mut info) => {
                         if !info.hls_only
-                            && let Err(e) = self.probe_stream_info(&info, crate::auth::TV_UA).await
+                            && let Err(e) =
+                                self.probe_stream_info(&mut info, crate::auth::TV_UA).await
                         {
                             errs.push(("TVHTML5", e));
                         } else {
@@ -942,9 +1076,9 @@ impl YtClient {
                 };
                 match resp {
                     Ok(r) => match self.finalize_authed_player(&r, label, source, ua).await {
-                        Ok(info) => {
+                        Ok(mut info) => {
                             if !info.hls_only
-                                && let Err(e) = self.probe_stream_info(&info, ua).await
+                                && let Err(e) = self.probe_stream_info(&mut info, ua).await
                             {
                                 errs.push((label, e));
                                 continue;
@@ -1065,13 +1199,16 @@ fn select_user_stream_error(errs: &[YtError]) -> String {
                     consider(2, m.to_string());
                 }
             }
-            YtError::Http(_) | YtError::Timeout => {
+            YtError::Http(_) | YtError::Timeout | YtError::Json(_) => {
                 saw_network = true;
+            }
+            YtError::InvalidProxy(_, _) => {
+                consider(2, "Invalid proxy configuration".to_string());
             }
             YtError::HttpStatus { status, .. } => match *status {
                 429 => saw_rate_limit = true,
                 403 => saw_forbidden = true,
-                500..=599 => saw_network = true,
+                408 | 500..=599 => saw_network = true,
                 _ => {}
             },
             _ => {}
@@ -2255,5 +2392,78 @@ v60.m3u8
             ..Default::default()
         };
         assert!(stream_is_expired(&expired_audio, now));
+    }
+
+    #[tokio::test]
+    async fn probe_stream_info_falls_back_to_muxed_when_highest_video_is_403() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 1024];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let resp = if req.contains("GET /video_hi ") {
+                    "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                } else {
+                    "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-0/10\r\nContent-Length: 1\r\nConnection: close\r\n\r\na"
+                };
+                sock.write_all(resp.as_bytes()).await.unwrap();
+            }
+        });
+
+        let client = YtClient::new(Default::default()).unwrap();
+        let mut info = StreamInfo {
+            video: vec![StreamFormat {
+                url: format!("http://{addr}/video_hi"),
+                ..Default::default()
+            }],
+            muxed: vec![StreamFormat {
+                url: format!("http://{addr}/muxed"),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+
+        client.probe_stream_info(&mut info, ANDROID_UA).await.unwrap();
+        assert!(info.video.is_empty());
+        assert_eq!(info.muxed.len(), 1);
+        server.await.unwrap();
+    }
+
+    #[test]
+    fn select_user_stream_error_handles_408_json_and_invalid_proxy() {
+        let timeout_status = vec![YtError::HttpStatus {
+            status: 408,
+            url: "https://r1.googlevideo.com/videoplayback".into(),
+            body: String::new(),
+        }];
+        assert_eq!(
+            select_user_stream_error(&timeout_status),
+            "Network error while loading video stream"
+        );
+
+        let json_err = serde_json::from_str::<Value>("not-json").unwrap_err();
+        assert_eq!(
+            select_user_stream_error(&[YtError::Json(json_err)]),
+            "Network error while loading video stream"
+        );
+
+        let proxy_err = vec![
+            YtError::HttpStatus {
+                status: 429,
+                url: "https://www.youtube.com/youtubei/v1/player".into(),
+                body: String::new(),
+            },
+            YtError::InvalidProxy("socks5://bad".into(), "invalid url".into()),
+        ];
+        assert_eq!(
+            select_user_stream_error(&proxy_err),
+            "Invalid proxy configuration"
+        );
     }
 }

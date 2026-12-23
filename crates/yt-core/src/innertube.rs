@@ -1529,6 +1529,9 @@ fn extract_direct_continuation(v: &Value) -> Option<String> {
 fn walk_items(v: &Value, page: &mut Page) {
     match v {
         Value::Object(m) => {
+            if m.keys().any(|k| AD_MARKERS.contains(&k.as_str())) {
+                return;
+            }
             if page.continuation.is_none()
                 && (m.contains_key("continuations") || m.contains_key("contents"))
                 && let Some(t) = extract_direct_continuation(v)
@@ -1928,7 +1931,7 @@ fn extract_watched_percent(v: &Value) -> Option<u8> {
 }
 
 fn parse_video_renderer(r: &Value) -> Option<VideoItem> {
-    if is_ad(r) {
+    if is_ad(r) || r.get("navigationEndpoint").is_some_and(is_promo_or_non_watch_command) {
         return None;
     }
     let id = r.get("videoId")?.as_str()?.to_string();
@@ -2005,7 +2008,7 @@ fn parse_video_renderer(r: &Value) -> Option<VideoItem> {
 }
 
 fn parse_video_card(r: &Value) -> Option<VideoItem> {
-    if is_ad(r) {
+    if is_ad(r) || r.get("navigationEndpoint").is_some_and(is_promo_or_non_watch_command) {
         return None;
     }
     let id = r
@@ -2308,7 +2311,7 @@ fn parse_post_renderer(r: &Value) -> Option<PostItem> {
 }
 
 fn parse_reel_item(r: &Value) -> Option<VideoItem> {
-    if is_ad(r) {
+    if is_ad(r) || r.get("navigationEndpoint").is_some_and(is_promo_or_non_watch_command) {
         return None;
     }
     let id = r.get("videoId")?.as_str()?.to_string();
@@ -2326,7 +2329,7 @@ fn parse_reel_item(r: &Value) -> Option<VideoItem> {
 }
 
 fn parse_shorts_lockup(r: &Value) -> Option<VideoItem> {
-    if is_ad(r) {
+    if is_ad(r) || r.get("onTap").is_some_and(is_promo_or_non_watch_command) {
         return None;
     }
     let id = r
@@ -2566,10 +2569,10 @@ fn parse_lockup(l: &Value) -> Option<Item> {
                 .and_then(|w| w.get("videoId"))
                 .and_then(Value::as_str)
                 .map(str::trim)
-                .filter(|s| !s.is_empty())
+                .filter(|s| is_valid_video_id(s))
                 .map(str::to_string)
                 .or_else(|| {
-                    (resolved_id.starts_with("RD") && id.len() == 11 && id != resolved_id)
+                    (resolved_id.starts_with("RD") && is_valid_video_id(&id) && id != resolved_id)
                         .then_some(id)
                 });
             Some(Item::Playlist(PlaylistItem {
@@ -2655,6 +2658,8 @@ fn parse_playlist_renderer(r: &Value) -> Option<PlaylistItem> {
         first_video_id: r
             .pointer("/navigationEndpoint/watchEndpoint/videoId")
             .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| is_valid_video_id(s))
             .map(str::to_string),
     })
 }
@@ -6099,5 +6104,63 @@ mod tests {
             Some(Item::Playlist(pl)) => assert_eq!(pl.id, "PLMusicContent2"),
             other => panic!("expected playlist, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn walk_items_rejects_parent_promo_wrapper_and_invalid_first_video_id() {
+        let wrapped = json!({
+            "promoId": "promo_wrapper",
+            "contents": [
+                {
+                    "videoRenderer": {
+                        "videoId": "dQw4w9WgXcQ",
+                        "title": { "simpleText": "Nested Promo Video" }
+                    }
+                }
+            ]
+        });
+        let mut page = Page::default();
+        walk_items(&wrapped, &mut page);
+        assert!(page.items.is_empty());
+
+        let invalid_lockup_pl = json!({
+            "contentId": "RDbad!id123",
+            "contentType": "LOCKUP_CONTENT_TYPE_PLAYLIST",
+            "rendererContext": {
+                "commandContext": {
+                    "onTap": {
+                        "innertubeCommand": {
+                            "watchEndpoint": {
+                                "playlistId": "RDdQw4w9WgXcQ",
+                                "videoId": "not_valid_id!"
+                            }
+                        }
+                    }
+                }
+            },
+            "metadata": {
+                "lockupMetadataViewModel": {
+                    "title": { "content": "Mix" }
+                }
+            }
+        });
+        match parse_lockup(&invalid_lockup_pl) {
+            Some(Item::Playlist(pl)) => assert_eq!(pl.first_video_id, None),
+            other => panic!("expected playlist, got {other:?}"),
+        }
+
+        let invalid_pl_renderer = json!({
+            "playlistId": "PL123",
+            "title": { "simpleText": "Playlist" },
+            "navigationEndpoint": {
+                "watchEndpoint": { "videoId": "bad" }
+            }
+        });
+        assert_eq!(
+            parse_playlist_renderer(&invalid_pl_renderer)
+                .unwrap()
+                .first_video_id,
+            None
+        );
     }
 }

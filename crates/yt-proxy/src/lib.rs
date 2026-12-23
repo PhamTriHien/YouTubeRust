@@ -11,7 +11,7 @@ use std::fmt::Write as _;
 use std::io::SeekFrom;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncSeekExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use url::Url;
@@ -25,6 +25,7 @@ const MAX_LONG_LIVED_REMOTE: usize = 2_000;
 const KEEP_WINDOW: u64 = 10_000;
 const MAX_RETRIES: u64 = 5;
 const RETRY_BASE_MS: u64 = 300;
+const MAX_RETRY_ELAPSED: Duration = Duration::from_secs(10);
 const MAX_STALLS: usize = 5;
 const REQUEST_HEADER_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_HEADER_LINES: usize = 128;
@@ -698,36 +699,58 @@ fn pick_audio_media_line<'a>(medias: &[&'a str], audio_name: Option<&str>) -> Op
             .or_else(|| hls_attr(m, "NAME"))
             .unwrap_or_default()
     };
+    let group_num = |m: &str| -> Option<u64> { hls_attr(m, "GROUP-ID")?.parse::<u64>().ok() };
+    let best_of = |iter: &mut dyn Iterator<Item = &&'a str>| -> Option<&'a str> {
+        let mut best: Option<(&'a str, Option<u64>)> = None;
+        for &m in iter {
+            let g = group_num(m);
+            let take = match best {
+                None => true,
+                Some((_, bg)) => match (g, bg) {
+                    (Some(ng), Some(og)) => ng > og,
+                    (Some(_), None) => true,
+                    _ => false,
+                },
+            };
+            if take {
+                best = Some((m, g));
+            }
+        }
+        best.map(|(m, _)| m)
+    };
     audio_name
         .and_then(|want| {
-            medias
-                .iter()
-                .find(|m| name_of(m) == want)
+            best_of(&mut medias.iter().filter(|m| name_of(m) == want))
                 .or_else(|| {
-                    medias.iter().find(|m| {
+                    best_of(&mut medias.iter().filter(|m| {
                         hls_attr(m, "LANGUAGE").as_deref().is_some_and(|lang| {
                             yt_core::streams::audio_lang_matches(lang, want)
                         })
-                    })
+                    }))
                 })
                 .or_else(|| {
-                    medias
-                        .iter()
-                        .find(|m| yt_core::streams::audio_lang_matches(&name_of(m), want))
+                    best_of(
+                        &mut medias
+                            .iter()
+                            .filter(|m| yt_core::streams::audio_lang_matches(&name_of(m), want)),
+                    )
                 })
         })
         .or_else(|| {
-            medias
-                .iter()
-                .find(|m| name_of(m).to_ascii_lowercase().contains("original"))
+            best_of(
+                &mut medias
+                    .iter()
+                    .filter(|m| name_of(m).to_ascii_lowercase().contains("original")),
+            )
         })
         .or_else(|| {
-            medias
-                .iter()
-                .find(|m| hls_attr(m, "DEFAULT").as_deref() == Some("YES"))
+            best_of(
+                &mut medias
+                    .iter()
+                    .filter(|m| hls_attr(m, "DEFAULT").as_deref() == Some("YES")),
+            )
         })
-        .or_else(|| medias.first())
-        .copied()
+        .or_else(|| best_of(&mut medias.iter()))
 }
 
 fn force_hls_audio_default(line: &str) -> String {
@@ -1166,8 +1189,8 @@ async fn send_upstream_get(
         req.send()
     };
     match send(client).await {
-        Err(err) if pinned && err.is_connect() => {
-            tracing::debug!(url, error = %err, "pinned upstream connect failed, retrying default client");
+        Err(err) if pinned => {
+            tracing::debug!(url, error = %err, "pinned upstream request failed, retrying default client");
             send(clients.default_client()).await
         }
         res => res,
@@ -1192,6 +1215,7 @@ async fn fetch_bytes_with_retries(
     ua: &str,
 ) -> Result<(Url, Bytes), Option<StatusCode>> {
     let mut last_status = None;
+    let started = Instant::now();
     for attempt in 0..=MAX_RETRIES {
         match send_upstream_get(proxy, url, ua, None).await {
             Ok(resp) if resp.status().as_u16() < 400 => {
@@ -1218,8 +1242,10 @@ async fn fetch_bytes_with_retries(
                 tracing::debug!(url, error = %err, attempt, "upstream request failed");
             }
         }
-        if attempt < MAX_RETRIES {
+        if attempt < MAX_RETRIES && started.elapsed() < MAX_RETRY_ELAPSED {
             tokio::time::sleep(retry_backoff(attempt)).await;
+        } else {
+            break;
         }
     }
     tracing::warn!(url, status = ?last_status, "upstream fetch exhausted retries");
@@ -1360,6 +1386,7 @@ async fn serve_pass<W: AsyncWriteExt + Unpin>(
 ) -> std::io::Result<()> {
     let mut upstream = None;
     let mut last_status = None;
+    let started = Instant::now();
     for attempt in 0..=MAX_RETRIES {
         match send_upstream_get(proxy, url, ua, range_header).await {
             Ok(resp)
@@ -1430,8 +1457,10 @@ async fn serve_pass<W: AsyncWriteExt + Unpin>(
                 );
             }
         }
-        if attempt < MAX_RETRIES {
+        if attempt < MAX_RETRIES && started.elapsed() < MAX_RETRY_ELAPSED {
             tokio::time::sleep(retry_backoff(attempt)).await;
+        } else {
+            break;
         }
     }
 
@@ -1508,6 +1537,7 @@ async fn probe_content_length(
     ua: &str,
 ) -> Result<u64, Option<StatusCode>> {
     let mut last_status = None;
+    let started = Instant::now();
     for attempt in 0..=MAX_RETRIES {
         match send_upstream_get(proxy, url, ua, Some("bytes=0-0")).await {
             Ok(resp) => {
@@ -1543,8 +1573,10 @@ async fn probe_content_length(
                 tracing::debug!(url, error = %err, attempt, "content-length probe request failed");
             }
         }
-        if attempt < MAX_RETRIES {
+        if attempt < MAX_RETRIES && started.elapsed() < MAX_RETRY_ELAPSED {
             tokio::time::sleep(retry_backoff(attempt)).await;
+        } else {
+            break;
         }
     }
     tracing::warn!(url, status = ?last_status, "content-length probe exhausted retries");
@@ -1765,6 +1797,7 @@ async fn serve_stream<W: AsyncWriteExt + Unpin>(
         let range_val = format!("bytes={pos}-{chunk_end}");
         let mut chunk_resp = None;
         let mut last_status = None;
+        let chunk_started = Instant::now();
 
         for attempt in 0..=MAX_RETRIES {
             match send_upstream_get(proxy, url, ua, Some(&range_val)).await {
@@ -1810,8 +1843,10 @@ async fn serve_stream<W: AsyncWriteExt + Unpin>(
                     );
                 }
             }
-            if attempt < MAX_RETRIES {
+            if attempt < MAX_RETRIES && chunk_started.elapsed() < MAX_RETRY_ELAPSED {
                 tokio::time::sleep(retry_backoff(attempt)).await;
+            } else {
+                break;
             }
         }
 
@@ -2960,6 +2995,80 @@ https://cdn.example.com/seg/103.ts
             .unwrap();
         assert!(fallback_body.contains("RESOLUTION=256x144"));
         assert!(!fallback_body.contains("RESOLUTION=1920x1080"));
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn serve_playlist_audio_only_prefers_highest_numeric_group_id() {
+        let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_port = upstream.local_addr().unwrap().port();
+        let server_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = upstream.accept().await else {
+                    break;
+                };
+                let (path, _) = read_http_request_head(&mut sock).await;
+                let (status, body) = match path.as_str() {
+                    "/master.m3u8" => (
+                        "200 OK",
+                        "#EXTM3U\n\
+                         #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"233\",NAME=\"English\",LANGUAGE=\"en\",DEFAULT=YES,URI=\"audio/233.m3u8\"\n\
+                         #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"234\",NAME=\"English\",LANGUAGE=\"en\",DEFAULT=YES,URI=\"audio/234.m3u8\"\n\
+                         #EXT-X-STREAM-INF:BANDWIDTH=3000000,CODECS=\"avc1.640028\",RESOLUTION=1920x1080,AUDIO=\"234\"\n\
+                         v1080.m3u8\n",
+                    ),
+                    "/audio/233.m3u8" => (
+                        "200 OK",
+                        "#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXTINF:4.0,\nlow_233.m4s\n#EXT-X-ENDLIST\n",
+                    ),
+                    "/audio/234.m3u8" => (
+                        "200 OK",
+                        "#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXTINF:4.0,\nhigh_234.m4s\n#EXT-X-ENDLIST\n",
+                    ),
+                    _ => ("404 Not Found", ""),
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/vnd.apple.mpegurl\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.flush().await;
+            }
+        });
+
+        let proxy = StreamProxy::start(reqwest::Client::new(), b"")
+            .await
+            .unwrap();
+        let http = reqwest::Client::new();
+
+        for audio_opt in [None, Some("en")] {
+            let url = proxy.register_hls_with_options(
+                &format!("http://127.0.0.1:{upstream_port}/master.m3u8"),
+                1080,
+                audio_opt,
+                "vp9",
+                true,
+                yt_core::StreamSource::VisionOs.user_agent(),
+            );
+            let body = http.get(&url).send().await.unwrap().text().await.unwrap();
+            assert!(body.starts_with("#EXTM3U"));
+            assert!(!body.contains("#EXT-X-STREAM-INF"));
+            let seg_url = body
+                .lines()
+                .find(|l| l.contains("/p/"))
+                .expect("expected proxied audio segment URL");
+            let seg_id: u64 = seg_url
+                .strip_prefix(&format!("{}/p/", proxy.base_url()))
+                .unwrap()
+                .parse()
+                .unwrap();
+            match proxy.get_entry(seg_id) {
+                Some(StreamEntry::Pass { url, .. }) => {
+                    assert!(url.ends_with("/audio/high_234.m4s"), "got {url}");
+                }
+                _ => panic!("expected Pass entry for segment"),
+            }
+        }
         server_task.abort();
     }
 
