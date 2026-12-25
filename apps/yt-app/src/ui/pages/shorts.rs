@@ -749,7 +749,7 @@ pub fn ShortsPage(initial_id: Option<String>) -> Element {
                         ondoubleclick: move |e| e.stop_propagation(),
                         ontouchstart: move |e| e.stop_propagation(),
                         ontouchend: move |e| e.stop_propagation(),
-                        div { class: "row-gap", style: "margin-bottom: 6px; flex-wrap: nowrap;",
+                        div { class: "row-gap", style: "margin-bottom: 0.375rem; flex-wrap: nowrap;",
                             if let Some(av) = &channel_avatar {
                                 img {
                                     class: "avatar-xs",
@@ -782,7 +782,7 @@ pub fn ShortsPage(initial_id: Option<String>) -> Element {
                             if !channel_id.is_empty() {
                                 button {
                                     class: if subscribed() { "btn" } else { "btn btn-primary" },
-                                    style: "padding: 3px 10px; font-size: 12px; flex-shrink: 0;",
+                                    style: "padding: 0.1875rem 0.625rem; font-size: 0.75rem; flex-shrink: 0;",
                                     onclick: {
                                         let yt = ctx.yt.clone();
                                         let cid = channel_id.clone();
@@ -820,7 +820,7 @@ pub fn ShortsPage(initial_id: Option<String>) -> Element {
                                 }
                             }
                         }
-                        div { style: "font-weight: 600; font-size: 14px;", "{display_title}" }
+                        div { style: "font-weight: 600; font-size: 0.875rem;", "{display_title}" }
                     }
                 }
 
@@ -1087,7 +1087,7 @@ pub fn ShortsPage(initial_id: Option<String>) -> Element {
                             IconClose { size: 18 }
                         }
                     }
-                    div { style: "flex: 1; overflow-y: auto; padding: 12px;",
+                    div { style: "flex: 1; overflow-y: auto; padding: 0.75rem;",
                         if let Some(w) = &watch {
                             super::CommentsSection {
                                 key: "shorts-cmts-{cur_short_id}",
@@ -1102,7 +1102,7 @@ pub fn ShortsPage(initial_id: Option<String>) -> Element {
                                 p { {crate::i18n::tr_str(&ui_lang, &err)} }
                                 button {
                                     class: "btn",
-                                    style: "margin-top: 8px;",
+                                    style: "margin-top: 0.5rem;",
                                     r#type: "button",
                                     onclick: move |_| player.reload_current(),
                                     {tr(&ui_lang, "Retry")}
@@ -1113,7 +1113,7 @@ pub fn ShortsPage(initial_id: Option<String>) -> Element {
                                 p { {tr(&ui_lang, "Comments could not be loaded.")} }
                                 button {
                                     class: "btn",
-                                    style: "margin-top: 8px;",
+                                    style: "margin-top: 0.5rem;",
                                     r#type: "button",
                                     onclick: move |_| player.reload_current(),
                                     {tr(&ui_lang, "Retry")}

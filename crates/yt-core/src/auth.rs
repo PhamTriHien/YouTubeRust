@@ -27,7 +27,8 @@ pub const TV_UA: &str = "Mozilla/5.0 (ChromiumStylePlatform) Cobalt/25.lts.30.10
 pub const YOUTUBE_ORIGIN: &str = "https://www.youtube.com";
 pub const GOOGLE_SIGNIN_URL: &str = "https://accounts.google.com/AccountChooser?service=youtube&continue=https%3A%2F%2Fwww.youtube.com%2Fsignin%3Faction_handle_signin%3Dtrue%26app%3Ddesktop%26next%3Dhttps%253A%252F%252Fwww.youtube.com%252F";
 
-const STS_CACHE_TTL: Duration = Duration::from_secs(6 * 3600);
+const STS_CACHE_TTL_SECS: u64 = 24 * 3600;
+const STS_CACHE_TTL: Duration = Duration::from_secs(STS_CACHE_TTL_SECS);
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct TvOAuthTokens {
@@ -1723,7 +1724,7 @@ impl YtClient {
             if added == 0 {
                 break;
             }
-            cont = collect_items(&next_resp).continuation;
+            cont = extract_continuation(&next_resp);
         }
         out
     }
@@ -1750,9 +1751,19 @@ impl YtClient {
         let mut browsed = Vec::new();
         let mut seen = HashSet::new();
 
-        let agg_res = self
-            .call_authed_web_or_tv("browse", json!({ "browseId": "FEplaylist_aggregation" }))
-            .await;
+        let (agg_res, guide_res, memberships) = if self.has_web_auth() {
+            let (agg, guide, mem) = tokio::join!(
+                self.call_authed_web_or_tv("browse", json!({ "browseId": "FEplaylist_aggregation" })),
+                self.call_web_authed("guide", json!({})),
+                self.video_playlist_memberships("dQw4w9WgXcQ"),
+            );
+            (agg, Some(guide), mem.ok())
+        } else {
+            let agg = self
+                .call_authed_web_or_tv("browse", json!({ "browseId": "FEplaylist_aggregation" }))
+                .await;
+            (agg, None, None)
+        };
         match agg_res {
             Ok(ref r) => {
                 let items = self.collect_browse_playlists_paginated(r).await;
@@ -1776,14 +1787,9 @@ impl YtClient {
             }
         }
 
-        let memberships = if self.has_web_auth() {
-            if let Ok(guide) = self.call_web_authed("guide", json!({})).await {
-                merge_unique_playlists(&mut browsed, &mut seen, parse_guide_playlists(&guide));
-            }
-            self.video_playlist_memberships("dQw4w9WgXcQ").await.ok()
-        } else {
-            None
-        };
+        if let Some(Ok(guide)) = guide_res {
+            merge_unique_playlists(&mut browsed, &mut seen, parse_guide_playlists(&guide));
+        }
 
         Ok(partition_remote_playlists(browsed, memberships))
     }
@@ -2313,13 +2319,41 @@ impl YtClient {
         Ok(())
     }
 
+    pub fn seed_signature_timestamp(&self, sts: u64, fetched_at_unix: u64) {
+        let now = now_unix().max(0) as u64;
+        if sts == 0 || now.saturating_sub(fetched_at_unix) >= STS_CACHE_TTL_SECS {
+            return;
+        }
+        let epoch = self.network_epoch();
+        *self.inner.sts_cache.lock() = Some((sts, Instant::now(), epoch, fetched_at_unix));
+    }
+
+    pub fn cached_signature_timestamp(&self) -> Option<(u64, u64)> {
+        let epoch = self.network_epoch();
+        let now = now_unix().max(0) as u64;
+        let guard = self.inner.sts_cache.lock();
+        let (sts, at, cached_epoch, fetched_at_unix) = (*guard)?;
+        if sts > 0
+            && cached_epoch == epoch
+            && at.elapsed() < STS_CACHE_TTL
+            && now.saturating_sub(fetched_at_unix) < STS_CACHE_TTL_SECS
+        {
+            Some((sts, fetched_at_unix))
+        } else {
+            None
+        }
+    }
+
     pub(crate) async fn signature_timestamp(&self) -> Option<u64> {
         let epoch = self.network_epoch();
+        let now = now_unix().max(0) as u64;
         {
-            let guard = self.inner.sts_cache.lock().await;
-            if let Some((val, at, cached_epoch)) = *guard
+            let guard = self.inner.sts_cache.lock();
+            if let Some((val, at, cached_epoch, fetched_at_unix)) = *guard
+                && val > 0
                 && cached_epoch == epoch
                 && at.elapsed() < STS_CACHE_TTL
+                && now.saturating_sub(fetched_at_unix) < STS_CACHE_TTL_SECS
             {
                 return Some(val);
             }
@@ -2361,8 +2395,9 @@ impl YtClient {
                     .ok()
             })
         })?;
-        if self.network_epoch() == epoch {
-            *self.inner.sts_cache.lock().await = Some((sts, Instant::now(), epoch));
+        if self.network_epoch() == epoch && sts > 0 {
+            let fetched_at_unix = now_unix().max(0) as u64;
+            *self.inner.sts_cache.lock() = Some((sts, Instant::now(), epoch, fetched_at_unix));
         }
         Some(sts)
     }
@@ -2947,6 +2982,32 @@ pub(crate) fn partition_remote_playlists(
     }
 
     out
+}
+
+fn extract_continuation(val: &Value) -> Option<String> {
+    match val {
+        Value::Object(map) => {
+            if let Some(tok) = map
+                .get("continuationCommand")
+                .and_then(|cc| cc.get("token"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                return Some(tok.to_string());
+            }
+            if let Some(tok) = map
+                .get("nextContinuationData")
+                .and_then(|nc| nc.get("continuation"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                return Some(tok.to_string());
+            }
+            map.values().find_map(extract_continuation)
+        }
+        Value::Array(arr) => arr.iter().find_map(extract_continuation),
+        _ => None,
+    }
 }
 
 fn collect_playlists(r: &Value) -> Vec<PlaylistItem> {
@@ -5621,5 +5682,64 @@ youtube.com\tFALSE\t/\tTRUE\t1800000000\tSID\tsid_val
                 .await,
             Err(YtError::AuthRequired(_))
         ));
+    }
+
+    #[test]
+    fn sts_cache_seed_and_expiry() {
+        let client = YtClient::new(Default::default()).unwrap();
+        let now = now_unix().max(0) as u64;
+        assert_eq!(client.cached_signature_timestamp(), None);
+
+        client.seed_signature_timestamp(0, now);
+        assert_eq!(client.cached_signature_timestamp(), None);
+
+        client.seed_signature_timestamp(20123, now.saturating_sub(STS_CACHE_TTL_SECS));
+        assert_eq!(client.cached_signature_timestamp(), None);
+
+        client.seed_signature_timestamp(20123, now.saturating_sub(STS_CACHE_TTL_SECS + 60));
+        assert_eq!(client.cached_signature_timestamp(), None);
+
+        client.seed_signature_timestamp(20123, now);
+        assert_eq!(client.cached_signature_timestamp(), Some((20123, now)));
+
+        client.seed_signature_timestamp(99999, now.saturating_sub(STS_CACHE_TTL_SECS + 1));
+        assert_eq!(client.cached_signature_timestamp(), Some((20123, now)));
+
+        client.bump_network_epoch();
+        assert_eq!(client.cached_signature_timestamp(), None);
+    }
+
+    #[test]
+    fn extract_continuation_finds_supported_tokens() {
+        let cmd = json!({
+            "onResponseReceivedActions": [{
+                "appendContinuationItemsAction": {
+                    "continuationItems": [{
+                        "continuationItemRenderer": {
+                            "continuationEndpoint": {
+                                "continuationCommand": { "token": "tok_cmd" }
+                            }
+                        }
+                    }]
+                }
+            }]
+        });
+        assert_eq!(extract_continuation(&cmd), Some("tok_cmd".into()));
+
+        let next_data = json!({
+            "continuations": [{
+                "nextContinuationData": { "continuation": "tok_next" }
+            }]
+        });
+        assert_eq!(extract_continuation(&next_data), Some("tok_next".into()));
+
+        let empty = json!({
+            "continuationCommand": { "token": "" },
+            "nextContinuationData": { "continuation": "" }
+        });
+        assert_eq!(extract_continuation(&empty), None);
+
+        let missing = json!({ "items": [{ "id": "abc" }] });
+        assert_eq!(extract_continuation(&missing), None);
     }
 }

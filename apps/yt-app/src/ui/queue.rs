@@ -80,11 +80,11 @@ fn QueueDrawerPanel(closing: bool) -> Element {
                 onclick: move |e: MouseEvent| e.stop_propagation(),
                 div { class: "queue-header",
                     span { style: "font-weight: 700;", {format!("{} ({q_len})", tr(&ui_lang, "Playback queue"))} }
-                    div { class: "row-gap", style: "gap: 6px;",
+                    div { class: "row-gap", style: "gap: 0.375rem;",
                         button {
                             class: if shuffle { "btn btn-active" } else { "btn" },
                             r#type: "button",
-                            style: "padding: 4px 9px; font-size: 12px;",
+                            style: "padding: 0.25rem 0.5625rem; font-size: 0.75rem;",
                             title: tr(&ui_lang, "Shuffle"),
                             onclick: move |_| player.toggle_shuffle(),
                             IconShuffle { size: 14 }
@@ -93,7 +93,7 @@ fn QueueDrawerPanel(closing: bool) -> Element {
                         button {
                             class: if repeat_mode != 0 { "btn btn-active" } else { "btn" },
                             r#type: "button",
-                            style: "padding: 4px 9px; font-size: 12px;",
+                            style: "padding: 0.25rem 0.5625rem; font-size: 0.75rem;",
                             title: match repeat_mode {
                                 1 => tr(&ui_lang, "Repeat All"),
                                 2 => tr(&ui_lang, "Repeat One"),
@@ -113,7 +113,7 @@ fn QueueDrawerPanel(closing: bool) -> Element {
                         button {
                             class: "btn",
                             r#type: "button",
-                            style: "padding: 4px 9px; font-size: 12px;",
+                            style: "padding: 0.25rem 0.5625rem; font-size: 0.75rem;",
                             title: tr(&ui_lang, "Clear Queue"),
                             disabled: q_len == 0,
                             onclick: move |_| player.clear_queue(),
@@ -208,7 +208,7 @@ fn QueueDrawerPanel(closing: bool) -> Element {
                                             }
                                         },
                                         span {
-                                            style: "width: 20px; display: inline-flex; align-items: center; justify-content: center; font-size: 12px; color: var(--text-muted); flex-shrink: 0;",
+                                            style: "width: 1.25rem; display: inline-flex; align-items: center; justify-content: center; font-size: 0.75rem; color: var(--text-muted); flex-shrink: 0;",
                                             title: if is_current { tr(&ui_lang, "Playing") } else { tr(&ui_lang, "Drag to reorder") },
                                             if is_current {
                                                 IconPlay { size: 13 }
@@ -225,20 +225,19 @@ fn QueueDrawerPanel(closing: bool) -> Element {
                                         div { style: "flex: 1; min-width: 0;",
                                             div {
                                                 class: "card-title",
-                                                style: "font-size: 13px; -webkit-line-clamp: 1;",
+                                                style: "font-size: 0.8125rem; -webkit-line-clamp: 1;",
                                                 "{item.title}"
                                             }
                                             div {
                                                 class: "card-sub",
-                                                style: "font-size: 11.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;",
+                                                style: "font-size: 0.71875rem; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;",
                                                 "{item.channel_name}"
                                             }
                                         }
-                                        div { style: "display: flex; align-items: center; gap: 2px; flex-shrink: 0;",
+                                        div { class: "queue-item-actions",
                                             button {
-                                                class: "icon-btn",
+                                                class: "btn queue-mini-btn",
                                                 r#type: "button",
-                                                style: "width: 26px; height: 26px;",
                                                 title: tr(&ui_lang, "Play next in queue"),
                                                 disabled: is_current,
                                                 onclick: move |e: MouseEvent| {
@@ -248,9 +247,8 @@ fn QueueDrawerPanel(closing: bool) -> Element {
                                                 IconPlayNext { size: 15 }
                                             }
                                             button {
-                                                class: "icon-btn",
+                                                class: "btn queue-mini-btn",
                                                 r#type: "button",
-                                                style: "width: 26px; height: 26px;",
                                                 title: tr(&ui_lang, "Move up"),
                                                 disabled: i == 0,
                                                 onclick: move |e: MouseEvent| {
@@ -260,9 +258,8 @@ fn QueueDrawerPanel(closing: bool) -> Element {
                                                 IconChevronUp { size: 15 }
                                             }
                                             button {
-                                                class: "icon-btn",
+                                                class: "btn queue-mini-btn",
                                                 r#type: "button",
-                                                style: "width: 26px; height: 26px;",
                                                 title: tr(&ui_lang, "Move down"),
                                                 disabled: i + 1 >= q_len,
                                                 onclick: move |e: MouseEvent| {
@@ -272,9 +269,8 @@ fn QueueDrawerPanel(closing: bool) -> Element {
                                                 IconChevronDown { size: 15 }
                                             }
                                             button {
-                                                class: "icon-btn",
+                                                class: "btn queue-mini-btn",
                                                 r#type: "button",
-                                                style: "width: 26px; height: 26px;",
                                                 title: tr(&ui_lang, "Remove"),
                                                 onclick: move |e: MouseEvent| {
                                                     e.stop_propagation();
@@ -291,7 +287,7 @@ fn QueueDrawerPanel(closing: bool) -> Element {
                 }
 
                 div {
-                    style: "padding: 10px 14px; border-top: 1px solid var(--border); display: flex; flex-direction: column; gap: 8px;",
+                    style: "padding: 0.625rem 0.875rem; border-top: 1px solid var(--border); display: flex; flex-direction: column; gap: 0.5rem;",
                     if saving_pl() && has_web {
                         form {
                             style: "display: flex; flex-direction: column; gap: 6px;",
@@ -371,16 +367,16 @@ fn QueueDrawerPanel(closing: bool) -> Element {
                             },
                             input {
                                 class: "text-input",
-                                style: "min-width: 0; padding: 5px 8px; font-size: 12.5px;",
+                                style: "min-width: 0; padding: 0.3125rem 0.5rem; font-size: 0.78125rem;",
                                 placeholder: tr(&ui_lang, "New playlist name"),
                                 disabled: creating(),
                                 value: "{pl_name()}",
                                 oninput: move |e| pl_name.set(e.value()),
                             }
-                            div { class: "row-gap", style: "gap: 6px; justify-content: space-between;",
+                            div { class: "row-gap", style: "gap: 0.375rem; justify-content: space-between;",
                                 select {
                                     class: "select-ctrl",
-                                    style: "padding: 5px 8px; font-size: 12px;",
+                                    style: "padding: 0.3125rem 0.5rem; font-size: 0.75rem;",
                                     disabled: creating(),
                                     value: match pl_privacy() {
                                         PlaylistPrivacy::Public => "public",
@@ -411,18 +407,18 @@ fn QueueDrawerPanel(closing: bool) -> Element {
                                         {tr(&ui_lang, "Public")}
                                     }
                                 }
-                                div { class: "row-gap", style: "gap: 6px;",
+                                div { class: "row-gap", style: "gap: 0.375rem;",
                                     button {
                                         class: "btn btn-primary",
                                         r#type: "submit",
-                                        style: "padding: 5px 10px; font-size: 12px;",
+                                        style: "padding: 0.3125rem 0.625rem; font-size: 0.75rem;",
                                         disabled: creating(),
                                         {if creating() { tr(&ui_lang, "Creating...") } else { tr(&ui_lang, "Save") }}
                                     }
                                     button {
                                         class: "btn",
                                         r#type: "button",
-                                        style: "padding: 5px 9px; font-size: 12px;",
+                                        style: "padding: 0.3125rem 0.5625rem; font-size: 0.75rem;",
                                         disabled: creating(),
                                         onclick: move |_| {
                                             saving_pl.set(false);
@@ -435,11 +431,11 @@ fn QueueDrawerPanel(closing: bool) -> Element {
                             }
                         }
                     } else {
-                        div { class: "row-gap", style: "justify-content: space-between; gap: 8px;",
+                        div { class: "row-gap", style: "justify-content: space-between; gap: 0.5rem;",
                             button {
                                 class: "btn",
                                 r#type: "button",
-                                style: "padding: 5px 10px; font-size: 12px;",
+                                style: "padding: 0.3125rem 0.625rem; font-size: 0.75rem;",
                                 disabled: q_len == 0 || creating(),
                                 onclick: move |_| {
                                     if !*auth.has_web.peek() {
@@ -457,7 +453,7 @@ fn QueueDrawerPanel(closing: bool) -> Element {
                             }
                             if let Some((_, ref msg)) = saved_msg() {
                                 span {
-                                    style: "font-size: 12px; color: var(--text-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap;",
+                                    style: "font-size: 0.75rem; color: var(--text-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap;",
                                     title: "{msg}",
                                     "{msg}"
                                 }

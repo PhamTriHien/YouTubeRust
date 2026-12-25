@@ -94,7 +94,7 @@ pub fn VideoCard(
     on_channel: EventHandler<String>,
 ) -> Element {
     let ctx = use_context::<AppContext>();
-    let nav = use_context::<NavState>();
+    let mut nav = use_context::<NavState>();
     let mut auth = use_context::<AuthState>();
     let mut player = use_context::<PlayerState>();
     let card_cfg = use_memo(move || {
@@ -271,8 +271,7 @@ pub fn VideoCard(
                     }
                 } else {
                     div {
-                        class: "thumb-img",
-                        style: "display: flex; align-items: center; justify-content: center; color: var(--text-muted); font-size: 12px;",
+                        class: "thumb-img empty-thumb-fallback",
                         {crate::i18n::tr(&ui_lang, "No thumbnail")}
                     }
                 }
@@ -324,6 +323,11 @@ pub fn VideoCard(
                                                 return;
                                             }
                                             wl_remote_in.set(Some(true));
+                                            let lang = nav.settings.peek().ui_language.clone();
+                                            nav.show_toast(
+                                                crate::i18n::tr(&lang, "Saved to Watch Later"),
+                                                false,
+                                            );
                                             let next_seq = *wl_seq.peek() + 1;
                                             wl_seq.set(next_seq);
                                             wl_added.set(true);
@@ -340,7 +344,9 @@ pub fn VideoCard(
                                             if *track_id.peek() == vid_id
                                                 && *mem_auth_ver.peek() == req_auth_ver
                                             {
-                                                menu_feedback.set(Some(e.to_string()));
+                                                let msg = e.to_string();
+                                                nav.show_toast(msg.clone(), true);
+                                                menu_feedback.set(Some(msg));
                                             }
                                         }
                                     }
@@ -362,6 +368,8 @@ pub fn VideoCard(
                         onclick: move |e: MouseEvent| {
                             e.stop_propagation();
                             player.enqueue_next((*vid_next).clone());
+                            let lang = nav.settings.peek().ui_language.clone();
+                            nav.show_toast(crate::i18n::tr(&lang, "Play Next"), false);
                         },
                         IconPlayNext { size: 14 }
                     }
@@ -374,6 +382,8 @@ pub fn VideoCard(
                         onclick: move |e: MouseEvent| {
                             e.stop_propagation();
                             player.enqueue_end((*vid_end).clone());
+                            let lang = nav.settings.peek().ui_language.clone();
+                            nav.show_toast(crate::i18n::tr(&lang, "Added to queue"), false);
                         },
                         IconQueue { size: 14 }
                     }
@@ -414,9 +424,9 @@ pub fn VideoCard(
                     div {
                         class: "avatar-sm",
                         style: if ch_id.is_some() {
-                            "display: inline-flex; align-items: center; justify-content: center; font-size: 13px; font-weight: 700; color: var(--text-muted); cursor: pointer;"
+                            "display: inline-flex; align-items: center; justify-content: center; font-size: 0.8125rem; font-weight: 700; color: var(--text-muted); cursor: pointer;"
                         } else {
-                            "display: inline-flex; align-items: center; justify-content: center; font-size: 13px; font-weight: 700; color: var(--text-muted);"
+                            "display: inline-flex; align-items: center; justify-content: center; font-size: 0.8125rem; font-weight: 700; color: var(--text-muted);"
                         },
                         onclick: {
                             let ch = ch_id.clone();
@@ -542,6 +552,13 @@ pub fn VideoCard(
                                                 Ok(()) => {
                                                     let next_state = !currently_in;
                                                     wl_remote_in.set(Some(next_state));
+                                                    let lang = nav.settings.peek().ui_language.clone();
+                                                    let msg = if next_state {
+                                                        crate::i18n::tr(&lang, "Saved to Watch Later")
+                                                    } else {
+                                                        crate::i18n::tr(&lang, "Removed from playlist")
+                                                    };
+                                                    nav.show_toast(msg, false);
                                                     if !next_state {
                                                         wl_added.set(false);
                                                     }
@@ -557,7 +574,9 @@ pub fn VideoCard(
                                                 }
                                                 Err(e) => {
                                                     tracing::warn!(video_id = %video_id, error = %e, "Watch Later toggle failed");
-                                                    menu_feedback.set(Some(e.to_string()));
+                                                    let msg = e.to_string();
+                                                    nav.show_toast(msg.clone(), true);
+                                                    menu_feedback.set(Some(msg));
                                                 }
                                             }
                                         });
@@ -615,12 +634,12 @@ pub fn VideoCard(
 
                             if show_pl_sub() {
                                 div {
-                                    style: "padding: 4px 6px; margin: 2px 0 4px; border-top: 1px solid var(--border); border-bottom: 1px solid var(--border); max-height: 150px; overflow-y: auto;",
+                                    style: "padding: 0.25rem 0.375rem; margin: 0.125rem 0 0.25rem; border-top: 1px solid var(--border); border-bottom: 1px solid var(--border); max-height: 9.375rem; overflow-y: auto;",
                                     if !has_web {
                                         button {
                                             class: "popover-item",
                                             r#type: "button",
-                                            style: "font-size: 12.5px; padding: 5px 8px;",
+                                            style: "font-size: 0.78125rem; padding: 0.3125rem 0.5rem;",
                                             onclick: move |_| {
                                                 menu_open.set(false);
                                                 show_pl_sub.set(false);
@@ -641,7 +660,7 @@ pub fn VideoCard(
                                     } else if mem_loading() {
                                         div {
                                             class: "card-sub",
-                                            style: "padding: 5px 8px; font-size: 12px;",
+                                            style: "padding: 0.3125rem 0.5rem; font-size: 0.75rem;",
                                             {crate::i18n::tr(&ui_lang, "Loading...")}
                                         }
                                     } else {
@@ -651,7 +670,7 @@ pub fn VideoCard(
                                                     rsx! {
                                                         div {
                                                             class: "card-sub",
-                                                            style: "padding: 5px 8px; font-size: 12px;",
+                                                            style: "padding: 0.3125rem 0.5rem; font-size: 0.75rem;",
                                                             {crate::i18n::tr(&ui_lang, "No YouTube playlists found.")}
                                                         }
                                                     }
@@ -667,7 +686,7 @@ pub fn VideoCard(
                                                                         class: "popover-item",
                                                                         key: "card-pl-{pid}",
                                                                         r#type: "button",
-                                                                        style: "font-size: 12.5px; padding: 5px 8px;",
+                                                                        style: "font-size: 0.78125rem; padding: 0.3125rem 0.5rem;",
                                                                         onclick: move |_| {
                                                                             menu_feedback.set(None);
                                                                             let yt = yt_pl.clone();
@@ -729,13 +748,13 @@ pub fn VideoCard(
                                             Some(Err(err)) => rsx! {
                                                 div {
                                                     class: "card-sub",
-                                                    style: "padding: 5px 8px; font-size: 12px; color: var(--err-text);",
+                                                    style: "padding: 0.3125rem 0.5rem; font-size: 0.75rem; color: var(--err-text);",
                                                     "{err}"
                                                 }
                                                 button {
                                                     class: "popover-item",
                                                     r#type: "button",
-                                                    style: "font-size: 12px; padding: 4px 8px;",
+                                                    style: "font-size: 0.75rem; padding: 0.25rem 0.5rem;",
                                                     onclick: {
                                                         let yt = ctx.yt.clone();
                                                         let vid = vid_menu_pl.id.clone();
@@ -768,10 +787,12 @@ pub fn VideoCard(
                                 r#type: "button",
                                 onclick: move |_| {
                                     player.enqueue_next((*vid_menu_next).clone());
+                                    let lang = nav.settings.peek().ui_language.clone();
+                                    nav.show_toast(crate::i18n::tr(&lang, "Play Next"), false);
                                     menu_open.set(false);
                                     show_pl_sub.set(false);
                                 },
-                                span { style: "display: inline-flex; align-items: center; gap: 8px;",
+                                span { style: "display: inline-flex; align-items: center; gap: 0.5rem;",
                                     IconPlayNext { size: 15 }
                                     span { {crate::i18n::tr(&ui_lang, "Play Next")} }
                                 }
@@ -782,6 +803,8 @@ pub fn VideoCard(
                                 r#type: "button",
                                 onclick: move |_| {
                                     player.enqueue_end((*vid_menu_end).clone());
+                                    let lang = nav.settings.peek().ui_language.clone();
+                                    nav.show_toast(crate::i18n::tr(&lang, "Added to queue"), false);
                                     menu_open.set(false);
                                     show_pl_sub.set(false);
                                 },
@@ -858,6 +881,8 @@ pub fn VideoCard(
                                 r#type: "button",
                                 onclick: move |_| {
                                     copy_to_clipboard(&video_url);
+                                    let lang = nav.settings.peek().ui_language.clone();
+                                    nav.show_toast(crate::i18n::tr(&lang, "Link copied"), false);
                                     menu_open.set(false);
                                     show_pl_sub.set(false);
                                 },
@@ -886,7 +911,7 @@ pub fn VideoCard(
                             if let Some(msg) = menu_feedback() {
                                 div {
                                     class: "card-sub",
-                                    style: "padding: 4px 8px; font-size: 11.5px; color: var(--info);",
+                                    style: "padding: 0.25rem 0.5rem; font-size: 0.71875rem; color: var(--info);",
                                     "{msg}"
                                 }
                             }
@@ -962,7 +987,8 @@ pub fn ShortCard(video: VideoItem, on_open: EventHandler<VideoItem>) -> Element 
                     }
                 } else {
                     div {
-                        style: "width: 100%; height: 100%; display: flex; align-items: center; justify-content: center; color: var(--text-muted); font-size: 12px;",
+                        class: "empty-thumb-fallback",
+                        style: "width: 100%; height: 100%;",
                         {crate::i18n::tr(&ui_lang, "Short")}
                     }
                 }
@@ -1021,13 +1047,13 @@ pub fn ChannelCard(channel: ChannelItem, on_open: EventHandler<String>) -> Eleme
             } else {
                 div {
                     class: "avatar-lg",
-                    style: "display: inline-flex; align-items: center; justify-content: center; font-size: 22px; font-weight: 700; color: var(--text-muted); flex-shrink: 0;",
+                    style: "display: inline-flex; align-items: center; justify-content: center; font-size: 1.375rem; font-weight: 700; color: var(--text-muted); flex-shrink: 0;",
                     "{ch_initial}"
                 }
             }
             div { style: "min-width: 0; flex: 1;",
-                div { class: "row-gap", style: "gap: 6px;",
-                    span { style: "font-weight: 700; font-size: 16px;", "{channel.name}" }
+                div { class: "row-gap", style: "gap: 0.375rem;",
+                    span { style: "font-weight: 700; font-size: 1rem;", "{channel.name}" }
                     if channel.is_verified {
                         span {
                             style: "display: inline-flex; align-items: center; color: var(--text-muted);",
@@ -1144,8 +1170,7 @@ pub fn PlaylistCard(playlist: PlaylistItem, on_open: EventHandler<String>) -> El
                     }
                 } else {
                     div {
-                        class: "thumb-img",
-                        style: "display: flex; align-items: center; justify-content: center; color: var(--text-muted); font-size: 12px;",
+                        class: "thumb-img empty-thumb-fallback",
                         "{type_label}"
                     }
                 }
@@ -1260,9 +1285,9 @@ pub fn PostCard(post: PostItem, on_channel: EventHandler<String>) -> Element {
                     div {
                         class: "avatar-sm",
                         style: if author_cid.is_some() {
-                            "display: inline-flex; align-items: center; justify-content: center; font-size: 13px; font-weight: 700; color: var(--text-muted); cursor: pointer;"
+                            "display: inline-flex; align-items: center; justify-content: center; font-size: 0.8125rem; font-weight: 700; color: var(--text-muted); cursor: pointer;"
                         } else {
-                            "display: inline-flex; align-items: center; justify-content: center; font-size: 13px; font-weight: 700; color: var(--text-muted);"
+                            "display: inline-flex; align-items: center; justify-content: center; font-size: 0.8125rem; font-weight: 700; color: var(--text-muted);"
                         },
                         onclick: {
                             let ch = author_cid.clone();
@@ -1294,7 +1319,7 @@ pub fn PostCard(post: PostItem, on_channel: EventHandler<String>) -> Element {
             }
 
             if !post.content.trim().is_empty() {
-                div { style: "white-space: pre-wrap; word-break: break-word; font-size: 14px;",
+                div { style: "white-space: pre-wrap; word-break: break-word; font-size: 0.875rem;",
                     {super::pages::render_rich_text(&post.content, use_context::<PlayerState>(), nav, ctx.yt.clone())}
                 }
             }
@@ -1351,7 +1376,7 @@ pub fn PostCard(post: PostItem, on_channel: EventHandler<String>) -> Element {
                                     span { style: "position: relative; z-index: 1;", "{choice.text}" }
                                     if let Some(rt) = right_txt {
                                         span {
-                                            style: "position: relative; z-index: 1; font-size: 12px; color: var(--text-muted); flex-shrink: 0;",
+                                            style: "position: relative; z-index: 1; font-size: 0.75rem; color: var(--text-muted); flex-shrink: 0;",
                                             "{rt}"
                                         }
                                     }
@@ -1360,20 +1385,20 @@ pub fn PostCard(post: PostItem, on_channel: EventHandler<String>) -> Element {
                         }
                     }
                     if let Some(total) = post.poll_total_votes.as_deref().filter(|s| !s.trim().is_empty()) {
-                        div { class: "card-sub", style: "font-size: 12px;", "{total}" }
+                        div { class: "card-sub", style: "font-size: 0.75rem;", "{total}" }
                     }
                 }
             } else if !post.poll_options.is_empty() {
-                div { style: "display: flex; flex-direction: column; gap: 6px;",
+                div { style: "display: flex; flex-direction: column; gap: 0.375rem;",
                     for (idx, opt) in post.poll_options.iter().enumerate() {
                         div {
                             key: "poll-txt-{idx}",
-                            style: "padding: 8px 12px; border-radius: 8px; background: var(--bg-card); border: 1px solid var(--border); font-size: 13px;",
+                            style: "padding: 0.5rem 0.75rem; border-radius: 0.5rem; background: var(--bg-card); border: 1px solid var(--border); font-size: 0.8125rem;",
                             "{opt}"
                         }
                     }
                     if let Some(total) = post.poll_total_votes.as_deref().filter(|s| !s.trim().is_empty()) {
-                        div { class: "card-sub", style: "font-size: 12px;", "{total}" }
+                        div { class: "card-sub", style: "font-size: 0.75rem;", "{total}" }
                     }
                 }
             }
@@ -1419,7 +1444,7 @@ pub fn PostCard(post: PostItem, on_channel: EventHandler<String>) -> Element {
                                 }
                             }
                             div { style: "min-width: 0; flex: 1;",
-                                div { style: "font-weight: 600; font-size: 13.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;", "{title}" }
+                                div { style: "font-weight: 600; font-size: 0.84375rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;", "{title}" }
                                 div { class: "card-sub", style: "margin-top: 2px;",
                                     if !channel_name.trim().is_empty() {
                                         span { "{channel_name}" }
@@ -1467,7 +1492,7 @@ pub fn PostCard(post: PostItem, on_channel: EventHandler<String>) -> Element {
                                 }
                             }
                             div { style: "min-width: 0; flex: 1;",
-                                div { style: "font-weight: 600; font-size: 13.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;", "{title}" }
+                                div { style: "font-weight: 600; font-size: 0.84375rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;", "{title}" }
                                 div { class: "card-sub", style: "margin-top: 2px;",
                                     if let Some(ch) = ch_name.as_deref().filter(|s| !s.trim().is_empty()) {
                                         span { "{ch}" }
@@ -1492,7 +1517,7 @@ pub fn PostCard(post: PostItem, on_channel: EventHandler<String>) -> Element {
                         button {
                             class: if is_liked() { "btn btn-active" } else { "btn" },
                             r#type: "button",
-                            style: "padding: 4px 10px; font-size: 12.5px;",
+                            style: "padding: 0.25rem 0.625rem; font-size: 0.78125rem;",
                             onclick: {
                                 let yt = ctx.yt.clone();
                                 let like_tok = post.like_token.clone();
@@ -1537,7 +1562,7 @@ pub fn PostCard(post: PostItem, on_channel: EventHandler<String>) -> Element {
                         button {
                             class: if comments_open() { "btn btn-active" } else { "btn" },
                             r#type: "button",
-                            style: "padding: 4px 10px; font-size: 12.5px;",
+                            style: "padding: 0.25rem 0.625rem; font-size: 0.78125rem;",
                             onclick: move |_| {
                                 let cur = *comments_open.peek();
                                 comments_open.set(!cur);
@@ -1553,7 +1578,7 @@ pub fn PostCard(post: PostItem, on_channel: EventHandler<String>) -> Element {
             }
 
             if let Some(err) = post_err() {
-                div { class: "status-box status-err", style: "padding: 6px 10px; font-size: 12px;", "{err}" }
+                div { class: "status-box status-err", style: "padding: 0.375rem 0.625rem; font-size: 0.75rem;", "{err}" }
             }
 
             if comments_open() {

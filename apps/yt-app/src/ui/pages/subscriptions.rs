@@ -1,4 +1,4 @@
-use crate::state::{AppContext, AuthState, NavState, Route};
+use crate::state::{AppContext, AuthState, FeedSnapshot, NavState, Route};
 use crate::ui::cards::VideoCard;
 use crate::ui::icons::*;
 use dioxus::prelude::*;
@@ -47,8 +47,30 @@ pub fn SubscriptionsPage() -> Element {
     let mut selected_channel = use_signal(|| None::<(String, String)>);
     let mut unwatched_only = use_signal(|| false);
 
-    let mut yt_items = use_signal(Vec::<VideoItem>::new);
-    let mut yt_cont = use_signal(|| None::<String>);
+    let initial_signed = *auth.signed_in.peek();
+    let initial_ver = *auth.version.peek();
+    let initial_snap = if initial_signed {
+        ctx.get_feed_snapshot("subscriptions", initial_ver)
+            .filter(|s| !s.items.is_empty())
+    } else {
+        None
+    };
+
+    let mut yt_items = use_signal(|| {
+        initial_snap
+            .as_ref()
+            .map(|s| {
+                s.items
+                    .iter()
+                    .filter_map(|it| match it {
+                        Item::Video(v) => Some(v.clone()),
+                        _ => None,
+                    })
+                    .collect::<Vec<VideoItem>>()
+            })
+            .unwrap_or_default()
+    });
+    let mut yt_cont = use_signal(|| initial_snap.as_ref().and_then(|s| s.continuation.clone()));
     let mut yt_loading = use_signal(|| false);
     let mut yt_loading_more = use_signal(|| false);
     let mut yt_error = use_signal(|| None::<String>);
@@ -63,7 +85,7 @@ pub fn SubscriptionsPage() -> Element {
     });
 
     let mut last_subs_auth_ver = use_signal(|| None::<u64>);
-    let mut last_yt_key = use_signal(|| None::<(u64, u64)>);
+    let mut last_yt_key = use_signal(|| initial_snap.as_ref().map(|_| (initial_ver, 0u64)));
 
     let ctx_subs = ctx.clone();
     let mut nav_subs = nav;
@@ -141,6 +163,7 @@ pub fn SubscriptionsPage() -> Element {
         inf_triggered.set(None);
 
         let yt = ctx_yt.yt.clone();
+        let ctx_save = ctx_yt.clone();
         spawn(async move {
             match yt.subscriptions_feed().await {
                 Ok(page) => {
@@ -153,6 +176,21 @@ pub fn SubscriptionsPage() -> Element {
                                 _ => None,
                             })
                             .collect();
+                        if !videos.is_empty() {
+                            ctx_save.put_feed_snapshot(
+                                "subscriptions".to_string(),
+                                FeedSnapshot {
+                                    auth_ver: ver,
+                                    selected_tab: "youtube".to_string(),
+                                    active_chip_title: None,
+                                    selected_chip: None,
+                                    home_chips: Vec::new(),
+                                    items: videos.iter().cloned().map(Item::Video).collect(),
+                                    continuation: page.continuation.clone(),
+                                    updated_at: std::time::Instant::now(),
+                                },
+                            );
+                        }
                         yt_items.set(videos);
                         yt_cont.set(page.continuation);
                         yt_loading.set(false);
@@ -169,7 +207,7 @@ pub fn SubscriptionsPage() -> Element {
     });
 
     let run_yt_load_more = {
-        let yt = ctx.yt.clone();
+        let ctx_more = ctx.clone();
         move |token: String| {
             if *yt_loading_more.peek() {
                 return;
@@ -177,21 +215,40 @@ pub fn SubscriptionsPage() -> Element {
             let seq = *yt_seq.peek();
             yt_loading_more.set(true);
             yt_more_error.set(None);
-            let yt = yt.clone();
+            let yt = ctx_more.yt.clone();
+            let ctx_save = ctx_more.clone();
             spawn(async move {
                 let res = yt.authed_browse_continue(&token).await;
                 if *yt_seq.peek() == seq {
                     match res {
                         Ok(page) => {
-                            let mut existing = yt_items.write();
-                            let mut seen: HashSet<String> =
-                                existing.iter().map(|v| v.id.clone()).collect();
-                            for it in page.items {
-                                if let Item::Video(v) = it
-                                    && seen.insert(v.id.clone())
-                                {
-                                    existing.push(v);
+                            let snap_items: Vec<Item> = {
+                                let mut existing = yt_items.write();
+                                let mut seen: HashSet<String> =
+                                    existing.iter().map(|v| v.id.clone()).collect();
+                                for it in page.items {
+                                    if let Item::Video(v) = it
+                                        && seen.insert(v.id.clone())
+                                    {
+                                        existing.push(v);
+                                    }
                                 }
+                                existing.iter().cloned().map(Item::Video).collect()
+                            };
+                            if !snap_items.is_empty() {
+                                ctx_save.put_feed_snapshot(
+                                    "subscriptions".to_string(),
+                                    FeedSnapshot {
+                                        auth_ver: *auth.version.peek(),
+                                        selected_tab: "youtube".to_string(),
+                                        active_chip_title: None,
+                                        selected_chip: None,
+                                        home_chips: Vec::new(),
+                                        items: snap_items,
+                                        continuation: page.continuation.clone(),
+                                        updated_at: std::time::Instant::now(),
+                                    },
+                                );
                             }
                             yt_cont.set(page.continuation);
                         }
@@ -303,14 +360,14 @@ pub fn SubscriptionsPage() -> Element {
 
     if !signed_in {
         return rsx! {
-            div { class: "row-gap", style: "justify-content: space-between; margin-bottom: 14px;",
-                h1 { style: "font-size: 20px; font-weight: 700;", {crate::i18n::tr(&ui_lang, "Subscriptions")} }
+            div { class: "row-gap", style: "justify-content: space-between; margin-bottom: 0.875rem;",
+                h1 { style: "font-size: 1.25rem; font-weight: 700;", {crate::i18n::tr(&ui_lang, "Subscriptions")} }
             }
             div { class: "status-box",
                 p { {crate::i18n::tr(&ui_lang, "Sign in to sync your YouTube subscriptions")} }
                 button {
                     class: "btn btn-primary",
-                    style: "margin-top: 10px;",
+                    style: "margin-top: 0.625rem;",
                     onclick: move |_| auth.open_add_account(),
                     {crate::i18n::tr(&ui_lang, "Sign in")}
                 }
@@ -319,8 +376,8 @@ pub fn SubscriptionsPage() -> Element {
     }
 
     rsx! {
-        div { class: "row-gap", style: "justify-content: space-between; margin-bottom: 14px;",
-            h1 { style: "font-size: 20px; font-weight: 700;", {crate::i18n::tr(&ui_lang, "Subscriptions")} }
+        div { class: "row-gap", style: "justify-content: space-between; margin-bottom: 0.875rem;",
+            h1 { style: "font-size: 1.25rem; font-weight: 700;", {crate::i18n::tr(&ui_lang, "Subscriptions")} }
             div { class: "row-gap",
                 if !progress_text().is_empty() {
                     span { class: "card-sub", "{progress_text()}" }
@@ -360,10 +417,15 @@ pub fn SubscriptionsPage() -> Element {
                     button {
                         class: "btn btn-primary",
                         disabled: yt_loading(),
-                        onclick: move |_| {
-                            last_yt_key.set(None);
-                            let n = *yt_reload_tick.peek() + 1;
-                            yt_reload_tick.set(n);
+                        onclick: {
+                            let ctx_refresh = ctx.clone();
+                            move |_| {
+                                ctx_refresh.yt.clear_page_cache();
+                                ctx_refresh.clear_feed_snapshots();
+                                last_yt_key.set(None);
+                                let n = *yt_reload_tick.peek() + 1;
+                                yt_reload_tick.set(n);
+                            }
                         },
                         IconRefresh { size: 15 }
                         span { {if yt_loading() { crate::i18n::tr(&ui_lang, "Refreshing...") } else { crate::i18n::tr(&ui_lang, "Refresh") }} }
@@ -435,7 +497,7 @@ pub fn SubscriptionsPage() -> Element {
                                 } else {
                                     span {
                                         class: "avatar-xs",
-                                        style: "display: inline-flex; align-items: center; justify-content: center; font-size: 11px; font-weight: 700;",
+                                        style: "display: inline-flex; align-items: center; justify-content: center; font-size: 0.6875rem; font-weight: 700;",
                                         "{init}"
                                     }
                                 }
@@ -452,11 +514,16 @@ pub fn SubscriptionsPage() -> Element {
                 p { "{err}" }
                 button {
                     class: "btn",
-                    style: "margin-top: 10px;",
-                    onclick: move |_| {
-                        last_yt_key.set(None);
-                        let n = *yt_reload_tick.peek() + 1;
-                        yt_reload_tick.set(n);
+                    style: "margin-top: 0.625rem;",
+                    onclick: {
+                        let ctx_retry = ctx.clone();
+                        move |_| {
+                            ctx_retry.yt.clear_page_cache();
+                            ctx_retry.clear_feed_snapshots();
+                            last_yt_key.set(None);
+                            let n = *yt_reload_tick.peek() + 1;
+                            yt_reload_tick.set(n);
+                        }
                     },
                     {crate::i18n::tr(&ui_lang, "Retry")}
                 }

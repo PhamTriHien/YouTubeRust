@@ -270,7 +270,7 @@ pub fn PlaylistPage(playlist_id: String) -> Element {
                 p { {crate::i18n::tr(&ui_lang, "Watch Later requires Browser or Cookies sign-in")} }
                 button {
                     class: "btn btn-primary",
-                    style: "margin-top: 10px;",
+                    style: "margin-top: 0.625rem;",
                     r#type: "button",
                     onclick: move |_| {
                         if signed_in {
@@ -295,7 +295,7 @@ pub fn PlaylistPage(playlist_id: String) -> Element {
                 p { {crate::i18n::tr(&ui_lang, "Sign in to view Liked Videos")} }
                 button {
                     class: "btn btn-primary",
-                    style: "margin-top: 10px;",
+                    style: "margin-top: 0.625rem;",
                     r#type: "button",
                     onclick: move |_| auth.open_add_account(),
                     {crate::i18n::tr(&ui_lang, "Sign in")}
@@ -310,7 +310,7 @@ pub fn PlaylistPage(playlist_id: String) -> Element {
                 p { "{err}" }
                 button {
                     class: "btn",
-                    style: "margin-top: 10px;",
+                    style: "margin-top: 0.625rem;",
                     onclick: move |_| {
                         let n = *reload_tick.peek() + 1;
                         reload_tick.set(n);
@@ -344,7 +344,7 @@ pub fn PlaylistPage(playlist_id: String) -> Element {
     rsx! {
         div { class: "channel-header",
             div {
-                h1 { style: "font-size: 22px; font-weight: 700;", "{display_title}" }
+                h1 { style: "font-size: 1.375rem; font-weight: 700;", "{display_title}" }
                 if let Some(sub) = subtitle() {
                     div { class: "card-sub", "{sub}" }
                 }
@@ -358,6 +358,7 @@ pub fn PlaylistPage(playlist_id: String) -> Element {
                         onclick: {
                             let yt = ctx.yt.clone();
                             let pid = clean_pid.clone();
+                            let ui_lang = ui_lang.clone();
                             move |_| {
                                 if !*auth.signed_in.peek() {
                                     auth.open_add_account();
@@ -375,6 +376,7 @@ pub fn PlaylistPage(playlist_id: String) -> Element {
                                 action_msg.set(None);
                                 let yt = yt.clone();
                                 let pid = pid.clone();
+                                let ui_lang = ui_lang.clone();
                                 spawn(async move {
                                     match yt.playlist_save_to_library(&pid, !currently_saved).await {
                                         Ok(()) => {
@@ -383,6 +385,13 @@ pub fn PlaylistPage(playlist_id: String) -> Element {
                                                 auth,
                                             )
                                             .await;
+                                            let mut nav = nav;
+                                            let msg = if currently_saved {
+                                                crate::i18n::tr(&ui_lang, "Removed from playlist")
+                                            } else {
+                                                crate::i18n::tr(&ui_lang, "Saved")
+                                            };
+                                            nav.show_toast(msg, false);
                                         }
                                         Err(e) => {
                                             action_msg.set(Some((true, e.to_string())));
@@ -404,7 +413,7 @@ pub fn PlaylistPage(playlist_id: String) -> Element {
                 if can_manage_remote {
                     if confirm_delete() {
                         div { class: "confirm-inline",
-                            span { style: "font-size: 13px;", {crate::i18n::tr(&ui_lang, "Delete?")} }
+                            span { style: "font-size: 0.8125rem;", {crate::i18n::tr(&ui_lang, "Delete?")} }
                             button {
                                 class: "btn btn-accent",
                                 disabled: deleting(),
@@ -499,10 +508,7 @@ pub fn PlaylistPage(playlist_id: String) -> Element {
                                 for v in list_all.iter().cloned() {
                                     player.enqueue_end(v);
                                 }
-                                action_msg.set(Some((
-                                    false,
-                                    format!("{added_lbl}: {count}"),
-                                )));
+                                nav.show_toast(format!("{added_lbl}: {count}"), false);
                             }
                         },
                         IconQueue { size: 16 }
@@ -516,7 +522,7 @@ pub fn PlaylistPage(playlist_id: String) -> Element {
             if renaming() {
                 form {
                     class: "row-gap",
-                    style: "margin-bottom: 14px;",
+                    style: "margin-bottom: 0.875rem;",
                     onsubmit: {
                         let yt = ctx.yt.clone();
                         let pid = clean_pid.clone();
@@ -548,7 +554,7 @@ pub fn PlaylistPage(playlist_id: String) -> Element {
                                         .await;
                                         let mut nav = nav;
                                         nav.bump_playlists();
-                                        action_msg.set(Some((false, msg)));
+                                        nav.show_toast(msg, false);
                                     }
                                     Err(e) => {
                                         action_msg.set(Some((true, e.to_string())));
@@ -578,7 +584,7 @@ pub fn PlaylistPage(playlist_id: String) -> Element {
                     }
                 }
             } else {
-                div { style: "margin-bottom: 14px;",
+                div { style: "margin-bottom: 0.875rem;",
                     button {
                         class: "btn",
                         onclick: move |_| {
@@ -593,7 +599,7 @@ pub fn PlaylistPage(playlist_id: String) -> Element {
 
             form {
                 class: "row-gap",
-                style: "margin-bottom: 14px; flex-wrap: wrap; align-items: center;",
+                style: "margin-bottom: 0.875rem; flex-wrap: wrap; align-items: center;",
                 onsubmit: {
                     let yt = ctx.yt.clone();
                     let pid = clean_pid.clone();
@@ -619,7 +625,8 @@ pub fn PlaylistPage(playlist_id: String) -> Element {
                                         Some(desc)
                                     };
                                     subtitle.set(next_sub);
-                                    action_msg.set(Some((false, meta_msg)));
+                                    let mut nav = nav;
+                                    nav.show_toast(meta_msg, false);
                                 }
                                 Err(e) => {
                                     action_msg.set(Some((true, e.to_string())));
@@ -629,7 +636,7 @@ pub fn PlaylistPage(playlist_id: String) -> Element {
                         });
                     }
                 },
-                label { style: "font-size: 13px; color: var(--text-muted);",
+                label { style: "font-size: 0.8125rem; color: var(--text-muted);",
                     {crate::i18n::tr(&ui_lang, "Privacy")}
                 }
                 select {
@@ -672,7 +679,7 @@ pub fn PlaylistPage(playlist_id: String) -> Element {
                 }
                 input {
                     class: "text-input",
-                    style: "min-width: 220px; flex: 1;",
+                    style: "min-width: 13.75rem; flex: 1;",
                     placeholder: crate::i18n::tr(&ui_lang, "Edit description"),
                     value: "{desc_draft()}",
                     oninput: move |e| desc_draft.set(e.value()),
@@ -689,8 +696,8 @@ pub fn PlaylistPage(playlist_id: String) -> Element {
 
         if let Some((is_err, msg)) = action_msg() {
             div {
-                class: if is_err { "status-box status-err" } else { "status-box" },
-                style: "padding: 8px 12px; margin-bottom: 12px;",
+                class: if is_err { "status-box status-err status-box-compact" } else { "status-box status-box-compact" },
+                style: "margin-bottom: 0.75rem;",
                 "{msg}"
             }
         }
@@ -717,7 +724,7 @@ pub fn PlaylistPage(playlist_id: String) -> Element {
                                     on_channel: move |cid: String| nav.navigate(Route::Channel { channel_id: cid }),
                                 }
                                 if can_edit_remote && let Some(svid) = set_vid {
-                                    div { class: "row-gap", style: "margin-top: 6px; gap: 6px;",
+                                    div { class: "row-gap", style: "margin-top: 0.375rem; gap: 0.375rem;",
                                         if can_manage_remote {
                                             {
                                                 let pred_up = if vidx >= 2 {
@@ -735,7 +742,7 @@ pub fn PlaylistPage(playlist_id: String) -> Element {
                                                 rsx! {
                                                     button {
                                                         class: "btn",
-                                                        style: "padding: 4px 10px; font-size: 12px;",
+                                                        style: "padding: 0.25rem 0.625rem; font-size: 0.75rem;",
                                                         title: crate::i18n::tr(&ui_lang, "Move up"),
                                                         aria_label: crate::i18n::tr(&ui_lang, "Move up"),
                                                         disabled: !can_move_up || reordering_remote(),
@@ -748,7 +755,7 @@ pub fn PlaylistPage(playlist_id: String) -> Element {
                                                     }
                                                     button {
                                                         class: "btn",
-                                                        style: "padding: 4px 10px; font-size: 12px;",
+                                                        style: "padding: 0.25rem 0.625rem; font-size: 0.75rem;",
                                                         title: crate::i18n::tr(&ui_lang, "Move down"),
                                                         aria_label: crate::i18n::tr(&ui_lang, "Move down"),
                                                         disabled: !can_move_down || reordering_remote(),
@@ -764,11 +771,12 @@ pub fn PlaylistPage(playlist_id: String) -> Element {
                                         }
                                         button {
                                             class: "btn",
-                                            style: "padding: 4px 10px; font-size: 12px;",
+                                            style: "padding: 0.25rem 0.625rem; font-size: 0.75rem;",
                                             disabled: removing_svid().as_deref() == Some(svid.as_str()),
                                             onclick: {
                                                 let yt = ctx.yt.clone();
                                                 let pid = clean_pid.clone();
+                                                let rm_msg = crate::i18n::tr(&ui_lang, "Removed from playlist").to_string();
                                                 move |_| {
                                                     if removing_svid.peek().as_deref() == Some(svid.as_str()) {
                                                         return;
@@ -776,6 +784,7 @@ pub fn PlaylistPage(playlist_id: String) -> Element {
                                                     let yt = yt.clone();
                                                     let pid = pid.clone();
                                                     let svid = svid.clone();
+                                                    let rm_msg = rm_msg.clone();
                                                     removing_svid.set(Some(svid.clone()));
                                                     action_msg.set(None);
                                                     spawn(async move {
@@ -784,6 +793,8 @@ pub fn PlaylistPage(playlist_id: String) -> Element {
                                                                 videos.write().retain(|x| {
                                                                     x.set_video_id.as_deref() != Some(svid.as_str())
                                                                 });
+                                                                let mut nav = nav;
+                                                                nav.show_toast(rm_msg, false);
                                                             }
                                                             Err(e) => {
                                                                 action_msg.set(Some((true, e.to_string())));

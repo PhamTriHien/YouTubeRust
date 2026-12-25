@@ -1,9 +1,9 @@
-use crate::state::{AppContext, AuthState, NavState, Route};
+use crate::state::{AppContext, AuthState, FeedSnapshot, NavState, Route};
 use crate::ui::cards::{PlaylistCard, ShortCard, VideoCard};
 use crate::ui::icons::*;
 use dioxus::prelude::*;
 use std::collections::HashSet;
-use yt_core::{HomeChip, Item, VideoItem, explore_categories};
+use yt_core::{Item, VideoItem, explore_categories};
 use yt_store::is_filtered;
 
 const TAB_YT_HOME: &str = "__yt_home__";
@@ -26,13 +26,36 @@ pub fn HomePage() -> Element {
     let categories = explore_categories();
     let initial_signed = *auth.signed_in.peek();
     let initial_ver = *auth.version.peek();
+    let initial_home_tick = *nav.home_refresh_tick.peek();
+    let initial_snap = ctx
+        .get_feed_snapshot("home", initial_ver)
+        .filter(|s| !s.items.is_empty());
 
-    let mut selected_tab = use_signal(|| TAB_YT_HOME.to_string());
-    let mut selected_chip = use_signal(|| None::<(Option<String>, Option<String>)>);
-    let mut active_chip_title = use_signal(|| None::<String>);
-    let mut home_chips = use_signal(Vec::<HomeChip>::new);
-    let mut items = use_signal(Vec::<Item>::new);
-    let mut continuation = use_signal(|| None::<String>);
+    let mut selected_tab = use_signal(|| {
+        initial_snap
+            .as_ref()
+            .map(|s| s.selected_tab.clone())
+            .unwrap_or_else(|| TAB_YT_HOME.to_string())
+    });
+    let mut selected_chip = use_signal(|| initial_snap.as_ref().and_then(|s| s.selected_chip.clone()));
+    let mut active_chip_title = use_signal(|| {
+        initial_snap
+            .as_ref()
+            .and_then(|s| s.active_chip_title.clone())
+    });
+    let mut home_chips = use_signal(|| {
+        initial_snap
+            .as_ref()
+            .map(|s| s.home_chips.clone())
+            .unwrap_or_default()
+    });
+    let mut items = use_signal(|| {
+        initial_snap
+            .as_ref()
+            .map(|s| s.items.clone())
+            .unwrap_or_default()
+    });
+    let mut continuation = use_signal(|| initial_snap.as_ref().and_then(|s| s.continuation.clone()));
     let mut loading = use_signal(|| false);
     let mut loading_more = use_signal(|| false);
     let mut error = use_signal(|| None::<String>);
@@ -42,12 +65,22 @@ pub fn HomePage() -> Element {
 
     let mut prev_signed = use_signal(|| initial_signed);
     let mut prev_auth_ver = use_signal(|| initial_ver);
-    let mut prev_home_tick = use_signal(|| *nav.home_refresh_tick.peek());
+    let mut prev_home_tick = use_signal(|| initial_home_tick);
     let mut load_seq = use_signal(|| 0u64);
     let mut inf_epoch = use_signal(|| 0u64);
     let mut inf_triggered = use_signal(|| None::<String>);
-    let mut last_fetch =
-        use_signal(|| None::<(String, Option<(Option<String>, Option<String>)>, bool, u64, u64, u64)>);
+    let mut last_fetch = use_signal(|| {
+        initial_snap.as_ref().map(|s| {
+            (
+                s.selected_tab.clone(),
+                s.selected_chip.clone(),
+                initial_signed,
+                initial_ver,
+                0u64,
+                initial_home_tick,
+            )
+        })
+    });
 
     use_drop(|| {
         crate::ui::shell::stop_infinite_observer("yt-inf-home");
@@ -62,6 +95,7 @@ pub fn HomePage() -> Element {
         if home_tick != *prev_home_tick.peek() {
             prev_home_tick.set(home_tick);
             ctx_load.yt.clear_page_cache();
+            ctx_load.clear_feed_snapshots();
         }
         let was_signed = *prev_signed.peek();
         let prev_ver = *prev_auth_ver.peek();
@@ -107,6 +141,7 @@ pub fn HomePage() -> Element {
         }
 
         let yt = ctx_load.yt.clone();
+        let ctx_save = ctx_load.clone();
         spawn(async move {
             if tab == TAB_YT_HOME {
                 let (c_params, c_cont) = match &chip {
@@ -134,6 +169,21 @@ pub fn HomePage() -> Element {
                                 }
                                 home_chips.set(feed.chips);
                             }
+                            if !feed.page.items.is_empty() {
+                                ctx_save.put_feed_snapshot(
+                                    "home".to_string(),
+                                    FeedSnapshot {
+                                        auth_ver,
+                                        selected_tab: tab.clone(),
+                                        active_chip_title: active_chip_title.peek().clone(),
+                                        selected_chip: chip.clone(),
+                                        home_chips: home_chips.peek().clone(),
+                                        items: feed.page.items.clone(),
+                                        continuation: feed.page.continuation.clone(),
+                                        updated_at: std::time::Instant::now(),
+                                    },
+                                );
+                            }
                             items.set(feed.page.items);
                             continuation.set(feed.page.continuation);
                             loading.set(false);
@@ -156,6 +206,21 @@ pub fn HomePage() -> Element {
                 match yt.explore(&tab).await {
                     Ok(page) => {
                         if *load_seq.peek() == seq {
+                            if !page.items.is_empty() {
+                                ctx_save.put_feed_snapshot(
+                                    "home".to_string(),
+                                    FeedSnapshot {
+                                        auth_ver,
+                                        selected_tab: tab.clone(),
+                                        active_chip_title: None,
+                                        selected_chip: None,
+                                        home_chips: Vec::new(),
+                                        items: page.items.clone(),
+                                        continuation: page.continuation.clone(),
+                                        updated_at: std::time::Instant::now(),
+                                    },
+                                );
+                            }
                             items.set(page.items);
                             continuation.set(page.continuation);
                             loading.set(false);
@@ -173,7 +238,7 @@ pub fn HomePage() -> Element {
     });
 
     let run_load_more = {
-        let yt = ctx.yt.clone();
+        let ctx_more = ctx.clone();
         move |token: String, is_yt_home: bool| {
             if *loading_more.peek() {
                 return;
@@ -181,7 +246,8 @@ pub fn HomePage() -> Element {
             let seq = *load_seq.peek();
             loading_more.set(true);
             load_more_error.set(None);
-            let yt = yt.clone();
+            let yt = ctx_more.yt.clone();
+            let ctx_save = ctx_more.clone();
             spawn(async move {
                 let res = if is_yt_home && *auth.signed_in.peek() {
                     yt.authed_browse_continue(&token).await
@@ -191,13 +257,31 @@ pub fn HomePage() -> Element {
                 if *load_seq.peek() == seq {
                     match res {
                         Ok(page) => {
-                            let mut existing = items.write();
-                            let mut seen: HashSet<String> =
-                                existing.iter().map(item_dedup_key).collect();
-                            for it in page.items {
-                                if seen.insert(item_dedup_key(&it)) {
-                                    existing.push(it);
+                            let snap_items = {
+                                let mut existing = items.write();
+                                let mut seen: HashSet<String> =
+                                    existing.iter().map(item_dedup_key).collect();
+                                for it in page.items {
+                                    if seen.insert(item_dedup_key(&it)) {
+                                        existing.push(it);
+                                    }
                                 }
+                                existing.clone()
+                            };
+                            if !snap_items.is_empty() {
+                                ctx_save.put_feed_snapshot(
+                                    "home".to_string(),
+                                    FeedSnapshot {
+                                        auth_ver: *auth.version.peek(),
+                                        selected_tab: selected_tab.peek().clone(),
+                                        active_chip_title: active_chip_title.peek().clone(),
+                                        selected_chip: selected_chip.peek().clone(),
+                                        home_chips: home_chips.peek().clone(),
+                                        items: snap_items,
+                                        continuation: page.continuation.clone(),
+                                        updated_at: std::time::Instant::now(),
+                                    },
+                                );
                             }
                             continuation.set(page.continuation);
                         }
@@ -279,7 +363,7 @@ pub fn HomePage() -> Element {
     }
 
     rsx! {
-        div { class: "row-gap", style: "justify-content: space-between; align-items: flex-start; margin-bottom: 12px;",
+        div { class: "row-gap", style: "justify-content: space-between; align-items: flex-start; margin-bottom: 0.75rem;",
             div { class: "chips-row", style: "margin-bottom: 0; flex: 1;",
                 if signed_in || !anon_home_fallback() {
                     button {
@@ -342,11 +426,12 @@ pub fn HomePage() -> Element {
                 p { "{err}" }
                 button {
                     class: "btn",
-                    style: "margin-top: 10px;",
+                    style: "margin-top: 0.625rem;",
                     onclick: {
-                        let yt = ctx.yt.clone();
+                        let ctx_retry = ctx.clone();
                         move |_| {
-                            yt.clear_page_cache();
+                            ctx_retry.yt.clear_page_cache();
+                            ctx_retry.clear_feed_snapshots();
                             let n = *reload_tick.peek() + 1;
                             reload_tick.set(n);
                         }
@@ -398,11 +483,11 @@ pub fn HomePage() -> Element {
                 }
 
                 if !shorts_items.is_empty() {
-                    div { class: "row-gap", style: "margin: 20px 0 12px; gap: 8px;",
+                    div { class: "section-heading-row shorts-shelf-heading",
                         span { style: "color: var(--accent); display: inline-flex; align-items: center;",
                             IconShorts { size: 20 }
                         }
-                        h2 { style: "font-size: 16px; font-weight: 700;", {crate::i18n::tr(&ui_lang, "Shorts")} }
+                        h2 { {crate::i18n::tr(&ui_lang, "Shorts")} }
                     }
                     div { class: "shorts-grid",
                         for sv in shorts_items.into_iter() {

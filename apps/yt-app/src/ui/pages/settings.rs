@@ -289,7 +289,7 @@ pub fn SettingsPage() -> Element {
     let speed_str = format!("{:.2}", s.default_speed);
 
     rsx! {
-        h1 { style: "font-size: 20px; font-weight: 700; margin-bottom: 14px;", {crate::i18n::tr(&ui_lang, "Settings")} }
+        h1 { style: "font-size: 1.25rem; font-weight: 700; margin-bottom: 0.875rem;", {crate::i18n::tr(&ui_lang, "Settings")} }
 
         div { class: "settings-group",
             h3 { {crate::i18n::tr(&ui_lang, "Accounts")} }
@@ -328,7 +328,7 @@ pub fn SettingsPage() -> Element {
                                                 }
                                             }
                                             div { style: "min-width: 0;",
-                                                div { class: "row-gap", style: "gap: 6px;",
+                                                div { class: "row-gap", style: "gap: 0.375rem;",
                                                     span { style: "font-weight: 600;", "{disp_name}" }
                                                     if is_active {
                                                         span { class: "account-badge",
@@ -848,7 +848,7 @@ pub fn SettingsPage() -> Element {
                         },
                     }
                     span {
-                        style: "min-width: 40px; text-align: right; font-variant-numeric: tabular-nums;",
+                        style: "min-width: 2.5rem; text-align: right; font-variant-numeric: tabular-nums;",
                         "{vol_preview().round() as i64}%"
                     }
                 }
@@ -987,7 +987,7 @@ pub fn SettingsPage() -> Element {
                         }
                         button {
                             class: "btn",
-                            style: "padding: 4px 10px; font-size: 12px;",
+                            style: "padding: 0.25rem 0.625rem; font-size: 0.75rem;",
                             disabled: sb_stats_loading(),
                             onclick: move |_| {
                                 let n = *sb_stats_reload.peek() + 1;
@@ -1002,7 +1002,7 @@ pub fn SettingsPage() -> Element {
             if let Some((is_err, msg)) = sb_status() {
                 div {
                     class: if is_err { "status-box status-err" } else { "status-box" },
-                    style: "padding: 6px 10px; margin: 4px 0 8px;",
+                    style: "padding: 0.375rem 0.625rem; margin: 0.25rem 0 0.5rem;",
                     "{msg}"
                 }
             }
@@ -1164,7 +1164,7 @@ pub fn SettingsPage() -> Element {
             if let Some((is_err, msg)) = network_status() {
                 div {
                     class: if is_err { "status-box status-err" } else { "status-box" },
-                    style: "padding: 6px 10px; margin-top: 6px;",
+                    style: "padding: 0.375rem 0.625rem; margin-top: 0.375rem;",
                     "{msg}"
                 }
             }
@@ -1274,7 +1274,7 @@ pub fn SettingsPage() -> Element {
                             };
                             let rel_url = rel.html_url.clone();
                             rsx! {
-                                div { class: "setting-row", style: "flex-direction: column; align-items: stretch; gap: 8px;",
+                                div { class: "setting-row", style: "flex-direction: column; align-items: stretch; gap: 0.5rem;",
                                     div { class: "row-gap", style: "justify-content: space-between; width: 100%;",
                                         span { style: "font-weight: 600;", "v{rel.version}" }
                                         div { class: "row-gap",
@@ -1314,7 +1314,7 @@ pub fn SettingsPage() -> Element {
                                     if !rel.body.trim().is_empty() {
                                         div {
                                             class: "desc-box",
-                                            style: "max-height: 140px; overflow-y: auto; white-space: pre-wrap; font-size: 12px; padding: 8px 10px;",
+                                            style: "max-height: 8.75rem; overflow-y: auto; white-space: pre-wrap; font-size: 0.75rem; padding: 0.5rem 0.625rem;",
                                             "{rel.body}"
                                         }
                                     }
@@ -1323,10 +1323,10 @@ pub fn SettingsPage() -> Element {
                         }
                     }
                     if let Some(msg) = status_upd {
-                        div { class: "status-box", style: "padding: 6px 10px; margin-top: 6px;", "{msg}" }
+                        div { class: "status-box", style: "padding: 0.375rem 0.625rem; margin-top: 0.375rem;", "{msg}" }
                     }
                     if let Some(err) = err_upd {
-                        div { class: "status-box status-err", style: "padding: 6px 10px; margin-top: 6px;", "{err}" }
+                        div { class: "status-box status-err", style: "padding: 0.375rem 0.625rem; margin-top: 0.375rem;", "{err}" }
                     }
                 }
             }
@@ -1355,7 +1355,7 @@ pub fn SettingsPage() -> Element {
                 span { {crate::i18n::tr(&ui_lang, "Reset preferences")} }
                 if confirm_reset() {
                     div { class: "confirm-inline",
-                        span { style: "font-size: 13px;", {crate::i18n::tr(&ui_lang, "Reset all settings?")} }
+                        span { style: "font-size: 0.8125rem;", {crate::i18n::tr(&ui_lang, "Reset all settings?")} }
                         button {
                             class: "btn btn-accent",
                             onclick: {
@@ -1395,7 +1395,7 @@ pub fn SettingsPage() -> Element {
             if let Some((is_err, msg)) = storage_status() {
                 div {
                     class: if is_err { "status-box status-err" } else { "status-box" },
-                    style: "padding: 6px 10px; margin-top: 6px;",
+                    style: "padding: 0.375rem 0.625rem; margin-top: 0.375rem;",
                     "{msg}"
                 }
             }
@@ -1531,7 +1531,7 @@ pub fn SettingsPage() -> Element {
             if let Some((is_err, msg)) = import_status() {
                 div {
                     class: if is_err { "status-box status-err" } else { "status-box" },
-                    style: "padding: 8px 12px; margin-top: 8px;",
+                    style: "padding: 0.5rem 0.75rem; margin-top: 0.5rem;",
                     "{msg}"
                 }
             }
@@ -1543,7 +1543,7 @@ pub fn SettingsPage() -> Element {
                 div { class: "row-gap", style: "justify-content: space-between; width: 100%;",
                     span { style: "font-weight: 600;", {crate::i18n::tr(&ui_lang, "Share from this device")} }
                     div { class: "row-gap",
-                        label { class: "row-gap", style: "gap: 6px; cursor: pointer;",
+                        label { class: "row-gap", style: "gap: 0.375rem; cursor: pointer;",
                             input {
                                 class: "toggle-switch",
                                 r#type: "checkbox",
@@ -1662,24 +1662,24 @@ pub fn SettingsPage() -> Element {
                 if let Some(info) = lan_host_info() {
                     div {
                         class: "row-gap",
-                        style: "align-items: center; gap: 16px; margin-top: 8px; flex-wrap: wrap;",
+                        style: "align-items: center; gap: 1rem; margin-top: 0.5rem; flex-wrap: wrap;",
                         div {
                             class: "sync-qr-box",
-                            style: "width: 176px; height: 176px; padding: 8px; border-radius: 12px; background: #fff; flex-shrink: 0; overflow: hidden;",
+                            style: "width: 11rem; height: 11rem; padding: 0.5rem; border-radius: 0.75rem; background: #fff; flex-shrink: 0; overflow: hidden;",
                             dangerous_inner_html: "{info.qr_svg}",
                         }
-                        div { style: "display: flex; flex-direction: column; gap: 8px; flex: 1; min-width: 220px;",
+                        div { style: "display: flex; flex-direction: column; gap: 0.5rem; flex: 1; min-width: 13.75rem;",
                             div {
                                 div { class: "card-sub", {crate::i18n::tr(&ui_lang, "Sync code")} }
                                 div {
-                                    style: "font-family: monospace; font-size: 13px; word-break: break-all; user-select: all;",
+                                    style: "font-family: monospace; font-size: 0.8125rem; word-break: break-all; user-select: all;",
                                     "{info.sync_uri}"
                                 }
                             }
                             div {
                                 div { class: "card-sub", {crate::i18n::tr(&ui_lang, "PIN")} }
                                 div {
-                                    style: "font-family: monospace; font-size: 18px; font-weight: 700; letter-spacing: 0.14em; user-select: all;",
+                                    style: "font-family: monospace; font-size: 1.125rem; font-weight: 700; letter-spacing: 0.14em; user-select: all;",
                                     "{info.pin}"
                                 }
                             }
@@ -1717,7 +1717,7 @@ pub fn SettingsPage() -> Element {
                 if let Some((is_err, msg)) = lan_host_status() {
                     div {
                         class: if is_err { "status-box status-err" } else { "status-box" },
-                        style: "padding: 8px 12px; margin-top: 6px;",
+                        style: "padding: 0.5rem 0.75rem; margin-top: 0.375rem;",
                         "{msg}"
                     }
                 }
@@ -1778,7 +1778,7 @@ pub fn SettingsPage() -> Element {
                     },
                     input {
                         class: "text-input",
-                        style: "flex: 2; min-width: 220px;",
+                        style: "flex: 2; min-width: 13.75rem;",
                         placeholder: crate::i18n::tr(&ui_lang, "Enter sync code (yt-sync://... or ip:port)"),
                         value: "{lan_client_target()}",
                         oninput: move |e| {
@@ -1788,7 +1788,7 @@ pub fn SettingsPage() -> Element {
                     }
                     input {
                         class: "text-input",
-                        style: "width: 140px; min-width: 110px;",
+                        style: "width: 8.75rem; min-width: 6.875rem;",
                         maxlength: "12",
                         placeholder: crate::i18n::tr(&ui_lang, "PIN (optional if in code)"),
                         value: "{lan_client_pin()}",
@@ -1811,7 +1811,7 @@ pub fn SettingsPage() -> Element {
                         }
                     }
                 }
-                label { class: "row-gap", style: "gap: 6px; cursor: pointer;",
+                label { class: "row-gap", style: "gap: 0.375rem; cursor: pointer;",
                     input {
                         class: "toggle-switch",
                         r#type: "checkbox",
@@ -1823,7 +1823,7 @@ pub fn SettingsPage() -> Element {
                 if let Some((is_err, msg)) = lan_client_status() {
                     div {
                         class: if is_err { "status-box status-err" } else { "status-box" },
-                        style: "padding: 8px 12px; margin-top: 6px;",
+                        style: "padding: 0.5rem 0.75rem; margin-top: 0.375rem;",
                         "{msg}"
                     }
                 }

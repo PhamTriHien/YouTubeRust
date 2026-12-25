@@ -2076,13 +2076,93 @@ async fn serve_local_file<W: AsyncWriteExt + Unpin>(
     }
 }
 
+type ChunkPrefetchHandle = tokio::task::JoinHandle<Result<reqwest::Response, Option<StatusCode>>>;
+
+struct PrefetchTask(Option<(u64, u64, ChunkPrefetchHandle)>);
+
+impl Drop for PrefetchTask {
+    fn drop(&mut self) {
+        if let Some((_, _, handle)) = self.0.take() {
+            handle.abort();
+        }
+    }
+}
+
+async fn fetch_stream_chunk(
+    proxy: Arc<StreamProxy>,
+    url: String,
+    ua: &'static str,
+    start: u64,
+    end: u64,
+) -> Result<reqwest::Response, Option<StatusCode>> {
+    let range_val = format!("bytes={start}-{end}");
+    let mut last_status = None;
+    let chunk_started = Instant::now();
+
+    for attempt in 0..=MAX_RETRIES {
+        match send_upstream_get(&proxy, &url, ua, Some(&range_val)).await {
+            Ok(r)
+                if r.status() == StatusCode::PARTIAL_CONTENT
+                    || (r.status() == StatusCode::OK && start == 0) =>
+            {
+                return Ok(r);
+            }
+            Ok(r) => {
+                let status = r.status();
+                last_status = Some(status);
+                if !is_retryable_status(status) {
+                    tracing::warn!(
+                        url = %url,
+                        start,
+                        end,
+                        status = %status,
+                        "ranged upstream failed with non-retryable status"
+                    );
+                    return Err(Some(status));
+                }
+                tracing::debug!(
+                    start,
+                    end,
+                    status = %status,
+                    attempt,
+                    "ranged upstream status"
+                );
+            }
+            Err(err) => {
+                last_status = None;
+                tracing::debug!(
+                    start,
+                    end,
+                    error = %err,
+                    attempt,
+                    "ranged upstream request failed"
+                );
+            }
+        }
+        if attempt < MAX_RETRIES && chunk_started.elapsed() < MAX_RETRY_ELAPSED {
+            tokio::time::sleep(retry_backoff(attempt)).await;
+        } else {
+            break;
+        }
+    }
+
+    tracing::warn!(
+        url = %url,
+        start,
+        end,
+        status = ?last_status,
+        "ranged upstream exhausted retries"
+    );
+    Err(last_status)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn serve_stream<W: AsyncWriteExt + Unpin>(
     writer: &mut W,
-    proxy: &StreamProxy,
+    proxy: &Arc<StreamProxy>,
     id: u64,
     url: &str,
-    ua: &str,
+    ua: &'static str,
     len: Option<u64>,
     mime: &str,
     range_header: Option<&str>,
@@ -2219,6 +2299,7 @@ async fn serve_stream<W: AsyncWriteExt + Unpin>(
     let mut first = true;
     let mut headers_sent = false;
     let mut stalls = 0usize;
+    let mut next_chunk_task = PrefetchTask(None);
     while pos <= end {
         let size = if first { FIRST_CHUNK } else { CHUNK };
         first = false;
@@ -2227,76 +2308,28 @@ async fn serve_stream<W: AsyncWriteExt + Unpin>(
         let r = if let Some(resp) = prefetched_resp.take() {
             resp
         } else {
-            let range_val = format!("bytes={pos}-{chunk_end}");
-            let mut chunk_resp = None;
-            let mut last_status = None;
-            let chunk_started = Instant::now();
-
-            for attempt in 0..=MAX_RETRIES {
-                match send_upstream_get(proxy, url, ua, Some(&range_val)).await {
-                    Ok(r)
-                        if r.status() == StatusCode::PARTIAL_CONTENT
-                            || (r.status() == StatusCode::OK && pos == 0) =>
-                    {
-                        chunk_resp = Some(r);
-                        break;
+            let fetched = if let Some((pref_start, pref_end, handle)) = next_chunk_task.0.take() {
+                if pref_start == pos && pref_end == chunk_end {
+                    match handle.await {
+                        Ok(res) => res,
+                        Err(_) => Err(None),
                     }
-                    Ok(r) => {
-                        let status = r.status();
-                        last_status = Some(status);
-                        if !is_retryable_status(status) {
-                            tracing::warn!(
-                                url,
-                                pos,
-                                chunk_end,
-                                status = %status,
-                                "ranged upstream failed with non-retryable status"
-                            );
-                            if !headers_sent {
-                                return send_upstream_error(writer, Some(status), false).await;
-                            }
-                            return Ok(false);
-                        }
-                        tracing::debug!(
-                            pos,
-                            chunk_end,
-                            status = %status,
-                            attempt,
-                            "ranged upstream status"
-                        );
-                    }
-                    Err(err) => {
-                        last_status = None;
-                        tracing::debug!(
-                            pos,
-                            chunk_end,
-                            error = %err,
-                            attempt,
-                            "ranged upstream request failed"
-                        );
-                    }
-                }
-                if attempt < MAX_RETRIES && chunk_started.elapsed() < MAX_RETRY_ELAPSED {
-                    tokio::time::sleep(retry_backoff(attempt)).await;
                 } else {
-                    break;
+                    handle.abort();
+                    fetch_stream_chunk(Arc::clone(proxy), url.to_string(), ua, pos, chunk_end).await
+                }
+            } else {
+                fetch_stream_chunk(Arc::clone(proxy), url.to_string(), ua, pos, chunk_end).await
+            };
+            match fetched {
+                Ok(r) => r,
+                Err(last_status) => {
+                    if !headers_sent {
+                        return send_upstream_error(writer, last_status, false).await;
+                    }
+                    return Ok(false);
                 }
             }
-
-            let Some(r) = chunk_resp else {
-                tracing::warn!(
-                    url,
-                    pos,
-                    chunk_end,
-                    status = ?last_status,
-                    "ranged upstream exhausted retries"
-                );
-                if !headers_sent {
-                    return send_upstream_error(writer, last_status, false).await;
-                }
-                return Ok(false);
-            };
-            r
         };
 
         if !headers_sent {
@@ -2306,6 +2339,22 @@ async fn serve_stream<W: AsyncWriteExt + Unpin>(
                 return Ok(false);
             };
             headers_sent = true;
+        }
+
+        if chunk_end < end {
+            let next_start = chunk_end + 1;
+            let next_end = next_start.saturating_add(CHUNK - 1).min(end);
+            next_chunk_task.0 = Some((
+                next_start,
+                next_end,
+                tokio::spawn(fetch_stream_chunk(
+                    Arc::clone(proxy),
+                    url.to_string(),
+                    ua,
+                    next_start,
+                    next_end,
+                )),
+            ));
         }
 
         let mut stream = r.bytes_stream();
@@ -3650,6 +3699,102 @@ https://cdn.example.com/seg/103.ts
         assert!(body.starts_with("#EXTM3U"), "{body}");
         assert!(body.contains(&format!("{}/h/", proxy.base_url())), "{body}");
         assert_eq!(hits.load(Ordering::SeqCst), 0);
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn serve_stream_pipelines_multi_chunk_exact_bytes() {
+        fn byte_at(i: u64) -> u8 {
+            ((i.wrapping_mul(31).wrapping_add(17)) & 0xFF) as u8
+        }
+
+        let total = FIRST_CHUNK + CHUNK + 12_345;
+        let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_port = upstream.local_addr().unwrap().port();
+        let ranges = Arc::new(parking_lot::Mutex::new(Vec::<(u64, u64)>::new()));
+        let ranges_srv = Arc::clone(&ranges);
+
+        let server_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = upstream.accept().await else {
+                    break;
+                };
+                let ranges_conn = Arc::clone(&ranges_srv);
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 1024];
+                    while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                        let Ok(n) = sock.read(&mut tmp).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                    }
+                    let head = String::from_utf8_lossy(&buf);
+                    let range_hdr = head.lines().find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        k.trim().eq_ignore_ascii_case("range").then(|| v.trim())
+                    });
+                    let Some((start, end)) = range_hdr
+                        .and_then(|v| v.strip_prefix("bytes="))
+                        .and_then(|v| v.split_once('-'))
+                        .and_then(|(s, e)| Some((s.parse::<u64>().ok()?, e.parse::<u64>().ok()?)))
+                    else {
+                        let _ = sock
+                            .write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            .await;
+                        return;
+                    };
+                    let end = end.min(total - 1);
+                    ranges_conn.lock().push((start, end));
+                    let len = end - start + 1;
+                    let resp_head = format!(
+                        "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{end}/{total}\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n"
+                    );
+                    if sock.write_all(resp_head.as_bytes()).await.is_err() {
+                        return;
+                    }
+                    let mut payload = Vec::with_capacity(len as usize);
+                    for i in start..=end {
+                        payload.push(byte_at(i));
+                    }
+                    let _ = sock.write_all(&payload).await;
+                    let _ = sock.flush().await;
+                });
+            }
+        });
+
+        let proxy = StreamProxy::start(reqwest::Client::new(), b"")
+            .await
+            .unwrap();
+        let target_url = format!("http://127.0.0.1:{upstream_port}/videoplayback");
+        let id = proxy.insert_entry(StreamEntry::Stream {
+            ua: stream_user_agent(&target_url),
+            url: target_url,
+            len: Some(total),
+            mime: "video/mp4".to_string(),
+        });
+        let local_url = format!("{}/s/{id}", proxy.base_url());
+
+        let resp = reqwest::Client::new().get(&local_url).send().await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = resp.bytes().await.unwrap();
+        assert_eq!(body.len() as u64, total);
+        for (idx, &actual) in body.iter().enumerate() {
+            assert_eq!(actual, byte_at(idx as u64), "mismatch at byte {idx}");
+        }
+
+        let recorded = ranges.lock().clone();
+        assert_eq!(
+            recorded,
+            vec![
+                (0, FIRST_CHUNK - 1),
+                (FIRST_CHUNK, FIRST_CHUNK + CHUNK - 1),
+                (FIRST_CHUNK + CHUNK, total - 1),
+            ]
+        );
         server_task.abort();
     }
 }

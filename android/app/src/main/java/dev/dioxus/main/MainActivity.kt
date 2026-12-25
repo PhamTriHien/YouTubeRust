@@ -458,6 +458,27 @@ class MainActivity : WryActivity() {
         }
     }
 
+    @Suppress("DEPRECATION")
+    fun setSystemBarsAppearance(isLight: Boolean) {
+        runOnUiThread {
+            try {
+                val barColor = if (isLight) {
+                    Color.parseColor("#E9F2FB")
+                } else {
+                    Color.parseColor("#060A12")
+                }
+                window.statusBarColor = barColor
+                window.navigationBarColor = barColor
+                window.decorView.setBackgroundColor(barColor)
+                val controller = WindowCompat.getInsetsController(window, window.decorView)
+                controller.isAppearanceLightStatusBars = isLight
+                controller.isAppearanceLightNavigationBars = isLight
+            } catch (ex: Exception) {
+                Logger.warn("Failed to update system bars appearance: ${ex.message}")
+            }
+        }
+    }
+
     @RequiresApi(Build.VERSION_CODES.O)
     private fun buildPipParams(playing: Boolean, audioOnly: Boolean): PictureInPictureParams {
         val prevIntent = PendingIntent.getBroadcast(

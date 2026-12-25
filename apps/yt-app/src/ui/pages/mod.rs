@@ -25,13 +25,96 @@ use yt_core::{Comment, ResolvedUrl, SearchFilter};
 #[component]
 pub fn RouteView() -> Element {
     let nav = use_context::<NavState>();
+    let nav_idx = *nav.index.read();
     let current = nav.current();
 
+    let mut prev_nav_idx = use_signal(|| *nav.index.peek());
+    let mut prev_hist_len = use_signal(|| nav.history.peek().len());
+    let mut prev_hist = use_signal(|| nav.history.peek().clone());
+    let mut scroll_init = use_signal(|| false);
+
     use_effect(move || {
-        let _route = nav.current();
-        let _ = document::eval(
-            "const el = document.getElementById('yt-main-scroll'); if (el) el.scrollTop = 0;",
-        );
+        let idx = *nav.index.read();
+        let cur_hist = nav.history.read().clone();
+        let hist_len = cur_hist.len();
+        let cur_route = cur_hist.get(idx).cloned().unwrap_or(Route::Home);
+        let p_idx = *prev_nav_idx.peek();
+        let p_len = *prev_hist_len.peek();
+        let p_route_at_idx = prev_hist.peek().get(idx).cloned();
+        let is_init = !*scroll_init.peek();
+
+        if !is_init && idx == p_idx {
+            if p_route_at_idx.as_ref() != Some(&cur_route) {
+                prev_hist.set(cur_hist);
+            }
+            return;
+        }
+
+        let is_back_or_fwd = !is_init
+            && p_route_at_idx.as_ref() == Some(&cur_route)
+            && (idx < p_idx || (idx > p_idx && hist_len == p_len));
+
+        scroll_init.set(true);
+        prev_nav_idx.set(idx);
+        prev_hist_len.set(hist_len);
+        prev_hist.set(cur_hist);
+
+        let script = if is_back_or_fwd {
+            format!(
+                r#"(() => {{
+                    window.__ytScrollHistory = window.__ytScrollHistory || {{}};
+                    const el = document.getElementById('yt-main-scroll');
+                    if (el && !window.__ytScrollTrackInit) {{
+                        window.__ytScrollTrackInit = true;
+                        el.addEventListener('scroll', () => {{
+                            if (!window.__ytScrollRestoring && typeof window.__ytActiveNavIdx === 'number') {{
+                                const cur = el.querySelector('.route-view');
+                                if (cur && cur.id === 'yt-route-' + window.__ytActiveNavIdx) {{
+                                    window.__ytScrollHistory[window.__ytActiveNavIdx] = el.scrollTop;
+                                }}
+                            }}
+                        }}, {{ passive: true }});
+                    }}
+                    window.__ytActiveNavIdx = {idx};
+                    window.__ytScrollRestoring = true;
+                    const target = window.__ytScrollHistory[{idx}] || 0;
+                    requestAnimationFrame(() => {{
+                        requestAnimationFrame(() => {{
+                            const sc = document.getElementById('yt-main-scroll');
+                            if (sc && window.__ytActiveNavIdx === {idx}) {{
+                                sc.scrollTop = target;
+                            }}
+                            if (window.__ytActiveNavIdx === {idx}) {{
+                                window.__ytScrollRestoring = false;
+                            }}
+                        }});
+                    }});
+                }})();"#
+            )
+        } else {
+            format!(
+                r#"(() => {{
+                    window.__ytScrollHistory = window.__ytScrollHistory || {{}};
+                    const el = document.getElementById('yt-main-scroll');
+                    if (el && !window.__ytScrollTrackInit) {{
+                        window.__ytScrollTrackInit = true;
+                        el.addEventListener('scroll', () => {{
+                            if (!window.__ytScrollRestoring && typeof window.__ytActiveNavIdx === 'number') {{
+                                const cur = el.querySelector('.route-view');
+                                if (cur && cur.id === 'yt-route-' + window.__ytActiveNavIdx) {{
+                                    window.__ytScrollHistory[window.__ytActiveNavIdx] = el.scrollTop;
+                                }}
+                            }}
+                        }}, {{ passive: true }});
+                    }}
+                    window.__ytScrollRestoring = false;
+                    window.__ytActiveNavIdx = {idx};
+                    window.__ytScrollHistory[{idx}] = 0;
+                    if (el) el.scrollTop = 0;
+                }})();"#
+            )
+        };
+        let _ = document::eval(&script);
     });
 
     let page_class = if matches!(current, Route::Watch { .. } | Route::Shorts { .. }) {
@@ -91,6 +174,7 @@ pub fn RouteView() -> Element {
     rsx! {
         for (k, el) in std::iter::once((page_key, page_el)) {
             div {
+                id: "yt-route-{nav_idx}",
                 key: "{k}",
                 class: "{page_class}",
                 {el}
@@ -129,7 +213,7 @@ pub(super) fn copy_to_clipboard(text: &str) {
 }
 
 #[derive(Clone, PartialEq)]
-enum RichSegment {
+pub(super) enum RichSegment {
     Plain(String),
     Timestamp { label: String, secs: f64 },
     Link(String),
@@ -337,7 +421,7 @@ fn find_next_mention(text: &str) -> Option<(usize, usize)> {
     None
 }
 
-fn parse_rich_segments(text: &str) -> Vec<RichSegment> {
+pub(super) fn parse_rich_segments(text: &str) -> Vec<RichSegment> {
     if text.is_empty() {
         return Vec::new();
     }
@@ -463,15 +547,14 @@ fn navigate_resolved_url(nav: &mut NavState, resolved: ResolvedUrl) {
     }
 }
 
-pub fn render_rich_text(
-    text: &str,
+pub(super) fn render_rich_segments(
+    segments: &[RichSegment],
     mut player: PlayerState,
     mut nav: NavState,
     yt: yt_core::YtClient,
 ) -> Element {
-    let segments = parse_rich_segments(text);
     rsx! {
-        for (idx, seg) in segments.into_iter().enumerate() {
+        for (idx, seg) in segments.iter().cloned().enumerate() {
             match seg {
                 RichSegment::Plain(txt) => rsx! {
                     span { key: "rp-{idx}", "{txt}" }
@@ -563,6 +646,16 @@ pub fn render_rich_text(
             }
         }
     }
+}
+
+pub fn render_rich_text(
+    text: &str,
+    player: PlayerState,
+    nav: NavState,
+    yt: yt_core::YtClient,
+) -> Element {
+    let segments = parse_rich_segments(text);
+    render_rich_segments(&segments, player, nav, yt)
 }
 
 #[derive(Clone, PartialEq)]
@@ -739,6 +832,350 @@ fn render_comment_body(
 }
 
 #[component]
+fn TopCommentComposer(
+    video_id: String,
+    create_comment_params: Option<String>,
+    refresh_token: Option<String>,
+    has_web: bool,
+    ui_lang: String,
+    mut comment_err: Signal<Option<String>>,
+    mut comments: Signal<Vec<Comment>>,
+    mut comments_cont: Signal<Option<String>>,
+    load_seq: Signal<u64>,
+) -> Element {
+    let ctx = use_context::<AppContext>();
+    let mut auth = use_context::<AuthState>();
+    let mut draft = use_signal(String::new);
+    let mut posting = use_signal(|| false);
+
+    let submit = {
+        let yt = ctx.yt.clone();
+        let vid = video_id.clone();
+        let srv_params = create_comment_params.clone();
+        let refresh_tok_opt = refresh_token.clone();
+        let you_lbl = tr(&ui_lang, "You").to_string();
+        let now_lbl = tr(&ui_lang, "Just now").to_string();
+        move || {
+            let txt = draft.peek().trim().to_string();
+            if txt.is_empty() || *posting.peek() {
+                return;
+            }
+            if !*auth.has_web.peek() {
+                auth.show_auth_modal.set(true);
+                return;
+            }
+            posting.set(true);
+            comment_err.set(None);
+            let yt = yt.clone();
+            let vid = vid.clone();
+            let srv_params = srv_params.clone();
+            let refresh_tok = refresh_tok_opt.clone();
+            let acc = auth.account.peek().clone();
+            let seq = *load_seq.peek();
+            let you_lbl = you_lbl.clone();
+            let now_lbl = now_lbl.clone();
+            spawn(async move {
+                match yt.create_comment(&vid, &txt, srv_params.as_deref()).await {
+                    Ok(new_id) => {
+                        let author = acc
+                            .as_ref()
+                            .map(|a| a.name.clone())
+                            .filter(|n| !n.is_empty())
+                            .unwrap_or(you_lbl);
+                        let avatar = acc.and_then(|a| a.avatar);
+                        let created_id = new_id
+                            .clone()
+                            .unwrap_or_else(|| format!("local-{}", now_unix()));
+                        let created = Comment {
+                            id: created_id.clone(),
+                            author,
+                            author_avatar: avatar,
+                            text: txt,
+                            published: now_lbl,
+                            is_owner: true,
+                            ..Default::default()
+                        };
+                        comments.write().insert(0, created.clone());
+                        draft.set(String::new());
+                        if new_id.is_some()
+                            && let Some(rtok) = refresh_tok
+                            && let Ok(page) = yt.comments(&rtok).await
+                            && *load_seq.peek() == seq
+                        {
+                            let mut next = page.comments;
+                            if !next.iter().any(|c| c.id == created_id) {
+                                next.insert(0, created);
+                            }
+                            comments.set(next);
+                            comments_cont.set(page.continuation);
+                        }
+                    }
+                    Err(e) => {
+                        comment_err.set(Some(e.to_string()));
+                    }
+                }
+                posting.set(false);
+            });
+        }
+    };
+
+    rsx! {
+        div { class: "comment-composer",
+            textarea {
+                class: "comment-textarea",
+                placeholder: if has_web { tr(&ui_lang, "Add a comment...") } else { tr(&ui_lang, "Sign in to comment") },
+                value: "{draft()}",
+                oninput: move |e| draft.set(e.value()),
+                onkeydown: {
+                    let mut submit_top = submit.clone();
+                    move |e: KeyboardEvent| {
+                        if e.key() == Key::Enter && e.modifiers().ctrl() {
+                            e.prevent_default();
+                            submit_top();
+                        }
+                    }
+                },
+            }
+            div { class: "row-gap", style: "justify-content: flex-end;",
+                if has_web {
+                    button {
+                        class: "btn btn-primary",
+                        disabled: posting() || draft().trim().is_empty(),
+                        onclick: {
+                            let mut submit_top = submit.clone();
+                            move |_| submit_top()
+                        },
+                        {if posting() { tr(&ui_lang, "Loading...") } else { tr(&ui_lang, "Comment") }}
+                    }
+                } else {
+                    button {
+                        class: "btn btn-primary",
+                        onclick: move |_| auth.show_auth_modal.set(true),
+                        {tr(&ui_lang, "Sign in to comment")}
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[component]
+fn ReplyCommentComposer(
+    parent_cid: String,
+    reply_params: String,
+    parent_replies_token: Option<String>,
+    initial_draft: String,
+    ui_lang: String,
+    mut comment_err: Signal<Option<String>>,
+    mut replies_map: Signal<HashMap<String, Vec<Comment>>>,
+    mut replies_cont: Signal<HashMap<String, String>>,
+    mut replies_open: Signal<HashSet<String>>,
+    mut replying_to: Signal<Option<(String, String, String)>>,
+    load_seq: Signal<u64>,
+) -> Element {
+    let ctx = use_context::<AppContext>();
+    let mut auth = use_context::<AuthState>();
+    let mut draft = use_signal(|| initial_draft.clone());
+    let mut prop_init = use_signal(|| (reply_params.clone(), initial_draft.clone()));
+    let mut posting = use_signal(|| false);
+
+    let cur_init = (reply_params.clone(), initial_draft.clone());
+    if *prop_init.peek() != cur_init {
+        prop_init.set(cur_init);
+        draft.set(initial_draft);
+    }
+
+    let submit = {
+        let yt = ctx.yt.clone();
+        let parent_cid = parent_cid.clone();
+        let rp = reply_params.clone();
+        let parent_rtok = parent_replies_token.clone();
+        let you_lbl = tr(&ui_lang, "You").to_string();
+        let now_lbl = tr(&ui_lang, "Just now").to_string();
+        move || {
+            let txt = draft.peek().trim().to_string();
+            if txt.is_empty() || *posting.peek() {
+                return;
+            }
+            if !*auth.has_web.peek() {
+                auth.show_auth_modal.set(true);
+                return;
+            }
+            posting.set(true);
+            comment_err.set(None);
+            let yt = yt.clone();
+            let parent_cid = parent_cid.clone();
+            let rp = rp.clone();
+            let parent_rtok = parent_rtok.clone();
+            let acc = auth.account.peek().clone();
+            let seq = *load_seq.peek();
+            let you_lbl = you_lbl.clone();
+            let now_lbl = now_lbl.clone();
+            spawn(async move {
+                match yt.reply_comment(&rp, &txt).await {
+                    Ok(new_id) => {
+                        let author = acc
+                            .as_ref()
+                            .map(|a| a.name.clone())
+                            .filter(|n| !n.is_empty())
+                            .unwrap_or(you_lbl);
+                        let avatar = acc.and_then(|a| a.avatar);
+                        let rep_id = new_id
+                            .clone()
+                            .unwrap_or_else(|| format!("reply-{}", now_unix()));
+                        let rep = Comment {
+                            id: rep_id.clone(),
+                            author,
+                            author_avatar: avatar,
+                            text: txt,
+                            published: now_lbl,
+                            is_owner: true,
+                            ..Default::default()
+                        };
+                        replies_map
+                            .write()
+                            .entry(parent_cid.clone())
+                            .or_default()
+                            .push(rep.clone());
+                        replies_open.write().insert(parent_cid.clone());
+                        draft.set(String::new());
+                        replying_to.set(None);
+                        if new_id.is_some()
+                            && let Some(rtok) = parent_rtok
+                            && let Ok(rep_page) = yt.comments(&rtok).await
+                            && *load_seq.peek() == seq
+                        {
+                            let mut next = rep_page.comments;
+                            if !next.iter().any(|r| r.id == rep_id) {
+                                next.push(rep);
+                            }
+                            replies_map.write().insert(parent_cid.clone(), next);
+                            if let Some(nc) = rep_page.continuation {
+                                replies_cont.write().insert(parent_cid, nc);
+                            } else {
+                                replies_cont.write().remove(&parent_cid);
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        comment_err.set(Some(e.to_string()));
+                    }
+                }
+                posting.set(false);
+            });
+        }
+    };
+
+    rsx! {
+        div { class: "row-gap", style: "margin-top: 0.5rem;",
+            input {
+                class: "text-input",
+                style: "flex: 1; min-width: 8.75rem;",
+                placeholder: tr(&ui_lang, "Write a reply... (Ctrl+Enter to submit)"),
+                value: "{draft()}",
+                oninput: move |e| draft.set(e.value()),
+                onkeydown: {
+                    let mut submit_rep = submit.clone();
+                    move |e: KeyboardEvent| {
+                        if e.key() == Key::Enter && e.modifiers().ctrl() {
+                            e.prevent_default();
+                            submit_rep();
+                        }
+                    }
+                },
+            }
+            button {
+                class: "btn btn-primary",
+                disabled: posting() || draft().trim().is_empty(),
+                onclick: {
+                    let mut submit_rep = submit.clone();
+                    move |_| submit_rep()
+                },
+                {if posting() { tr(&ui_lang, "Loading...") } else { tr(&ui_lang, "Reply") }}
+            }
+            button {
+                class: "btn",
+                onclick: move |_| replying_to.set(None),
+                {tr(&ui_lang, "Cancel")}
+            }
+        }
+    }
+}
+
+#[component]
+fn EditCommentComposer(
+    comment_id: String,
+    edit_params: String,
+    initial_text: String,
+    ui_lang: String,
+    mut comment_err: Signal<Option<String>>,
+    mut comments: Signal<Vec<Comment>>,
+    mut replies_map: Signal<HashMap<String, Vec<Comment>>>,
+    mut editing_comment: Signal<Option<(String, String)>>,
+) -> Element {
+    let ctx = use_context::<AppContext>();
+    let mut draft = use_signal(|| initial_text.clone());
+    let mut prop_id = use_signal(|| comment_id.clone());
+    let mut saving = use_signal(|| false);
+
+    if *prop_id.peek() != comment_id {
+        prop_id.set(comment_id.clone());
+        draft.set(initial_text);
+    }
+
+    rsx! {
+        div { class: "comment-composer", style: "margin-top: 0.375rem; margin-bottom: 0.375rem;",
+            textarea {
+                class: "comment-textarea",
+                value: "{draft()}",
+                oninput: move |e| draft.set(e.value()),
+            }
+            div { class: "row-gap", style: "justify-content: flex-end; gap: 0.375rem;",
+                button {
+                    class: "btn btn-primary",
+                    r#type: "button",
+                    disabled: saving() || draft().trim().is_empty(),
+                    onclick: {
+                        let yt = ctx.yt.clone();
+                        let eid = comment_id.clone();
+                        let ep = edit_params.clone();
+                        move |_| {
+                            let new_txt = draft.peek().trim().to_string();
+                            if new_txt.is_empty() || *saving.peek() {
+                                return;
+                            }
+                            saving.set(true);
+                            comment_err.set(None);
+                            let yt = yt.clone();
+                            let eid = eid.clone();
+                            let ep = ep.clone();
+                            spawn(async move {
+                                match yt.update_comment(&ep, &new_txt).await {
+                                    Ok(()) => {
+                                        update_comment_text(&mut comments, &mut replies_map, &eid, &new_txt);
+                                        editing_comment.set(None);
+                                    }
+                                    Err(e) => comment_err.set(Some(e.to_string())),
+                                }
+                                saving.set(false);
+                            });
+                        }
+                    },
+                    {if saving() { tr(&ui_lang, "Loading...") } else { tr(&ui_lang, "Save") }}
+                }
+                button {
+                    class: "btn",
+                    r#type: "button",
+                    disabled: saving(),
+                    onclick: move |_| editing_comment.set(None),
+                    {tr(&ui_lang, "Cancel")}
+                }
+            }
+        }
+    }
+}
+
+#[component]
 pub(super) fn CommentsSection(
     video_id: String,
     comments_token: Option<String>,
@@ -785,18 +1222,12 @@ pub(super) fn CommentsSection(
     let mut replies_loading = use_signal(HashSet::<String>::new);
     let mut replies_open = use_signal(HashSet::<String>::new);
 
-    let mut comment_draft = use_signal(String::new);
-    let mut comment_posting = use_signal(|| false);
     let mut comment_err = use_signal(|| None::<String>);
     let mut fetched_create_params = use_signal(|| None::<String>);
 
-    let mut replying_to = use_signal(|| None::<(String, String)>);
-    let mut reply_draft = use_signal(String::new);
-    let mut reply_posting = use_signal(|| false);
+    let mut replying_to = use_signal(|| None::<(String, String, String)>);
 
     let mut editing_comment = use_signal(|| None::<(String, String)>);
-    let mut edit_draft = use_signal(String::new);
-    let mut edit_saving = use_signal(|| false);
     let mut confirm_delete_id = use_signal(|| None::<String>);
     let mut deleting_id = use_signal(|| None::<String>);
 
@@ -994,158 +1425,14 @@ pub(super) fn CommentsSection(
     let cur_confirm_del = confirm_delete_id();
     let cur_deleting = deleting_id();
 
-    let submit_top_comment = {
-        let yt = ctx.yt.clone();
-        let vid = video_id.clone();
-        let srv_params = resolved_create_params.clone();
-        let refresh_tok_opt = if active_sort() == "new" {
-            new_tok.clone().or_else(|| effective_token.clone())
-        } else {
-            new_tok.clone()
-        };
-        let you_lbl = tr(&ui_lang, "You").to_string();
-        let now_lbl = tr(&ui_lang, "Just now").to_string();
-        move || {
-            let txt = comment_draft.peek().trim().to_string();
-            if txt.is_empty() || *comment_posting.peek() {
-                return;
-            }
-            if !*auth.has_web.peek() {
-                auth.show_auth_modal.set(true);
-                return;
-            }
-            comment_posting.set(true);
-            comment_err.set(None);
-            let yt = yt.clone();
-            let vid = vid.clone();
-            let srv_params = srv_params.clone();
-            let refresh_tok = refresh_tok_opt.clone();
-            let acc = auth.account.peek().clone();
-            let seq = *load_seq.peek();
-            let you_lbl = you_lbl.clone();
-            let now_lbl = now_lbl.clone();
-            spawn(async move {
-                match yt.create_comment(&vid, &txt, srv_params.as_deref()).await {
-                    Ok(new_id) => {
-                        let author = acc
-                            .as_ref()
-                            .map(|a| a.name.clone())
-                            .filter(|n| !n.is_empty())
-                            .unwrap_or(you_lbl);
-                        let avatar = acc.and_then(|a| a.avatar);
-                        let created_id = new_id
-                            .clone()
-                            .unwrap_or_else(|| format!("local-{}", now_unix()));
-                        let created = Comment {
-                            id: created_id.clone(),
-                            author,
-                            author_avatar: avatar,
-                            text: txt,
-                            published: now_lbl,
-                            is_owner: true,
-                            ..Default::default()
-                        };
-                        comments.write().insert(0, created.clone());
-                        comment_draft.set(String::new());
-                        if new_id.is_some()
-                            && let Some(rtok) = refresh_tok
-                            && let Ok(page) = yt.comments(&rtok).await
-                            && *load_seq.peek() == seq
-                        {
-                            let mut next = page.comments;
-                            if !next.iter().any(|c| c.id == created_id) {
-                                next.insert(0, created);
-                            }
-                            comments.set(next);
-                            comments_cont.set(page.continuation);
-                        }
-                    }
-                    Err(e) => {
-                        comment_err.set(Some(e.to_string()));
-                    }
-                }
-                comment_posting.set(false);
-            });
-        }
-    };
-
-    let submit_reply_comment = {
-        let yt = ctx.yt.clone();
-        let you_lbl = tr(&ui_lang, "You").to_string();
-        let now_lbl = tr(&ui_lang, "Just now").to_string();
-        move |parent_cid: String, rp: String, parent_rtok: Option<String>| {
-            let txt = reply_draft.peek().trim().to_string();
-            if txt.is_empty() || *reply_posting.peek() {
-                return;
-            }
-            if !*auth.has_web.peek() {
-                auth.show_auth_modal.set(true);
-                return;
-            }
-            reply_posting.set(true);
-            comment_err.set(None);
-            let yt = yt.clone();
-            let acc = auth.account.peek().clone();
-            let seq = *load_seq.peek();
-            let you_lbl = you_lbl.clone();
-            let now_lbl = now_lbl.clone();
-            spawn(async move {
-                match yt.reply_comment(&rp, &txt).await {
-                    Ok(new_id) => {
-                        let author = acc
-                            .as_ref()
-                            .map(|a| a.name.clone())
-                            .filter(|n| !n.is_empty())
-                            .unwrap_or(you_lbl);
-                        let avatar = acc.and_then(|a| a.avatar);
-                        let rep_id = new_id
-                            .clone()
-                            .unwrap_or_else(|| format!("reply-{}", now_unix()));
-                        let rep = Comment {
-                            id: rep_id.clone(),
-                            author,
-                            author_avatar: avatar,
-                            text: txt,
-                            published: now_lbl,
-                            is_owner: true,
-                            ..Default::default()
-                        };
-                        replies_map
-                            .write()
-                            .entry(parent_cid.clone())
-                            .or_default()
-                            .push(rep.clone());
-                        replies_open.write().insert(parent_cid.clone());
-                        reply_draft.set(String::new());
-                        replying_to.set(None);
-                        if new_id.is_some()
-                            && let Some(rtok) = parent_rtok
-                            && let Ok(rep_page) = yt.comments(&rtok).await
-                            && *load_seq.peek() == seq
-                        {
-                            let mut next = rep_page.comments;
-                            if !next.iter().any(|r| r.id == rep_id) {
-                                next.push(rep);
-                            }
-                            replies_map.write().insert(parent_cid.clone(), next);
-                            if let Some(nc) = rep_page.continuation {
-                                replies_cont.write().insert(parent_cid, nc);
-                            } else {
-                                replies_cont.write().remove(&parent_cid);
-                            }
-                        }
-                    }
-                    Err(e) => {
-                        comment_err.set(Some(e.to_string()));
-                    }
-                }
-                reply_posting.set(false);
-            });
-        }
+    let refresh_tok_opt = if active_sort() == "new" {
+        new_tok.clone().or_else(|| effective_token.clone())
+    } else {
+        new_tok.clone()
     };
 
     rsx! {
-        div { class: "row-gap", style: "justify-content: space-between; margin-bottom: 10px;",
+        div { class: "row-gap", style: "justify-content: space-between; margin-bottom: 0.625rem;",
             div {
                 style: if !is_post { "font-weight: 700; cursor: pointer;" } else { "font-weight: 700;" },
                 onclick: move |_| {
@@ -1290,7 +1577,7 @@ pub(super) fn CommentsSection(
                         }
                     }
                     div { style: "flex: 1; min-width: 0;",
-                        div { class: "card-sub", style: "margin-bottom: 2px; align-items: center;",
+                        div { class: "card-sub", style: "margin-bottom: 0.125rem; align-items: center;",
                             span { style: "font-weight: 600; color: var(--text);", "{first.author}" }
                             if !first.published.is_empty() {
                                 span { "· {first.published}" }
@@ -1299,7 +1586,7 @@ pub(super) fn CommentsSection(
                         div { class: "comment-preview-text", "{first.text}" }
                     }
                 } else if let Some(err) = comment_err() {
-                    div { class: "status-box status-err", style: "padding: 8px 10px; width: 100%;", "{err}" }
+                    div { class: "status-box status-err status-box-compact", style: "width: 100%;", "{err}" }
                 } else if effective_token.is_none() && !comments_loading() {
                     div { class: "card-sub", {tr(&ui_lang, "Comments are turned off.")} }
                 } else if comments_loading() {
@@ -1310,46 +1597,21 @@ pub(super) fn CommentsSection(
             }
         } else {
         if can_compose_top {
-            div { class: "comment-composer",
-                textarea {
-                    class: "comment-textarea",
-                    placeholder: if has_web { tr(&ui_lang, "Add a comment...") } else { tr(&ui_lang, "Sign in to comment") },
-                    value: "{comment_draft()}",
-                    oninput: move |e| comment_draft.set(e.value()),
-                    onkeydown: {
-                        let mut submit_top = submit_top_comment.clone();
-                        move |e: KeyboardEvent| {
-                            if e.key() == Key::Enter && e.modifiers().ctrl() {
-                                e.prevent_default();
-                                submit_top();
-                            }
-                        }
-                    },
-                }
-                div { class: "row-gap", style: "justify-content: flex-end;",
-                    if has_web {
-                        button {
-                            class: "btn btn-primary",
-                            disabled: comment_posting() || comment_draft().trim().is_empty(),
-                            onclick: {
-                                let mut submit_top = submit_top_comment.clone();
-                                move |_| submit_top()
-                            },
-                            {if comment_posting() { tr(&ui_lang, "Loading...") } else { tr(&ui_lang, "Comment") }}
-                        }
-                    } else {
-                        button {
-                            class: "btn btn-primary",
-                            onclick: move |_| auth.show_auth_modal.set(true),
-                            {tr(&ui_lang, "Sign in to comment")}
-                        }
-                    }
-                }
+            TopCommentComposer {
+                video_id: video_id.clone(),
+                create_comment_params: resolved_create_params.clone(),
+                refresh_token: refresh_tok_opt.clone(),
+                has_web,
+                ui_lang: ui_lang.clone(),
+                comment_err,
+                comments,
+                comments_cont,
+                load_seq,
             }
         }
 
         if let Some(err) = comment_err() {
-            div { class: "status-box status-err", style: "padding: 10px 12px;", "{err}" }
+            div { class: "status-box status-err status-box-compact", "{err}" }
         }
 
         if effective_token.is_none() && cur_comments.is_empty() && !comments_loading() {
@@ -1369,7 +1631,7 @@ pub(super) fn CommentsSection(
                     let active_reply_target = replying_to();
                     let is_replying = active_reply_target
                         .as_ref()
-                        .is_some_and(|(pid, _)| pid == &cid);
+                        .is_some_and(|(pid, _, _)| pid == &cid);
                     let author_cid = c.author_id.clone();
 
                     rsx! {
@@ -1392,7 +1654,7 @@ pub(super) fn CommentsSection(
                                 }
                             }
                             div { style: "flex: 1; min-width: 0;",
-                                div { class: "card-sub", style: "margin-bottom: 4px; align-items: center;",
+                                div { class: "card-sub", style: "margin-bottom: 0.25rem; align-items: center;",
                                     span {
                                         style: if author_cid.is_some() {
                                             "font-weight: 600; color: var(--text); cursor: pointer;"
@@ -1411,7 +1673,7 @@ pub(super) fn CommentsSection(
                                     }
                                     if c.is_creator {
                                         span {
-                                            style: "background: var(--btn-bg); padding: 1px 6px; border-radius: 999px; font-size: 11px; color: var(--text);",
+                                            style: "background: var(--btn-bg); padding: 0.0625rem 0.375rem; border-radius: 999px; font-size: 0.6875rem; color: var(--text);",
                                             {tr(&ui_lang, "Creator")}
                                         }
                                     }
@@ -1430,54 +1692,17 @@ pub(super) fn CommentsSection(
                                     }
                                 }
 
-                                if cur_editing.as_ref().is_some_and(|(eid, _)| eid == &cid) {
-                                    div { class: "comment-composer", style: "margin-top: 6px; margin-bottom: 6px;",
-                                        textarea {
-                                            class: "comment-textarea",
-                                            value: "{edit_draft()}",
-                                            oninput: move |e| edit_draft.set(e.value()),
-                                        }
-                                        div { class: "row-gap", style: "justify-content: flex-end; gap: 6px;",
-                                            button {
-                                                class: "btn btn-primary",
-                                                r#type: "button",
-                                                disabled: edit_saving() || edit_draft().trim().is_empty(),
-                                                onclick: {
-                                                    let yt = ctx.yt.clone();
-                                                    let eid = cid.clone();
-                                                    let ep = cur_editing.as_ref().map(|(_, p)| p.clone()).unwrap_or_default();
-                                                    move |_| {
-                                                        let new_txt = edit_draft.peek().trim().to_string();
-                                                        if new_txt.is_empty() || *edit_saving.peek() {
-                                                            return;
-                                                        }
-                                                        edit_saving.set(true);
-                                                        comment_err.set(None);
-                                                        let yt = yt.clone();
-                                                        let eid = eid.clone();
-                                                        let ep = ep.clone();
-                                                        spawn(async move {
-                                                            match yt.update_comment(&ep, &new_txt).await {
-                                                                Ok(()) => {
-                                                                    update_comment_text(&mut comments, &mut replies_map, &eid, &new_txt);
-                                                                    editing_comment.set(None);
-                                                                }
-                                                                Err(e) => comment_err.set(Some(e.to_string())),
-                                                            }
-                                                            edit_saving.set(false);
-                                                        });
-                                                    }
-                                                },
-                                                {if edit_saving() { tr(&ui_lang, "Loading...") } else { tr(&ui_lang, "Save") }}
-                                            }
-                                            button {
-                                                class: "btn",
-                                                r#type: "button",
-                                                disabled: edit_saving(),
-                                                onclick: move |_| editing_comment.set(None),
-                                                {tr(&ui_lang, "Cancel")}
-                                            }
-                                        }
+                                if let Some((_, ep)) = cur_editing.as_ref().filter(|(eid, _)| eid == &cid) {
+                                    EditCommentComposer {
+                                        key: "edit-{cid}",
+                                        comment_id: cid.clone(),
+                                        edit_params: ep.clone(),
+                                        initial_text: c.text.clone(),
+                                        ui_lang: ui_lang.clone(),
+                                        comment_err,
+                                        comments,
+                                        replies_map,
+                                        editing_comment,
                                     }
                                 } else {
                                     {
@@ -1518,10 +1743,10 @@ pub(super) fn CommentsSection(
                                     }
                                 }
 
-                                div { class: "card-sub", style: "margin-top: 6px; align-items: center; gap: 6px;",
+                                div { class: "card-sub", style: "margin-top: 0.375rem; align-items: center; gap: 0.375rem;",
                                     button {
                                         class: if c.is_liked { "btn btn-active" } else { "btn" },
-                                        style: "padding: 3px 10px; font-size: 12px;",
+                                        style: "padding: 0.1875rem 0.625rem; font-size: 0.75rem;",
                                         onclick: {
                                             let yt = ctx.yt.clone();
                                             let cid_vote = cid.clone();
@@ -1583,7 +1808,7 @@ pub(super) fn CommentsSection(
                                     }
                                     button {
                                         class: if c.is_disliked { "btn btn-active" } else { "btn" },
-                                        style: "padding: 3px 10px; font-size: 12px;",
+                                        style: "padding: 0.1875rem 0.625rem; font-size: 0.75rem;",
                                         onclick: {
                                             let yt = ctx.yt.clone();
                                             let cid_vote = cid.clone();
@@ -1653,7 +1878,7 @@ pub(super) fn CommentsSection(
                                     if let Some(rp) = c.reply_params.clone() {
                                         button {
                                             class: "btn",
-                                            style: "padding: 3px 10px; font-size: 12px;",
+                                            style: "padding: 0.1875rem 0.625rem; font-size: 0.75rem;",
                                             onclick: {
                                                 let cid_rep = cid.clone();
                                                 move |_| {
@@ -1664,12 +1889,11 @@ pub(super) fn CommentsSection(
                                                     let same_parent = replying_to
                                                         .peek()
                                                         .as_ref()
-                                                        .is_some_and(|(pid, _)| pid == &cid_rep);
+                                                        .is_some_and(|(pid, _, _)| pid == &cid_rep);
                                                     if same_parent {
                                                         replying_to.set(None);
                                                     } else {
-                                                        reply_draft.set(String::new());
-                                                        replying_to.set(Some((cid_rep.clone(), rp.clone())));
+                                                        replying_to.set(Some((cid_rep.clone(), rp.clone(), String::new())));
                                                     }
                                                 }
                                             },
@@ -1679,7 +1903,7 @@ pub(super) fn CommentsSection(
                                     if let Some(rtok) = c.replies_token.clone() {
                                         button {
                                             class: "btn",
-                                            style: "padding: 3px 10px; font-size: 12px;",
+                                            style: "padding: 0.1875rem 0.625rem; font-size: 0.75rem;",
                                             onclick: {
                                                 let yt = ctx.yt.clone();
                                                 let cid_rep = cid.clone();
@@ -1734,7 +1958,7 @@ pub(super) fn CommentsSection(
                                     } else if reps.as_ref().is_some_and(|v| !v.is_empty()) {
                                         button {
                                             class: "btn",
-                                            style: "padding: 3px 10px; font-size: 12px;",
+                                            style: "padding: 0.1875rem 0.625rem; font-size: 0.75rem;",
                                             onclick: {
                                                 let cid_rep = cid.clone();
                                                 move |_| {
@@ -1753,13 +1977,11 @@ pub(super) fn CommentsSection(
                                     {
                                         button {
                                             class: "btn",
-                                            style: "padding: 3px 10px; font-size: 12px;",
+                                            style: "padding: 0.1875rem 0.625rem; font-size: 0.75rem;",
                                             onclick: {
                                                 let cid_ed = cid.clone();
-                                                let orig_txt = c.text.clone();
                                                 move |_| {
                                                     confirm_delete_id.set(None);
-                                                    edit_draft.set(orig_txt.clone());
                                                     editing_comment.set(Some((cid_ed.clone(), ep.clone())));
                                                 }
                                             },
@@ -1771,10 +1993,10 @@ pub(super) fn CommentsSection(
                                         && let Some(dtok) = c.delete_token.clone()
                                     {
                                         if cur_confirm_del.as_deref() == Some(cid.as_str()) {
-                                            div { class: "confirm-inline", style: "padding: 2px 8px;",
+                                            div { class: "confirm-inline", style: "padding: 0.125rem 0.5rem;",
                                                 button {
                                                     class: "btn btn-accent",
-                                                    style: "padding: 2px 8px; font-size: 11px;",
+                                                    style: "padding: 0.125rem 0.5rem; font-size: 0.6875rem;",
                                                     disabled: cur_deleting.as_deref() == Some(cid.as_str()),
                                                     onclick: {
                                                         let yt = ctx.yt.clone();
@@ -1801,7 +2023,7 @@ pub(super) fn CommentsSection(
                                                 }
                                                 button {
                                                     class: "btn",
-                                                    style: "padding: 2px 8px; font-size: 11px;",
+                                                    style: "padding: 0.125rem 0.5rem; font-size: 0.6875rem;",
                                                     onclick: move |_| confirm_delete_id.set(None),
                                                     {tr(&ui_lang, "Cancel")}
                                                 }
@@ -1809,7 +2031,7 @@ pub(super) fn CommentsSection(
                                         } else {
                                             button {
                                                 class: "btn",
-                                                style: "padding: 3px 10px; font-size: 12px;",
+                                                style: "padding: 0.1875rem 0.625rem; font-size: 0.75rem;",
                                                 onclick: {
                                                     let cid_del = cid.clone();
                                                     move |_| {
@@ -1824,49 +2046,25 @@ pub(super) fn CommentsSection(
                                     }
                                 }
 
-                                if is_replying && let Some((_, rparams)) = active_reply_target {
-                                    div { class: "row-gap", style: "margin-top: 8px;",
-                                        input {
-                                            class: "text-input",
-                                            style: "flex: 1; min-width: 140px;",
-                                            placeholder: tr(&ui_lang, "Write a reply... (Ctrl+Enter to submit)"),
-                                            value: "{reply_draft()}",
-                                            oninput: move |e| reply_draft.set(e.value()),
-                                            onkeydown: {
-                                                let mut submit_rep = submit_reply_comment.clone();
-                                                let cid_target = cid.clone();
-                                                let rp = rparams.clone();
-                                                let rtok_parent = c.replies_token.clone();
-                                                move |e: KeyboardEvent| {
-                                                    if e.key() == Key::Enter && e.modifiers().ctrl() {
-                                                        e.prevent_default();
-                                                        submit_rep(cid_target.clone(), rp.clone(), rtok_parent.clone());
-                                                    }
-                                                }
-                                            },
-                                        }
-                                        button {
-                                            class: "btn btn-primary",
-                                            disabled: reply_posting() || reply_draft().trim().is_empty(),
-                                            onclick: {
-                                                let mut submit_rep = submit_reply_comment.clone();
-                                                let cid_target = cid.clone();
-                                                let rp = rparams.clone();
-                                                let rtok_parent = c.replies_token.clone();
-                                                move |_| submit_rep(cid_target.clone(), rp.clone(), rtok_parent.clone())
-                                            },
-                                            {if reply_posting() { tr(&ui_lang, "Loading...") } else { tr(&ui_lang, "Reply") }}
-                                        }
-                                        button {
-                                            class: "btn",
-                                            onclick: move |_| replying_to.set(None),
-                                            {tr(&ui_lang, "Cancel")}
-                                        }
+                                if is_replying && let Some((_, rparams, init_draft)) = active_reply_target {
+                                    ReplyCommentComposer {
+                                        key: "reply-{cid}-{rparams}",
+                                        parent_cid: cid.clone(),
+                                        reply_params: rparams,
+                                        parent_replies_token: c.replies_token.clone(),
+                                        initial_draft: init_draft,
+                                        ui_lang: ui_lang.clone(),
+                                        comment_err,
+                                        replies_map,
+                                        replies_cont,
+                                        replies_open,
+                                        replying_to,
+                                        load_seq,
                                     }
                                 }
 
                                 if is_replies_open {
-                                    div { style: "margin-top: 8px; padding-left: 12px; border-left: 2px solid var(--border);",
+                                    div { style: "margin-top: 0.5rem; padding-left: 0.75rem; border-left: 2px solid var(--border);",
                                         if is_rep_loading && reps.as_ref().is_none_or(|v| v.is_empty()) {
                                             div { class: "card-sub", {tr(&ui_lang, "Loading...")} }
                                         }
@@ -1881,7 +2079,7 @@ pub(super) fn CommentsSection(
                                                         .clone()
                                                         .or_else(|| c.reply_params.clone());
                                                     rsx! {
-                                                        div { style: "display: flex; gap: 8px; padding: 6px 0;", key: "{rep_id}",
+                                                        div { style: "display: flex; gap: 0.5rem; padding: 0.375rem 0;", key: "{rep_id}",
                                                             if let Some(av) = &rep.author_avatar {
                                                                 img {
                                                                     class: "avatar-xs",
@@ -1900,7 +2098,7 @@ pub(super) fn CommentsSection(
                                                                 }
                                                             }
                                                             div { style: "flex: 1; min-width: 0;",
-                                                                div { class: "card-sub", style: "margin-bottom: 2px; align-items: center;",
+                                                                div { class: "card-sub", style: "margin-bottom: 0.125rem; align-items: center;",
                                                                     span {
                                                                         style: if rep_author_cid.is_some() {
                                                                             "font-weight: 600; color: var(--text); cursor: pointer;"
@@ -1919,7 +2117,7 @@ pub(super) fn CommentsSection(
                                                                     }
                                                                     if rep.is_creator {
                                                                         span {
-                                                                            style: "background: var(--btn-bg); padding: 1px 6px; border-radius: 999px; font-size: 11px; color: var(--text);",
+                                                                            style: "background: var(--btn-bg); padding: 0.0625rem 0.375rem; border-radius: 999px; font-size: 0.6875rem; color: var(--text);",
                                                                             {tr(&ui_lang, "Creator")}
                                                                         }
                                                                     }
@@ -1934,54 +2132,17 @@ pub(super) fn CommentsSection(
                                                                         span { "· {rep.published}" }
                                                                     }
                                                                 }
-                                                                if cur_editing.as_ref().is_some_and(|(eid, _)| eid == &rep_id) {
-                                                                    div { class: "comment-composer", style: "margin-top: 6px; margin-bottom: 6px;",
-                                                                        textarea {
-                                                                            class: "comment-textarea",
-                                                                            value: "{edit_draft()}",
-                                                                            oninput: move |e| edit_draft.set(e.value()),
-                                                                        }
-                                                                        div { class: "row-gap", style: "justify-content: flex-end; gap: 6px;",
-                                                                            button {
-                                                                                class: "btn btn-primary",
-                                                                                r#type: "button",
-                                                                                disabled: edit_saving() || edit_draft().trim().is_empty(),
-                                                                                onclick: {
-                                                                                    let yt = ctx.yt.clone();
-                                                                                    let eid = rep_id.clone();
-                                                                                    let ep = cur_editing.as_ref().map(|(_, p)| p.clone()).unwrap_or_default();
-                                                                                    move |_| {
-                                                                                        let new_txt = edit_draft.peek().trim().to_string();
-                                                                                        if new_txt.is_empty() || *edit_saving.peek() {
-                                                                                            return;
-                                                                                        }
-                                                                                        edit_saving.set(true);
-                                                                                        comment_err.set(None);
-                                                                                        let yt = yt.clone();
-                                                                                        let eid = eid.clone();
-                                                                                        let ep = ep.clone();
-                                                                                        spawn(async move {
-                                                                                            match yt.update_comment(&ep, &new_txt).await {
-                                                                                                Ok(()) => {
-                                                                                                    update_comment_text(&mut comments, &mut replies_map, &eid, &new_txt);
-                                                                                                    editing_comment.set(None);
-                                                                                                }
-                                                                                                Err(e) => comment_err.set(Some(e.to_string())),
-                                                                                            }
-                                                                                            edit_saving.set(false);
-                                                                                        });
-                                                                                    }
-                                                                                },
-                                                                                {if edit_saving() { tr(&ui_lang, "Loading...") } else { tr(&ui_lang, "Save") }}
-                                                                            }
-                                                                            button {
-                                                                                class: "btn",
-                                                                                r#type: "button",
-                                                                                disabled: edit_saving(),
-                                                                                onclick: move |_| editing_comment.set(None),
-                                                                                {tr(&ui_lang, "Cancel")}
-                                                                            }
-                                                                        }
+                                                                if let Some((_, ep)) = cur_editing.as_ref().filter(|(eid, _)| eid == &rep_id) {
+                                                                    EditCommentComposer {
+                                                                        key: "edit-{rep_id}",
+                                                                        comment_id: rep_id.clone(),
+                                                                        edit_params: ep.clone(),
+                                                                        initial_text: rep.text.clone(),
+                                                                        ui_lang: ui_lang.clone(),
+                                                                        comment_err,
+                                                                        comments,
+                                                                        replies_map,
+                                                                        editing_comment,
                                                                     }
                                                                 } else {
                                                                     {render_comment_body(&rep.text, &rep.emojis, player, nav, ctx.yt.clone())}
@@ -1994,10 +2155,10 @@ pub(super) fn CommentsSection(
                                                                         decoding: "async",
                                                                     }
                                                                 }
-                                                                div { class: "card-sub", style: "margin-top: 4px; align-items: center; gap: 6px;",
+                                                                div { class: "card-sub", style: "margin-top: 0.25rem; align-items: center; gap: 0.375rem;",
                                                                     button {
                                                                         class: if rep.is_liked { "btn btn-active" } else { "btn" },
-                                                                        style: "padding: 2px 8px; font-size: 11px;",
+                                                                        style: "padding: 0.125rem 0.5rem; font-size: 0.6875rem;",
                                                                         onclick: {
                                                                             let yt = ctx.yt.clone();
                                                                             let cid_vote = rep_id.clone();
@@ -2059,7 +2220,7 @@ pub(super) fn CommentsSection(
                                                                     }
                                                                     button {
                                                                         class: if rep.is_disliked { "btn btn-active" } else { "btn" },
-                                                                        style: "padding: 2px 8px; font-size: 11px;",
+                                                                        style: "padding: 0.125rem 0.5rem; font-size: 0.6875rem;",
                                                                         onclick: {
                                                                             let yt = ctx.yt.clone();
                                                                             let cid_vote = rep_id.clone();
@@ -2129,7 +2290,7 @@ pub(super) fn CommentsSection(
                                                                     if let Some(rp) = rep_reply_params {
                                                                         button {
                                                                             class: "btn",
-                                                                            style: "padding: 2px 8px; font-size: 11px;",
+                                                                            style: "padding: 0.125rem 0.5rem; font-size: 0.6875rem;",
                                                                             onclick: {
                                                                                 let cid_parent = cid.clone();
                                                                                 let mention = rep_author_name.clone();
@@ -2143,8 +2304,7 @@ pub(super) fn CommentsSection(
                                                                                     } else {
                                                                                         format!("@{mention} ")
                                                                                     };
-                                                                                    reply_draft.set(prefix);
-                                                                                    replying_to.set(Some((cid_parent.clone(), rp.clone())));
+                                                                                    replying_to.set(Some((cid_parent.clone(), rp.clone(), prefix)));
                                                                                 }
                                                                             },
                                                                             {tr(&ui_lang, "Reply")}
@@ -2155,13 +2315,11 @@ pub(super) fn CommentsSection(
                                                                     {
                                                                         button {
                                                                             class: "btn",
-                                                                            style: "padding: 2px 8px; font-size: 11px;",
+                                                                            style: "padding: 0.125rem 0.5rem; font-size: 0.6875rem;",
                                                                             onclick: {
                                                                                 let eid = rep_id.clone();
-                                                                                let orig_txt = rep.text.clone();
                                                                                 move |_| {
                                                                                     confirm_delete_id.set(None);
-                                                                                    edit_draft.set(orig_txt.clone());
                                                                                     editing_comment.set(Some((eid.clone(), ep.clone())));
                                                                                 }
                                                                             },
@@ -2173,10 +2331,10 @@ pub(super) fn CommentsSection(
                                                                         && let Some(dtok) = rep.delete_token.clone()
                                                                     {
                                                                         if cur_confirm_del.as_deref() == Some(rep_id.as_str()) {
-                                                                            div { class: "confirm-inline", style: "padding: 2px 6px;",
+                                                                            div { class: "confirm-inline", style: "padding: 0.125rem 0.375rem;",
                                                                                 button {
                                                                                     class: "btn btn-accent",
-                                                                                    style: "padding: 2px 7px; font-size: 11px;",
+                                                                                    style: "padding: 0.125rem 0.4375rem; font-size: 0.6875rem;",
                                                                                     disabled: cur_deleting.as_deref() == Some(rep_id.as_str()),
                                                                                     onclick: {
                                                                                         let yt = ctx.yt.clone();
@@ -2203,7 +2361,7 @@ pub(super) fn CommentsSection(
                                                                                 }
                                                                                 button {
                                                                                     class: "btn",
-                                                                                    style: "padding: 2px 7px; font-size: 11px;",
+                                                                                    style: "padding: 0.125rem 0.4375rem; font-size: 0.6875rem;",
                                                                                     onclick: move |_| confirm_delete_id.set(None),
                                                                                     {tr(&ui_lang, "Cancel")}
                                                                                 }
@@ -2211,7 +2369,7 @@ pub(super) fn CommentsSection(
                                                                         } else {
                                                                             button {
                                                                                 class: "btn",
-                                                                                style: "padding: 2px 8px; font-size: 11px;",
+                                                                                style: "padding: 0.125rem 0.5rem; font-size: 0.6875rem;",
                                                                                 onclick: {
                                                                                     let rid_del = rep_id.clone();
                                                                                     move |_| {
@@ -2232,10 +2390,10 @@ pub(super) fn CommentsSection(
                                             }
                                         }
                                         if let Some(next_rep_tok) = rep_cont_tok {
-                                            div { style: "margin-top: 6px;",
+                                            div { style: "margin-top: 0.375rem;",
                                                 button {
                                                     class: "btn",
-                                                    style: "padding: 3px 10px; font-size: 12px;",
+                                                    style: "padding: 0.1875rem 0.625rem; font-size: 0.75rem;",
                                                     disabled: is_rep_loading,
                                                     onclick: {
                                                         let yt = ctx.yt.clone();

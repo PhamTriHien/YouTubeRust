@@ -61,6 +61,25 @@ impl Route {
     }
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct ToastMessage {
+    pub seq: u64,
+    pub text: String,
+    pub is_error: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct FeedSnapshot {
+    pub auth_ver: u64,
+    pub selected_tab: String,
+    pub active_chip_title: Option<String>,
+    pub selected_chip: Option<(Option<String>, Option<String>)>,
+    pub home_chips: Vec<yt_core::HomeChip>,
+    pub items: Vec<yt_core::Item>,
+    pub continuation: Option<String>,
+    pub updated_at: std::time::Instant,
+}
+
 #[derive(Clone)]
 pub struct AppContext {
     pub store: Arc<Store>,
@@ -71,9 +90,40 @@ pub struct AppContext {
     pub uploads: Arc<UploadManager>,
     pub rt: Arc<tokio::runtime::Runtime>,
     pub network_gen: Arc<tokio::sync::watch::Sender<u64>>,
+    pub feed_snapshots: Arc<parking_lot::Mutex<std::collections::HashMap<String, FeedSnapshot>>>,
 }
 
 impl AppContext {
+    pub fn get_feed_snapshot(&self, key: &str, auth_ver: u64) -> Option<FeedSnapshot> {
+        let guard = self.feed_snapshots.lock();
+        let snap = guard.get(key)?;
+        if snap.auth_ver == auth_ver
+            && snap.updated_at.elapsed() < std::time::Duration::from_secs(300)
+        {
+            Some(snap.clone())
+        } else {
+            None
+        }
+    }
+
+    pub fn put_feed_snapshot(&self, key: String, snap: FeedSnapshot) {
+        let mut guard = self.feed_snapshots.lock();
+        if !guard.contains_key(&key)
+            && guard.len() >= 12
+            && let Some(oldest_key) = guard
+                .iter()
+                .min_by_key(|(_, v)| v.updated_at)
+                .map(|(k, _)| k.clone())
+        {
+            guard.remove(&oldest_key);
+        }
+        guard.insert(key, snap);
+    }
+
+    pub fn clear_feed_snapshots(&self) {
+        self.feed_snapshots.lock().clear();
+    }
+
     pub fn sync_http_clients(&self) {
         self.proxy
             .update_http_clients(self.yt.stream_http_clients());
@@ -131,9 +181,28 @@ pub struct NavState {
     pub playlists_ver: Signal<u64>,
     pub home_refresh_tick: Signal<u64>,
     pub escape_tick: Signal<u64>,
+    pub toast: Signal<Option<ToastMessage>>,
+    pub toast_seq: Signal<u64>,
 }
 
 impl NavState {
+    pub fn show_toast(&mut self, text: impl Into<String>, is_error: bool) {
+        let seq = self.toast_seq.peek().wrapping_add(1);
+        self.toast_seq.set(seq);
+        self.toast.set(Some(ToastMessage {
+            seq,
+            text: text.into(),
+            is_error,
+        }));
+        let mut toast_sig = self.toast;
+        spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(2400)).await;
+            if toast_sig.peek().as_ref().is_some_and(|t| t.seq == seq) {
+                toast_sig.set(None);
+            }
+        });
+    }
+
     pub fn bump_subs(&mut self) {
         let next = *self.subs_ver.peek() + 1;
         self.subs_ver.set(next);

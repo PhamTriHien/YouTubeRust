@@ -69,12 +69,12 @@ fn ActiveChaptersPanel(chapters: Vec<Chapter>) -> Element {
 
     rsx! {
         div { class: "panel-card",
-            div { class: "row-gap", style: "justify-content: space-between; margin-bottom: 8px;",
+            div { class: "row-gap", style: "justify-content: space-between; margin-bottom: 0.5rem;",
                 div { style: "font-weight: 700;", {format!("{} ({total})", tr(&ui_lang, "Chapters"))} }
                 if total > 8 {
                     button {
                         class: "btn",
-                        style: "padding: 3px 10px; font-size: 12px;",
+                        style: "padding: 0.1875rem 0.625rem; font-size: 0.75rem;",
                         r#type: "button",
                         onclick: move |_| expanded.set(!expanded()),
                         {if expanded() { tr(&ui_lang, "Show less") } else { tr(&ui_lang, "Show more") }}
@@ -92,7 +92,7 @@ fn ActiveChaptersPanel(chapters: Vec<Chapter>) -> Element {
                             class: if is_active { "chapter-row active" } else { "chapter-row" },
                             key: "ch-{idx}-{start}",
                             r#type: "button",
-                            style: "align-items: center; gap: 10px;",
+                            style: "align-items: center; gap: 0.625rem;",
                             onclick: move |_| player.request_seek(start),
                             if let Some(thumb) = ch.thumbnail.as_deref().filter(|t| !t.trim().is_empty()) {
                                 img {
@@ -100,7 +100,7 @@ fn ActiveChaptersPanel(chapters: Vec<Chapter>) -> Element {
                                     alt: "{ctitle}",
                                     loading: "lazy",
                                     decoding: "async",
-                                    style: "width: 64px; height: 36px; object-fit: cover; border-radius: 4px; flex-shrink: 0; background: var(--bg-card);",
+                                    style: "width: 4rem; height: 2.25rem; object-fit: cover; border-radius: 0.25rem; flex-shrink: 0; background: var(--bg-card);",
                                 }
                             }
                             span { style: "flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;", "{ctitle}" }
@@ -120,7 +120,7 @@ fn TranscriptSidebarPanel(
     mut action_status: Signal<Option<(bool, String)>>,
 ) -> Element {
     let ctx = use_context::<AppContext>();
-    let nav = use_context::<NavState>();
+    let mut nav = use_context::<NavState>();
     let mut player = use_context::<PlayerState>();
 
     let mut prop_vid = use_signal(|| video_id.clone());
@@ -148,6 +148,8 @@ fn TranscriptSidebarPanel(
     let mut transcript_retry_tick = use_signal(|| 0u64);
     let mut auto_scroll = use_signal(|| true);
     let mut last_scrolled_cue = use_signal(|| None::<usize>);
+    let mut visible_limit = use_signal(|| 120usize);
+    let mut limit_reset_key = use_signal(|| (String::new(), 0usize, String::new(), String::new()));
 
     let ctx_tr = ctx.clone();
     use_effect(move || {
@@ -228,7 +230,29 @@ fn TranscriptSidebarPanel(
     });
 
     use_effect(move || {
+        let cur_key = (
+            prop_vid(),
+            transcript_track_idx(),
+            transcript_tlang(),
+            transcript_filter(),
+        );
+        if *limit_reset_key.peek() != cur_key {
+            limit_reset_key.set(cur_key);
+            visible_limit.set(120);
+        }
+    });
+
+    use_effect(move || {
         let cur_active = active_cue_idx();
+        if let Some(active_i) = cur_active {
+            let (_, cues) = filtered_cues();
+            if let Some(pos) = cues.iter().position(|(i, _, _)| *i == active_i) {
+                let cur_lim = *visible_limit.peek();
+                if pos >= cur_lim {
+                    visible_limit.set((pos + 40).max(cur_lim));
+                }
+            }
+        }
         if *auto_scroll.read() && cur_active != *last_scrolled_cue.peek() {
             last_scrolled_cue.set(cur_active);
             if cur_active.is_some() {
@@ -243,6 +267,7 @@ fn TranscriptSidebarPanel(
     let q_empty = transcript_filter.read().trim().is_empty();
     let (total_cues, filtered) = filtered_cues();
     let cur_active_cue = active_cue_idx();
+    let shown = (*visible_limit.read()).min(filtered.len());
 
     let match_count = filtered.len();
     let ui_lang = nav.settings.read().ui_language.clone();
@@ -274,7 +299,7 @@ fn TranscriptSidebarPanel(
             div { class: "transcript-header", style: "flex-wrap: wrap;",
                 select {
                     class: "select-ctrl",
-                    style: "flex: 1; min-width: 110px;",
+                    style: "flex: 1; min-width: 6.875rem;",
                     value: "{transcript_track_idx()}",
                     onchange: move |e| {
                         if let Ok(idx) = e.value().parse::<usize>() {
@@ -292,7 +317,7 @@ fn TranscriptSidebarPanel(
                 if cur_translatable {
                     select {
                         class: "select-ctrl",
-                        style: "min-width: 115px;",
+                        style: "min-width: 7.1875rem;",
                         title: tr(&ui_lang, "Translate"),
                         value: "{transcript_tlang()}",
                         onchange: move |e| transcript_tlang.set(e.value()),
@@ -311,7 +336,7 @@ fn TranscriptSidebarPanel(
                 }
                 label {
                     class: "card-sub",
-                    style: "display: inline-flex; align-items: center; gap: 4px; cursor: pointer; font-size: 12px;",
+                    style: "display: inline-flex; align-items: center; gap: 0.25rem; cursor: pointer; font-size: 0.75rem;",
                     input {
                         class: "toggle-switch",
                         r#type: "checkbox",
@@ -321,10 +346,10 @@ fn TranscriptSidebarPanel(
                     {tr(&ui_lang, "Auto-scroll")}
                 }
                 if has_transcript_data {
-                    div { class: "row-gap", style: "gap: 4px;",
+                    div { class: "row-gap", style: "gap: 0.25rem;",
                         button {
                             class: "btn",
-                            style: "padding: 4px 8px; font-size: 12px;",
+                            style: "padding: 0.25rem 0.5rem; font-size: 0.75rem;",
                             r#type: "button",
                             onclick: {
                                 let lang = ui_lang.clone();
@@ -335,7 +360,7 @@ fn TranscriptSidebarPanel(
                                         .map(|tr_data| tr_data.to_plain_text());
                                     if let Some(plain) = plain {
                                         super::copy_to_clipboard(&plain);
-                                        action_status.set(Some((false, tr(&lang, "Copied transcript").into())));
+                                        nav.show_toast(tr(&lang, "Copied transcript"), false);
                                     }
                                 }
                             },
@@ -343,7 +368,7 @@ fn TranscriptSidebarPanel(
                         }
                         button {
                             class: "btn",
-                            style: "padding: 4px 8px; font-size: 12px;",
+                            style: "padding: 0.25rem 0.5rem; font-size: 0.75rem;",
                             r#type: "button",
                             onclick: {
                                 let store = ctx.store.clone();
@@ -371,7 +396,7 @@ fn TranscriptSidebarPanel(
                         }
                         button {
                             class: "btn",
-                            style: "padding: 4px 8px; font-size: 12px;",
+                            style: "padding: 0.25rem 0.5rem; font-size: 0.75rem;",
                             r#type: "button",
                             onclick: {
                                 let store = ctx.store.clone();
@@ -400,7 +425,7 @@ fn TranscriptSidebarPanel(
                     }
                 }
             }
-            div { style: "padding: 8px 10px; border-bottom: 1px solid var(--border); display: flex; align-items: center; gap: 6px;",
+            div { style: "padding: 0.5rem 0.625rem; border-bottom: 1px solid var(--border); display: flex; align-items: center; gap: 0.375rem;",
                 input {
                     class: "text-input",
                     style: "flex: 1; min-width: 0;",
@@ -409,7 +434,7 @@ fn TranscriptSidebarPanel(
                     oninput: move |e| transcript_filter.set(e.value()),
                 }
                 if !q_empty {
-                    span { class: "card-sub", style: "font-size: 12px; white-space: nowrap;",
+                    span { class: "card-sub", style: "font-size: 0.75rem; white-space: nowrap;",
                         if match_count == 1 {
                             {format!("1 {}", tr(&ui_lang, "match"))}
                         } else {
@@ -418,7 +443,7 @@ fn TranscriptSidebarPanel(
                     }
                     button {
                         class: "btn",
-                        style: "padding: 4px 8px; font-size: 12px;",
+                        style: "padding: 0.25rem 0.5rem; font-size: 0.75rem;",
                         r#type: "button",
                         onclick: move |_| transcript_filter.set(String::new()),
                         {tr(&ui_lang, "Clear search")}
@@ -432,7 +457,7 @@ fn TranscriptSidebarPanel(
                     div { class: "card-sub", style: "color: var(--err-text);", "{err}" }
                     button {
                         class: "btn",
-                        style: "margin-top: 8px; align-self: flex-start;",
+                        style: "margin-top: 0.5rem; align-self: flex-start;",
                         r#type: "button",
                         onclick: move |_| {
                             transcript_error.set(None);
@@ -447,7 +472,7 @@ fn TranscriptSidebarPanel(
                     } else if filtered.is_empty() {
                         div { class: "card-sub", {tr(&ui_lang, "No matching cues.")} }
                     } else {
-                        for (i, start_ms, cue_text) in filtered.iter() {
+                        for (i, start_ms, cue_text) in filtered[..shown].iter() {
                             {
                                 let i = *i;
                                 let start_ms = *start_ms;
@@ -463,6 +488,30 @@ fn TranscriptSidebarPanel(
                                         span { class: "transcript-ts", "{ts}" }
                                         span { "{cue_text}" }
                                     }
+                                }
+                            }
+                        }
+                        if filtered.len() > shown {
+                            div { class: "row-gap", style: "justify-content: center; padding: 0.5rem 0; gap: 0.5rem;",
+                                button {
+                                    class: "btn",
+                                    style: "padding: 0.25rem 0.625rem; font-size: 0.75rem;",
+                                    r#type: "button",
+                                    onclick: move |_| {
+                                        let next = (*visible_limit.peek()).saturating_add(120);
+                                        visible_limit.set(next);
+                                    },
+                                    {tr(&ui_lang, "Show more")}
+                                }
+                                button {
+                                    class: "btn",
+                                    style: "padding: 0.25rem 0.625rem; font-size: 0.75rem;",
+                                    r#type: "button",
+                                    onclick: {
+                                        let total = filtered.len();
+                                        move |_| visible_limit.set(total)
+                                    },
+                                    {tr(&ui_lang, "Show all")}
                                 }
                             }
                         }
@@ -554,6 +603,7 @@ pub fn WatchPage(
 
     let mut dl_snapshot = use_signal(|| ctx.downloads.snapshot());
     let mut last_chat_scroll_check = use_signal(|| None::<Instant>);
+    let mut desc_source = use_signal(|| (String::new(), String::new()));
 
     let mut prop_start = use_signal(|| start_secs);
     if *prop_start.peek() != start_secs {
@@ -1093,6 +1143,15 @@ pub fn WatchPage(
         ..Default::default()
     };
 
+    let desc_text = watch.as_ref().map(|w| w.description.as_str()).unwrap_or("");
+    if desc_source.peek().0 != video_id || desc_source.peek().1 != desc_text {
+        desc_source.set((video_id.clone(), desc_text.to_string()));
+    }
+    let parsed_desc_segments = use_memo(move || {
+        let guard = desc_source.read();
+        std::rc::Rc::new(super::parse_rich_segments(&guard.1))
+    });
+
     let has_web = *auth.has_web.read();
     let signed_in = *auth.signed_in.read();
     let in_watch_later = has_web && wl_remote_saved() == Some(true);
@@ -1211,7 +1270,7 @@ pub fn WatchPage(
         if player_undocked && let Some(err) = active_error.filter(|_| stream.is_none() && !is_offline) {
             div { class: "status-box status-err",
                 p { {crate::i18n::tr_str(&ui_lang, &err)} }
-                div { class: "row-gap", style: "margin-top: 10px;",
+                div { class: "row-gap", style: "margin-top: 0.625rem;",
                     button {
                         class: "btn",
                         r#type: "button",
@@ -1261,7 +1320,7 @@ pub fn WatchPage(
                         class: "avatar-sm",
                         src: "{av}",
                         decoding: "async",
-                        style: "width: 40px; height: 40px; cursor: pointer;",
+                        style: "width: 2.5rem; height: 2.5rem; cursor: pointer;",
                         onclick: {
                             let cid = channel_id.clone();
                             move |_| {
@@ -1370,7 +1429,7 @@ pub fn WatchPage(
                                         IconChevronDown { size: 14 }
                                     }
                                     if show_notif_menu() {
-                                        div { class: "popover-menu", style: "z-index: 45; min-width: 185px;",
+                                        div { class: "popover-menu", style: "z-index: 45; min-width: 11.5625rem;",
                                             for (kind, label_key, params_opt) in [
                                                 (ChannelNotificationPref::All, "All", all_p),
                                                 (ChannelNotificationPref::Personalized, "Personalized", pers_p),
@@ -1518,24 +1577,18 @@ pub fn WatchPage(
                                         Ok(()) => {
                                             wl_remote_saved.set(Some(false));
                                             remote_added_ids.write().remove("WL");
-                                            action_status.set(Some((
-                                                false,
-                                                tr(&lang, "Remove from Watch Later").into(),
-                                            )));
+                                            nav.show_toast(tr(&lang, "Remove from Watch Later"), false);
                                         }
-                                        Err(e) => action_status.set(Some((true, e.to_string()))),
+                                        Err(e) => nav.show_toast(e.to_string(), true),
                                     }
                                 } else {
                                     match yt.playlist_add_videos("WL", &[vid.as_str()]).await {
                                         Ok(()) => {
                                             wl_remote_saved.set(Some(true));
                                             remote_added_ids.write().insert("WL".into());
-                                            action_status.set(Some((
-                                                false,
-                                                tr(&lang, "Saved to Watch Later").into(),
-                                            )));
+                                            nav.show_toast(tr(&lang, "Saved to Watch Later"), false);
                                         }
-                                        Err(e) => action_status.set(Some((true, e.to_string()))),
+                                        Err(e) => nav.show_toast(e.to_string(), true),
                                     }
                                 }
                             });
@@ -1585,7 +1638,7 @@ pub fn WatchPage(
                                         onclick: move |_| {
                                             super::copy_to_clipboard(&format!("https://www.youtube.com/watch?v={vid_plain}"));
                                             show_share_menu.set(false);
-                                            action_status.set(Some((false, tr(&lang_plain, "Link copied").into())));
+                                            nav.show_toast(tr(&lang_plain, "Link copied"), false);
                                         },
                                         span { {tr(&ui_lang, "Copy link")} }
                                         IconCopy { size: 15 }
@@ -1597,7 +1650,7 @@ pub fn WatchPage(
                                             let secs = (*player.current_time.peek()).max(0.0) as u64;
                                             super::copy_to_clipboard(&format!("https://www.youtube.com/watch?v={vid_ts}&t={secs}"));
                                             show_share_menu.set(false);
-                                            action_status.set(Some((false, tr(&lang_ts, "Link copied").into())));
+                                            nav.show_toast(tr(&lang_ts, "Link copied"), false);
                                         },
                                         span { {format!("{} {cur_ts}", tr(&ui_lang, "Copy at"))} }
                                         IconClock { size: 15 }
@@ -1610,7 +1663,7 @@ pub fn WatchPage(
                                                 r#"<iframe width="560" height="315" src="https://www.youtube.com/embed/{vid_embed}" frameborder="0" allowfullscreen></iframe>"#
                                             ));
                                             show_share_menu.set(false);
-                                            action_status.set(Some((false, tr(&lang_embed, "Embed copied").into())));
+                                            nav.show_toast(tr(&lang_embed, "Embed copied"), false);
                                         },
                                         span { {tr(&ui_lang, "Copy embed")} }
                                         IconCopy { size: 15 }
@@ -1685,7 +1738,7 @@ pub fn WatchPage(
                                 }
 
                                 if show_download_menu() {
-                                    div { class: "popover-menu", style: "z-index: 45; min-width: 240px;",
+                                    div { class: "popover-menu", style: "z-index: 45; min-width: 15rem;",
                                         if let Some(ref job) = video_dl_job {
                                             if job.status == DownloadStatus::Completed {
                                                 {
@@ -1706,7 +1759,7 @@ pub fn WatchPage(
                                                     let u_lang = ui_lang.clone();
                                                     rsx! {
                                                         div {
-                                                            style: "padding: 6px 10px; font-size: 12px; color: var(--text-muted); border-bottom: 1px solid var(--border); margin-bottom: 4px; display: flex; justify-content: space-between; align-items: center;",
+                                                            style: "padding: 0.375rem 0.625rem; font-size: 0.75rem; color: var(--text-muted); border-bottom: 1px solid var(--border); margin-bottom: 0.25rem; display: flex; justify-content: space-between; align-items: center;",
                                                             span { {tr(&ui_lang, "Completed")} }
                                                             span { "{job.quality_label}" }
                                                         }
@@ -1782,10 +1835,10 @@ pub fn WatchPage(
                                                         _ => tr(&ui_lang, "Download"),
                                                     };
                                                     rsx! {
-                                                        div { style: "padding: 6px 10px;",
+                                                        div { style: "padding: 0.375rem 0.625rem;",
                                                             div {
                                                                 class: "card-sub",
-                                                                style: "justify-content: space-between; margin-bottom: 4px;",
+                                                                style: "justify-content: space-between; margin-bottom: 0.25rem;",
                                                                 span { "{status_txt} · {job.quality_label}" }
                                                                 span { "{pct:.0}%" }
                                                             }
@@ -1942,11 +1995,11 @@ pub fn WatchPage(
                     if show_playlist_menu() {
                         div {
                             class: "popover-menu",
-                            style: "min-width: 270px; max-height: 360px; overflow-y: auto; padding: 10px; z-index: 45;",
+                            style: "min-width: 16.875rem; max-height: 22.5rem; overflow-y: auto; padding: 0.625rem; z-index: 45;",
                             if !has_web {
                                 div {
                                     class: "card-sub",
-                                    style: "margin-bottom: 8px;",
+                                    style: "margin-bottom: 0.5rem;",
                                     if signed_in {
                                         {tr(&ui_lang, "Connect Browser or Cookies to manage playlists")}
                                     } else {
@@ -2010,7 +2063,7 @@ pub fn WatchPage(
                                     }
                                     let is_loading = remote_pl_loading();
                                     rsx! {
-                                        div { class: "card-sub", style: "margin-bottom: 6px; font-weight: 600;", {tr(&ui_lang, "YouTube Playlists")} }
+                                        div { class: "card-sub", style: "margin-bottom: 0.375rem; font-weight: 600;", {tr(&ui_lang, "YouTube Playlists")} }
                                         for (rid, rtitle) in owned_playlists.iter() {
                                             {
                                                 let rid = rid.clone();
@@ -2036,23 +2089,17 @@ pub fn WatchPage(
                                                                     match yt.playlist_remove_video_by_id(&rid, &vid).await {
                                                                         Ok(()) => {
                                                                             remote_added_ids.write().remove(&rid);
-                                                                            action_status.set(Some((
-                                                                                false,
-                                                                                tr(&lang, "Removed from playlist").into(),
-                                                                            )));
+                                                                            nav.show_toast(tr(&lang, "Removed from playlist"), false);
                                                                         }
-                                                                        Err(e) => action_status.set(Some((true, e.to_string()))),
+                                                                        Err(e) => nav.show_toast(e.to_string(), true),
                                                                     }
                                                                 } else {
                                                                     match yt.playlist_add_videos(&rid, &[vid.as_str()]).await {
                                                                         Ok(()) => {
                                                                             remote_added_ids.write().insert(rid);
-                                                                            action_status.set(Some((
-                                                                                false,
-                                                                                tr(&lang, "Saved to YouTube playlist").into(),
-                                                                            )));
+                                                                            nav.show_toast(tr(&lang, "Saved to YouTube playlist"), false);
                                                                         }
-                                                                        Err(e) => action_status.set(Some((true, e.to_string()))),
+                                                                        Err(e) => nav.show_toast(e.to_string(), true),
                                                                     }
                                                                 }
                                                             });
@@ -2070,19 +2117,19 @@ pub fn WatchPage(
                                         if is_loading {
                                             div {
                                                 class: "card-sub",
-                                                style: if owned_playlists.is_empty() { "" } else { "margin-top: 4px;" },
+                                                style: if owned_playlists.is_empty() { "" } else { "margin-top: 0.25rem;" },
                                                 {tr(&ui_lang, "Loading...")}
                                             }
                                         } else if let Some(Err(e)) = &remote_res {
                                             div {
                                                 class: "card-sub",
-                                                style: "color: var(--err-text); margin-top: 4px; margin-bottom: 6px;",
+                                                style: "color: var(--err-text); margin-top: 0.25rem; margin-bottom: 0.375rem;",
                                                 "{e}"
                                             }
                                             button {
                                                 class: "btn",
                                                 r#type: "button",
-                                                style: "padding: 4px 10px; font-size: 12px;",
+                                                style: "padding: 0.25rem 0.625rem; font-size: 0.75rem;",
                                                 onclick: {
                                                     let yt_retry = ctx.yt.clone();
                                                     move |_| {
@@ -2104,7 +2151,7 @@ pub fn WatchPage(
                                         }
                                         form {
                                             class: "row-gap",
-                                            style: "margin-top: 8px; flex-wrap: nowrap;",
+                                            style: "margin-top: 0.5rem; flex-wrap: nowrap;",
                                             onsubmit: {
                                                 let yt = ctx.yt.clone();
                                                 let vid = video_id.clone();
@@ -2144,10 +2191,10 @@ pub fn WatchPage(
                                                                 }
                                                                 let _ = crate::playlist_sync::refresh_cloud_playlists(&yt, auth_c).await;
                                                                 nav_c.bump_playlists();
-                                                                action_status.set(Some((false, ok_lbl)));
+                                                                nav_c.show_toast(ok_lbl, false);
                                                             }
                                                             Err(e) => {
-                                                                action_status.set(Some((true, e.to_string())));
+                                                                nav_c.show_toast(e.to_string(), true);
                                                             }
                                                         }
                                                         creating_pl.set(false);
@@ -2156,7 +2203,7 @@ pub fn WatchPage(
                                             },
                                             input {
                                                 class: "text-input",
-                                                style: "min-width: 0; flex: 1; padding: 5px 8px;",
+                                                style: "min-width: 0; flex: 1; padding: 0.3125rem 0.5rem;",
                                                 placeholder: tr(&ui_lang, "New playlist name"),
                                                 value: "{new_pl_name()}",
                                                 oninput: move |e| new_pl_name.set(e.value()),
@@ -2165,7 +2212,7 @@ pub fn WatchPage(
                                                 class: "btn",
                                                 r#type: "submit",
                                                 disabled: creating_pl(),
-                                                style: "padding: 5px 10px;",
+                                                style: "padding: 0.3125rem 0.625rem;",
                                                 {tr(&ui_lang, "Create")}
                                             }
                                         }
@@ -2180,8 +2227,8 @@ pub fn WatchPage(
 
         if let Some((is_err, msg)) = action_status() {
             div {
-                class: if is_err { "status-box status-err" } else { "status-box" },
-                style: "padding: 8px 12px; margin: 8px 0;",
+                class: if is_err { "status-box status-err status-box-compact" } else { "status-box status-box-compact" },
+                style: "margin: 0.5rem 0;",
                 "{msg}"
             }
         }
@@ -2197,7 +2244,7 @@ pub fn WatchPage(
                     if w.description.chars().count() > 180 || w.description.lines().count() > 3 {
                         button {
                             class: "btn",
-                            style: "padding: 3px 10px; font-size: 12px;",
+                            style: "padding: 0.1875rem 0.625rem; font-size: 0.75rem;",
                             r#type: "button",
                             onclick: move |_| {
                                 let next = !*show_desc.peek();
@@ -2210,7 +2257,7 @@ pub fn WatchPage(
                 if !w.description.is_empty() {
                     div {
                         class: if show_desc() { "desc-text" } else { "desc-text desc-clamped" },
-                        {super::render_rich_text(&w.description, player, nav, ctx.yt.clone())}
+                        {super::render_rich_segments(&parsed_desc_segments(), player, nav, ctx.yt.clone())}
                     }
                 }
             }
@@ -2267,13 +2314,13 @@ pub fn WatchPage(
                         div { class: "row-gap",
                             button {
                                 class: if !chat_mode_all() { "chip active" } else { "chip" },
-                                style: "padding: 4px 10px; font-size: 12px;",
+                                style: "padding: 0.25rem 0.625rem; font-size: 0.75rem;",
                                 onclick: move |_| chat_mode_all.set(false),
                                 {tr(&ui_lang, "Top Chat")}
                             }
                             button {
                                 class: if chat_mode_all() { "chip active" } else { "chip" },
-                                style: "padding: 4px 10px; font-size: 12px;",
+                                style: "padding: 0.25rem 0.625rem; font-size: 0.75rem;",
                                 onclick: move |_| chat_mode_all.set(true),
                                 {tr(&ui_lang, "Live Chat")}
                             }
@@ -2300,11 +2347,11 @@ pub fn WatchPage(
                             });
                         },
                         if let Some(err) = chat_error() {
-                            div { class: "status-box status-err", style: "padding: 8px 10px; margin: 0;",
+                            div { class: "status-box status-err status-box-compact", style: "margin: 0;",
                                 div { "{err}" }
                                 button {
                                     class: "btn",
-                                    style: "margin-top: 6px; padding: 3px 10px; font-size: 12px;",
+                                    style: "margin-top: 0.375rem; padding: 0.1875rem 0.625rem; font-size: 0.75rem;",
                                     r#type: "button",
                                     onclick: move |_| {
                                         chat_error.set(None);
@@ -2340,7 +2387,7 @@ pub fn WatchPage(
                                 rsx! {
                                     div { class: "{msg_class}", key: "{key_id}",
                                         if let Some(paid) = &m.paid {
-                                            div { style: "font-weight: 700; font-size: 12px; margin-bottom: 2px;", "{paid}" }
+                                            div { style: "font-weight: 700; font-size: 0.75rem; margin-bottom: 0.125rem;", "{paid}" }
                                         }
                                         if let Some(photo) = &m.author_photo {
                                             img {
@@ -2348,13 +2395,13 @@ pub fn WatchPage(
                                                 src: "{photo}",
                                                 loading: "lazy",
                                                 decoding: "async",
-                                                style: "vertical-align: middle; margin-right: 6px;",
+                                                style: "vertical-align: middle; margin-right: 0.375rem;",
                                             }
                                         }
                                         span { class: "{role_class}", "{m.author}" }
                                         if m.verified {
                                             span {
-                                                style: "display: inline-flex; align-items: center; margin-right: 4px; color: var(--text-muted);",
+                                                style: "display: inline-flex; align-items: center; margin-right: 0.25rem; color: var(--text-muted);",
                                                 IconVerified { size: 12 }
                                             }
                                         }
@@ -2387,10 +2434,10 @@ pub fn WatchPage(
                         }
                     }
                     if !chat_at_bottom() {
-                        div { style: "display: flex; justify-content: center; padding: 4px; border-top: 1px solid var(--border);",
+                        div { style: "display: flex; justify-content: center; padding: 0.25rem; border-top: 1px solid var(--border);",
                             button {
                                 class: "btn",
-                                style: "padding: 3px 12px; font-size: 12px;",
+                                style: "padding: 0.1875rem 0.75rem; font-size: 0.75rem;",
                                 r#type: "button",
                                 onclick: move |_| {
                                     chat_at_bottom.set(true);
@@ -2469,11 +2516,11 @@ pub fn WatchPage(
                     action_status,
                 }
             } else {
-                div { class: "row-gap", style: "justify-content: space-between; margin-bottom: 4px;",
+                div { class: "row-gap", style: "justify-content: space-between; margin-bottom: 0.25rem;",
                     span { class: "card-sub", style: "font-weight: 600;", {tr(&ui_lang, "Up Next")} }
                     label {
                         class: "card-sub",
-                        style: "display: inline-flex; align-items: center; gap: 6px; cursor: pointer;",
+                        style: "display: inline-flex; align-items: center; gap: 0.375rem; cursor: pointer;",
                         input {
                             class: "toggle-switch",
                             r#type: "checkbox",
@@ -2510,15 +2557,15 @@ pub fn WatchPage(
                         let pl_items_all = std::rc::Rc::clone(&pl_items);
                         rsx! {
                             div { class: "panel-card",
-                                div { class: "row-gap", style: "justify-content: space-between; margin-bottom: 8px;",
+                                div { class: "row-gap", style: "justify-content: space-between; margin-bottom: 0.5rem;",
                                     div { style: "min-width: 0; flex: 1;",
                                         div { style: "font-weight: 700; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;", "{pl_title}" }
                                         div { class: "card-sub", "{cur_pos} / {total_pl}" }
                                     }
-                                    div { class: "row-gap", style: "gap: 4px;",
+                                    div { class: "row-gap", style: "gap: 0.25rem;",
                                         button {
                                             class: if shuffle_on { "icon-btn btn-active" } else { "icon-btn" },
-                                            style: "width: 28px; height: 28px;",
+                                            style: "width: 1.75rem; height: 1.75rem;",
                                             r#type: "button",
                                             title: tr(&ui_lang, "Shuffle"),
                                             onclick: move |_| player.toggle_shuffle(),
@@ -2526,7 +2573,7 @@ pub fn WatchPage(
                                         }
                                         button {
                                             class: if repeat_mode != 0 { "icon-btn btn-active" } else { "icon-btn" },
-                                            style: "width: 28px; height: 28px;",
+                                            style: "width: 1.75rem; height: 1.75rem;",
                                             r#type: "button",
                                             title: match repeat_mode {
                                                 1 => tr(&ui_lang, "Repeat All"),
@@ -2545,7 +2592,7 @@ pub fn WatchPage(
                                         }
                                         button {
                                             class: "btn",
-                                            style: "padding: 4px 10px; font-size: 12px;",
+                                            style: "padding: 0.25rem 0.625rem; font-size: 0.75rem;",
                                             r#type: "button",
                                             onclick: {
                                                 let lang = ui_lang.clone();
@@ -2571,9 +2618,9 @@ pub fn WatchPage(
                                                 div {
                                                     class: "related-item",
                                                     style: if is_cur {
-                                                        "margin-bottom: 8px; background: rgba(62, 166, 255, 0.14); border-radius: 8px; padding: 4px;"
+                                                        "margin-bottom: 0.5rem; background: rgba(62, 166, 255, 0.14); border-radius: 0.5rem; padding: 0.25rem;"
                                                     } else {
-                                                        "margin-bottom: 8px;"
+                                                        "margin-bottom: 0.5rem;"
                                                     },
                                                     key: "pl-{pv.id}-{pidx}",
                                                     onclick: move |_| {
@@ -2672,7 +2719,7 @@ pub fn WatchPage(
                                         } else {
                                             div {
                                                 class: "thumb-img",
-                                                style: "display: flex; align-items: center; justify-content: center; color: var(--text-muted); font-size: 12px;",
+                                                style: "display: flex; align-items: center; justify-content: center; color: var(--text-muted); font-size: 0.75rem;",
                                                 {tr(&ui_lang, "Playlist")}
                                             }
                                         }
@@ -2698,7 +2745,7 @@ pub fn WatchPage(
                 }
 
                 if let Some(err) = related_error() {
-                    div { class: "status-box status-err", style: "padding: 8px 12px;", "{err}" }
+                    div { class: "status-box status-err status-box-compact", "{err}" }
                 }
 
                 if let Some(rtok) = related_cont() {
@@ -2738,7 +2785,7 @@ pub fn WatchPage(
         if force_mini {
             div {
                 class: "status-box row-gap",
-                style: "justify-content: space-between; margin: 0; width: 100%; height: 100%; align-items: center; padding: 20px;",
+                style: "justify-content: space-between; margin: 0; width: 100%; height: 100%; align-items: center; padding: 1.25rem;",
                 span { style: "font-weight: 600;", {tr(&ui_lang, "Playing in Mini-player")} }
                 button {
                     class: "btn btn-primary",

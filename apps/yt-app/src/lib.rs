@@ -189,6 +189,12 @@ pub fn run() {
     {
         yt.swap_account_session(Some(active.session.clone()), active.studio_oauth.clone());
     }
+    if let Some(cached_sts) = store.kv_get("sts_cache_v1")
+        && let Some((sts_s, ts_s)) = cached_sts.split_once(':')
+        && let (Ok(sts), Ok(ts)) = (sts_s.parse::<u64>(), ts_s.parse::<u64>())
+    {
+        yt.seed_signature_timestamp(sts, ts);
+    }
     {
         let updates_dir = store.updates_dir();
         rt.spawn_blocking(move || yt_services::cleanup_old_update_files(&updates_dir));
@@ -227,6 +233,7 @@ pub fn run() {
         uploads,
         rt,
         network_gen: Arc::new(tokio::sync::watch::channel(0u64).0),
+        feed_snapshots: Arc::new(parking_lot::Mutex::new(std::collections::HashMap::new())),
     };
 
     #[cfg(target_os = "android")]
@@ -328,6 +335,8 @@ pub fn App() -> Element {
     let playlists_ver = use_signal(|| 0u64);
     let home_refresh_tick = use_signal(|| 0u64);
     let escape_tick = use_signal(|| 0u64);
+    let toast = use_signal(|| None);
+    let toast_seq = use_signal(|| 0u64);
     let nav = NavState {
         history,
         index,
@@ -337,6 +346,8 @@ pub fn App() -> Element {
         playlists_ver,
         home_refresh_tick,
         escape_tick,
+        toast,
+        toast_seq,
     };
     use_context_provider(|| nav);
 
@@ -489,11 +500,17 @@ pub fn App() -> Element {
                     if yt.take_auth_dirty() {
                         auth.refresh_from_client(&yt, &store);
                     }
-                    if yt.has_web_auth()
-                        && let Ok(count) = yt.unseen_notification_count().await
-                        && yt.auth_generation() == expected_gen
-                    {
-                        auth.unseen_notifs.set(count);
+                    if yt.has_web_auth() {
+                        let (notif_res, _) = tokio::join!(
+                            yt.unseen_notification_count(),
+                            crate::playlist_sync::refresh_all_cloud_lists(&yt, auth, nav_boot),
+                        );
+                        if yt.auth_generation() == expected_gen
+                            && let Ok(count) = notif_res
+                        {
+                            auth.unseen_notifs.set(count);
+                        }
+                        return;
                     }
                 }
                 if yt.auth_generation() != expected_gen {
@@ -540,11 +557,22 @@ pub fn App() -> Element {
         let ctx_auth_sync = ctx_boot.clone();
         spawn(async move {
             let mut ticks = 0u32;
+            let mut last_saved_sts: Option<(u64, u64)> =
+                ctx_auth_sync.yt.cached_signature_timestamp();
             loop {
                 tokio::time::sleep(std::time::Duration::from_secs(10)).await;
                 ticks = ticks.wrapping_add(1);
                 if ctx_auth_sync.yt.take_auth_dirty() || ctx_auth_sync.yt.take_studio_oauth_dirty() {
                     auth.refresh_from_client(&ctx_auth_sync.yt, &ctx_auth_sync.store);
+                }
+                let cur_sts = ctx_auth_sync.yt.cached_signature_timestamp();
+                if cur_sts != last_saved_sts
+                    && let Some((sts, ts)) = cur_sts
+                {
+                    ctx_auth_sync
+                        .store
+                        .kv_set("sts_cache_v1", &format!("{sts}:{ts}"));
+                    last_saved_sts = cur_sts;
                 }
                 let up_cnt = ctx_auth_sync.uploads.active_count();
                 if *auth.active_uploads.peek() != up_cnt {
@@ -755,6 +783,11 @@ fn AppShell(native_glass: Signal<bool>) -> Element {
     let settings_render = nav.settings.read().clone();
     let is_light = settings_render.theme == "light";
 
+    #[cfg(target_os = "android")]
+    use_effect(use_reactive((&is_light,), move |(light,)| {
+        crate::android::set_system_bars_appearance(light);
+    }));
+
     #[cfg(feature = "desktop")]
     {
         let is_light_eff = is_light;
@@ -845,6 +878,7 @@ fn AppShell(native_glass: Signal<bool>) -> Element {
             ui::player::PersistentPlayer {}
             ui::queue::QueueDrawer {}
             ui::auth_modal::AuthModal {}
+            ui::toast::GlobalToast {}
         }
     }
 }

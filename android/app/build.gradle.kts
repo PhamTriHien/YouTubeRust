@@ -11,8 +11,8 @@ android {
         applicationId = "dev.youtuberust.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 16
-        versionName = "0.1.15"
+        versionCode = 17
+        versionName = "0.1.16"
 
         ndk {
             abiFilters += listOf("arm64-v8a")
@@ -45,7 +45,8 @@ android {
                 signingConfig = signingConfigs.getByName("release")
             }
             isDebuggable = false
-            isMinifyEnabled = false
+            isMinifyEnabled = true
+            isShrinkResources = true
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro",

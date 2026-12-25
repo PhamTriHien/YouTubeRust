@@ -252,13 +252,64 @@ impl YtClient {
             return Ok(page);
         }
 
-        let (r0, r1, r2, r3, r4) = tokio::join!(
-            self.call_web_or_tv_prefer_auth("search", body.clone()),
-            self.call_web_localized("search", body.clone(), Some(Some("US")), Some("en")),
-            self.call_web_localized("search", body.clone(), Some(Some("VN")), Some("vi")),
-            self.call_web_localized("search", body.clone(), Some(Some("JP")), Some("ja")),
-            self.call_web_localized("search", body, Some(Some("DE")), Some("en")),
-        );
+        let mut f0 = std::pin::pin!(self.call_web_or_tv_prefer_auth("search", body.clone()));
+        let mut f1 = std::pin::pin!(self.call_web_localized(
+            "search",
+            body.clone(),
+            Some(Some("US")),
+            Some("en"),
+        ));
+        let mut f2 = std::pin::pin!(self.call_web_localized(
+            "search",
+            body.clone(),
+            Some(Some("VN")),
+            Some("vi"),
+        ));
+        let mut f3 = std::pin::pin!(self.call_web_localized(
+            "search",
+            body.clone(),
+            Some(Some("JP")),
+            Some("ja"),
+        ));
+        let mut f4 = std::pin::pin!(self.call_web_localized(
+            "search",
+            body,
+            Some(Some("DE")),
+            Some("en"),
+        ));
+
+        let mut r0: Option<Result<Value>> = None;
+        let mut r1: Option<Result<Value>> = None;
+        let mut r2: Option<Result<Value>> = None;
+        let mut r3: Option<Result<Value>> = None;
+        let mut r4: Option<Result<Value>> = None;
+
+        while r0.is_none() {
+            tokio::select! {
+                res = &mut f0 => { r0 = Some(res); }
+                res = &mut f1, if r1.is_none() => { r1 = Some(res); }
+                res = &mut f2, if r2.is_none() => { r2 = Some(res); }
+                res = &mut f3, if r3.is_none() => { r3 = Some(res); }
+                res = &mut f4, if r4.is_none() => { r4 = Some(res); }
+            }
+        }
+
+        let collect_rest = async {
+            while r1.is_none() || r2.is_none() || r3.is_none() || r4.is_none() {
+                tokio::select! {
+                    res = &mut f1, if r1.is_none() => { r1 = Some(res); }
+                    res = &mut f2, if r2.is_none() => { r2 = Some(res); }
+                    res = &mut f3, if r3.is_none() => { r3 = Some(res); }
+                    res = &mut f4, if r4.is_none() => { r4 = Some(res); }
+                }
+            }
+        };
+        if matches!(r0, Some(Ok(_))) {
+            let _ = tokio::time::timeout(std::time::Duration::from_millis(1200), collect_rest).await;
+        } else {
+            collect_rest.await;
+        }
+
         let results = [r0, r1, r2, r3, r4];
         let meta = vec![
             (None, None),
@@ -271,13 +322,14 @@ impl YtClient {
         let mut first_err = None;
         for res in results {
             match res {
-                Ok(v) => pages.push(Some(collect_items(&v))),
-                Err(e) => {
+                Some(Ok(v)) => pages.push(Some(collect_items(&v))),
+                Some(Err(e)) => {
                     if first_err.is_none() {
                         first_err = Some(e);
                     }
                     pages.push(None);
                 }
+                None => pages.push(None),
             }
         }
         if pages.iter().all(Option::is_none) {

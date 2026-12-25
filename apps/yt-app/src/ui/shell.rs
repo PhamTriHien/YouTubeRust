@@ -276,6 +276,7 @@ pub fn TopBar() -> Element {
     let mut show_account_menu = use_signal(|| false);
     let mut account_busy = use_signal(|| false);
     let mut account_error = use_signal(|| None::<String>);
+    let mut mobile_search_open = use_signal(|| false);
     let mut prev_escape = use_signal(|| *nav.escape_tick.peek());
 
     use_effect(move || {
@@ -290,6 +291,7 @@ pub fn TopBar() -> Element {
             show_suggest.set(false);
             show_notifs.set(false);
             show_account_menu.set(false);
+            mobile_search_open.set(false);
         }
     });
 
@@ -310,6 +312,7 @@ pub fn TopBar() -> Element {
         show_suggest.set(false);
         show_notifs.set(false);
         show_account_menu.set(false);
+        mobile_search_open.set(false);
     });
 
     let submit_search = {
@@ -327,6 +330,7 @@ pub fn TopBar() -> Element {
             show_suggest.set(false);
             show_notifs.set(false);
             show_account_menu.set(false);
+            mobile_search_open.set(false);
 
             if let Some(normalized) = normalize_youtube_input(&trimmed) {
                 if let Some(resolved) = parse_youtube_url(&normalized) {
@@ -393,7 +397,7 @@ pub fn TopBar() -> Element {
         .unwrap_or_else(|| "U".to_string());
 
     rsx! {
-        header { class: "top-bar",
+        header { class: if mobile_search_open() { "top-bar mobile-search-active" } else { "top-bar" },
             div { class: "nav-arrows",
                 button {
                     class: "icon-btn hamburger-btn",
@@ -448,6 +452,20 @@ pub fn TopBar() -> Element {
                 span { class: "brand-mark", IconPlay { size: 12 } }
                 span { class: "brand-label", "YouTube" }
             }
+            button {
+                class: "icon-btn mobile-search-close",
+                r#type: "button",
+                title: crate::i18n::tr(&ui_lang, "Close"),
+                aria_label: crate::i18n::tr(&ui_lang, "Close"),
+                onclick: move |_| {
+                    let next_seq = *seq.peek() + 1;
+                    seq.set(next_seq);
+                    highlighted_idx.set(None);
+                    show_suggest.set(false);
+                    mobile_search_open.set(false);
+                },
+                IconBack {}
+            }
             div { class: "search-wrap",
                 if show_suggest() && !suggest_items.is_empty() {
                     div {
@@ -487,6 +505,7 @@ pub fn TopBar() -> Element {
                                     seq.set(next_seq);
                                     highlighted_idx.set(None);
                                     show_suggest.set(false);
+                                    mobile_search_open.set(false);
                                 }
                                 Key::ArrowDown if len > 0 => {
                                     e.prevent_default();
@@ -685,6 +704,22 @@ pub fn TopBar() -> Element {
                 }
             }
 
+            button {
+                class: "icon-btn mobile-search-trigger",
+                r#type: "button",
+                title: crate::i18n::tr(&ui_lang, "Search"),
+                aria_label: crate::i18n::tr(&ui_lang, "Search"),
+                onclick: move |_| {
+                    show_notifs.set(false);
+                    show_account_menu.set(false);
+                    mobile_search_open.set(true);
+                    let _ = document::eval(
+                        "setTimeout(() => { const el = document.getElementById('yt-global-search'); if (el) el.focus(); }, 30);",
+                    );
+                },
+                IconSearch {}
+            }
+
             div { class: "top-bar-actions",
                 if show_notifs() || show_account_menu() {
                     div {
@@ -799,14 +834,14 @@ pub fn TopBar() -> Element {
                 if show_notifs() {
                     div { class: "dropdown-panel",
                         div {
-                            style: "display: flex; align-items: center; justify-content: space-between; padding: 4px 6px 8px; border-bottom: 1px solid var(--border); margin-bottom: 6px; gap: 8px;",
+                            style: "display: flex; align-items: center; justify-content: space-between; padding: 0.25rem 0.375rem 0.5rem; border-bottom: 1px solid var(--border); margin-bottom: 0.375rem; gap: 0.5rem;",
                             span { style: "font-weight: 700;", {crate::i18n::tr(&ui_lang, "Notifications")} }
-                            div { class: "row-gap", style: "gap: 4px;",
+                            div { class: "row-gap", style: "gap: 0.25rem;",
                                 if notif_items.iter().any(|n| !n.is_read) {
                                     button {
                                         class: "btn",
                                         r#type: "button",
-                                        style: "padding: 3px 8px; font-size: 12px;",
+                                        style: "padding: 0.1875rem 0.5rem; font-size: 0.75rem;",
                                         onclick: {
                                             let yt = ctx.yt.clone();
                                             move |_| {
@@ -846,16 +881,16 @@ pub fn TopBar() -> Element {
                         }
 
                         if notifs_loading() && notif_items.is_empty() {
-                            div { class: "card-sub", style: "padding: 10px;", {crate::i18n::tr(&ui_lang, "Loading...")} }
+                            div { class: "card-sub", style: "padding: 0.625rem;", {crate::i18n::tr(&ui_lang, "Loading...")} }
                         } else if let Some(err) = notifs_error() && notif_items.is_empty() {
                             div { class: "status-box status-err", "{err}" }
                         } else if notif_items.is_empty() {
-                            div { class: "card-sub", style: "padding: 10px;", {crate::i18n::tr(&ui_lang, "No notifications.")} }
+                            div { class: "card-sub", style: "padding: 0.625rem;", {crate::i18n::tr(&ui_lang, "No notifications.")} }
                         } else {
                             if let Some(err) = notifs_error() {
                                 div {
                                     class: "status-box status-err",
-                                    style: "padding: 8px 10px; margin: 0 0 8px; font-size: 12px;",
+                                    style: "padding: 0.5rem 0.625rem; margin: 0 0 0.5rem; font-size: 0.75rem;",
                                     "{err}"
                                 }
                             }
@@ -920,7 +955,7 @@ pub fn TopBar() -> Element {
                                                 img { class: "avatar-xs", src: "{av}", loading: "lazy", decoding: "async" }
                                             }
                                             div { style: "flex: 1; min-width: 0;",
-                                                div { style: "font-size: 13px; font-weight: 500;", "{item.title}" }
+                                                div { style: "font-size: 0.8125rem; font-weight: 500;", "{item.title}" }
                                                 if let Some(ts) = &item.sent_time {
                                                     div { class: "card-sub", "{ts}" }
                                                 }
@@ -1082,7 +1117,7 @@ pub fn TopBar() -> Element {
                                 let active_acc_id = (auth.active_account_id)();
                                 rsx! {
                                     div {
-                                        style: "display: flex; align-items: center; gap: 10px; padding: 6px 6px 10px; border-bottom: 1px solid var(--border); margin-bottom: 8px;",
+                                        style: "display: flex; align-items: center; gap: 0.625rem; padding: 0.375rem 0.375rem 0.625rem; border-bottom: 1px solid var(--border); margin-bottom: 0.5rem;",
                                         if let Some(av) = account.as_ref().and_then(|a| a.avatar.as_ref()).filter(|s| !s.is_empty()) {
                                             img { class: "avatar-sm", src: "{av}", alt: "Account", decoding: "async" }
                                         } else {
@@ -1125,7 +1160,7 @@ pub fn TopBar() -> Element {
                                             style: "padding: 0 4px 8px; border-bottom: 1px solid var(--border); margin-bottom: 8px;",
                                             div {
                                                 class: "sidebar-section-title",
-                                                style: "padding: 2px 6px 6px;",
+                                                style: "padding: 0.125rem 0.375rem 0.375rem;",
                                                 {crate::i18n::tr(&ui_lang, "Switch account")}
                                             }
                                             for acc in saved_accounts.iter().cloned() {
@@ -1178,14 +1213,14 @@ pub fn TopBar() -> Element {
                                                                 } else {
                                                                     div {
                                                                         class: "avatar-xs",
-                                                                        style: "display: inline-flex; align-items: center; justify-content: center; font-size: 11px; font-weight: 700;",
+                                                                        style: "display: inline-flex; align-items: center; justify-content: center; font-size: 0.6875rem; font-weight: 700;",
                                                                         "{disp_init}"
                                                                     }
                                                                 }
                                                                 div { style: "min-width: 0; text-align: left;",
-                                                                    div { style: "font-size: 13px; font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;", "{disp_name}" }
+                                                                    div { style: "font-size: 0.8125rem; font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;", "{disp_name}" }
                                                                     if let Some(sub) = &disp_sub {
-                                                                        div { class: "card-sub", style: "font-size: 11px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;", "{sub}" }
+                                                                        div { class: "card-sub", style: "font-size: 0.6875rem; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;", "{sub}" }
                                                                     }
                                                                 }
                                                             }
@@ -1208,7 +1243,7 @@ pub fn TopBar() -> Element {
                                     style: "padding: 0 4px 8px; border-bottom: 1px solid var(--border); margin-bottom: 8px;",
                                     div {
                                         class: "sidebar-section-title",
-                                        style: "padding: 2px 6px 6px;",
+                                        style: "padding: 0.125rem 0.375rem 0.375rem;",
                                         {crate::i18n::tr(&ui_lang, "Switch channel")}
                                     }
                                     for ch in channels {
@@ -1282,9 +1317,9 @@ pub fn TopBar() -> Element {
                                                             img { class: "avatar-xs", src: "{av}", loading: "lazy", decoding: "async" }
                                                         }
                                                         div { style: "min-width: 0; text-align: left;",
-                                                            div { style: "font-size: 13px; font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;", "{ch.name}" }
+                                                            div { style: "font-size: 0.8125rem; font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;", "{ch.name}" }
                                                             if let Some(sub) = ch.subscriber_text.as_deref().or(ch.handle.as_deref()) {
-                                                                div { class: "card-sub", style: "font-size: 11px;", "{sub}" }
+                                                                div { class: "card-sub", style: "font-size: 0.6875rem;", "{sub}" }
                                                             }
                                                         }
                                                     }
@@ -1303,14 +1338,14 @@ pub fn TopBar() -> Element {
                             if let Some(status) = sync_status {
                                 div {
                                     class: "card-sub",
-                                    style: "padding: 4px 10px 8px; color: var(--info);",
+                                    style: "padding: 0.25rem 0.625rem 0.5rem; color: var(--info);",
                                     "{status}"
                                 }
                             }
                             if let Some(err) = account_error() {
                                 div {
                                     class: "status-box status-err",
-                                    style: "padding: 8px 10px; margin: 0 0 8px; font-size: 12px;",
+                                    style: "padding: 0.5rem 0.625rem; margin: 0 0 0.5rem; font-size: 0.75rem;",
                                     "{err}"
                                 }
                             }
@@ -1725,7 +1760,7 @@ pub fn Sidebar() -> Element {
                                 } else {
                                     span {
                                         class: "avatar-xs",
-                                        style: "display: inline-flex; align-items: center; justify-content: center; font-size: 11px; font-weight: 700;",
+                                        style: "display: inline-flex; align-items: center; justify-content: center; font-size: 0.6875rem; font-weight: 700;",
                                         "{initial}"
                                     }
                                 }

@@ -151,6 +151,18 @@ pub fn set_fullscreen(enabled: bool) {
     });
 }
 
+pub fn set_system_bars_appearance(is_light: bool) {
+    with_activity(|env, activity| {
+        env.call_method(
+            activity,
+            "setSystemBarsAppearance",
+            "(Z)V",
+            &[JValue::Bool(u8::from(is_light))],
+        )?;
+        Ok(())
+    });
+}
+
 pub fn enter_pip() {
     with_activity(|env, activity| {
         env.call_method(activity, "enterPipMode", "()V", &[])?;

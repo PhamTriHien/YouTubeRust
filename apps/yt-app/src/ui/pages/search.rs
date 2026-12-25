@@ -1,4 +1,4 @@
-use crate::state::{AppContext, NavState, Route};
+use crate::state::{AppContext, AuthState, FeedSnapshot, NavState, Route};
 use crate::ui::cards::{ChannelCard, PlaylistCard, PostCard, ShortCard, VideoCard};
 use dioxus::prelude::*;
 use std::collections::HashSet;
@@ -24,6 +24,7 @@ enum ResultRun {
 #[component]
 pub fn SearchPage(query: String, initial_filter: SearchFilter) -> Element {
     let ctx = use_context::<AppContext>();
+    let auth = use_context::<AuthState>();
     let mut nav = use_context::<NavState>();
 
     let mut prop_query = use_signal(|| query.clone());
@@ -39,9 +40,26 @@ pub fn SearchPage(query: String, initial_filter: SearchFilter) -> Element {
         filter.set(initial_filter);
     }
 
-    let mut items = use_signal(Vec::<Item>::new);
-    let mut spelling_correction = use_signal(|| None::<String>);
-    let mut continuation = use_signal(|| None::<String>);
+    let initial_auth_ver = *auth.version.peek();
+    let initial_reg = search_region.peek().clone();
+    let initial_snap_key = format!("search:{}:{}", query.trim(), initial_reg);
+    let initial_filter_key = format!("{initial_filter:?}");
+    let initial_snap = ctx
+        .get_feed_snapshot(&initial_snap_key, initial_auth_ver)
+        .filter(|s| !s.items.is_empty() && s.selected_tab == initial_filter_key);
+
+    let mut items = use_signal(|| {
+        initial_snap
+            .as_ref()
+            .map(|s| s.items.clone())
+            .unwrap_or_default()
+    });
+    let mut spelling_correction = use_signal(|| {
+        initial_snap
+            .as_ref()
+            .and_then(|s| s.active_chip_title.clone())
+    });
+    let mut continuation = use_signal(|| initial_snap.as_ref().and_then(|s| s.continuation.clone()));
     let mut loading = use_signal(|| false);
     let mut loading_more = use_signal(|| false);
     let mut error = use_signal(|| None::<String>);
@@ -50,7 +68,11 @@ pub fn SearchPage(query: String, initial_filter: SearchFilter) -> Element {
     let mut reload_tick = use_signal(|| 0u64);
     let mut inf_epoch = use_signal(|| 0u64);
     let mut inf_triggered = use_signal(|| None::<String>);
-    let mut last_fetch = use_signal(|| None::<(String, SearchFilter, String, u64)>);
+    let mut last_fetch = use_signal(|| {
+        initial_snap
+            .as_ref()
+            .map(|_| (query.clone(), initial_filter, initial_reg, 0u64))
+    });
 
     use_drop(|| {
         crate::ui::shell::stop_infinite_observer("yt-inf-search");
@@ -80,10 +102,27 @@ pub fn SearchPage(query: String, initial_filter: SearchFilter) -> Element {
         inf_triggered.set(None);
 
         let yt = ctx_effect.yt.clone();
+        let ctx_save = ctx_effect.clone();
+        let auth_ver = *auth.version.peek();
         spawn(async move {
             match yt.search_in_region(&q, &f, &reg).await {
                 Ok(page) => {
                     if *load_seq.peek() == seq {
+                        if !page.items.is_empty() {
+                            ctx_save.put_feed_snapshot(
+                                format!("search:{}:{}", q.trim(), reg),
+                                FeedSnapshot {
+                                    auth_ver,
+                                    selected_tab: format!("{f:?}"),
+                                    active_chip_title: page.spelling_correction.clone(),
+                                    selected_chip: None,
+                                    home_chips: Vec::new(),
+                                    items: page.items.clone(),
+                                    continuation: page.continuation.clone(),
+                                    updated_at: std::time::Instant::now(),
+                                },
+                            );
+                        }
                         items.set(page.items);
                         spelling_correction.set(page.spelling_correction);
                         continuation.set(page.continuation);
@@ -101,7 +140,7 @@ pub fn SearchPage(query: String, initial_filter: SearchFilter) -> Element {
     });
 
     let run_load_more = {
-        let yt = ctx.yt.clone();
+        let ctx_more = ctx.clone();
         move |token: String| {
             if *loading_more.peek() {
                 return;
@@ -109,19 +148,43 @@ pub fn SearchPage(query: String, initial_filter: SearchFilter) -> Element {
             let seq = *load_seq.peek();
             loading_more.set(true);
             load_more_error.set(None);
-            let yt = yt.clone();
+            let yt = ctx_more.yt.clone();
+            let ctx_save = ctx_more.clone();
             spawn(async move {
                 let res = yt.search_continue(&token).await;
                 if *load_seq.peek() == seq {
                     match res {
                         Ok(page) => {
-                            let mut existing = items.write();
-                            let mut seen: HashSet<String> =
-                                existing.iter().map(item_dedup_key).collect();
-                            for it in page.items {
-                                if seen.insert(item_dedup_key(&it)) {
-                                    existing.push(it);
+                            let snap_items = {
+                                let mut existing = items.write();
+                                let mut seen: HashSet<String> =
+                                    existing.iter().map(item_dedup_key).collect();
+                                for it in page.items {
+                                    if seen.insert(item_dedup_key(&it)) {
+                                        existing.push(it);
+                                    }
                                 }
+                                existing.clone()
+                            };
+                            if !snap_items.is_empty() {
+                                let snap_key = format!(
+                                    "search:{}:{}",
+                                    prop_query.peek().trim(),
+                                    search_region.peek()
+                                );
+                                ctx_save.put_feed_snapshot(
+                                    snap_key,
+                                    FeedSnapshot {
+                                        auth_ver: *auth.version.peek(),
+                                        selected_tab: format!("{:?}", *filter.peek()),
+                                        active_chip_title: spelling_correction.peek().clone(),
+                                        selected_chip: None,
+                                        home_chips: Vec::new(),
+                                        items: snap_items,
+                                        continuation: page.continuation.clone(),
+                                        updated_at: std::time::Instant::now(),
+                                    },
+                                );
                             }
                             continuation.set(page.continuation);
                         }
@@ -250,7 +313,7 @@ pub fn SearchPage(query: String, initial_filter: SearchFilter) -> Element {
     let has_visible = visible_count > 0;
 
     rsx! {
-        div { style: "display: flex; flex-direction: column; gap: 8px; margin-bottom: 14px;",
+        div { style: "display: flex; flex-direction: column; gap: 0.5rem; margin-bottom: 0.875rem;",
             div { class: "row-gap",
                 select {
                     class: "select-ctrl",
@@ -420,10 +483,14 @@ pub fn SearchPage(query: String, initial_filter: SearchFilter) -> Element {
                 p { "{err}" }
                 button {
                     class: "btn",
-                    style: "margin-top: 10px;",
-                    onclick: move |_| {
-                        let n = *reload_tick.peek() + 1;
-                        reload_tick.set(n);
+                    style: "margin-top: 0.625rem;",
+                    onclick: {
+                        let ctx_retry = ctx.clone();
+                        move |_| {
+                            ctx_retry.clear_feed_snapshots();
+                            let n = *reload_tick.peek() + 1;
+                            reload_tick.set(n);
+                        }
                     },
                     {crate::i18n::tr(&ui_lang, "Retry")}
                 }
@@ -432,7 +499,7 @@ pub fn SearchPage(query: String, initial_filter: SearchFilter) -> Element {
             crate::ui::cards::VideoSkeletonGrid { count: 8 }
         } else {
             if let Some(corr) = spelling_correction() {
-                div { class: "panel-card row-gap", style: "padding: 10px 14px; margin-bottom: 14px;",
+                div { class: "panel-card row-gap", style: "padding: 0.625rem 0.875rem; margin-bottom: 0.875rem;",
                     span { class: "card-sub", {crate::i18n::tr(&ui_lang, "Showing results for")} }
                     button {
                         class: "rich-link",
@@ -472,7 +539,7 @@ pub fn SearchPage(query: String, initial_filter: SearchFilter) -> Element {
                             }
                         },
                         ResultRun::Grid(grid_items) => rsx! {
-                            div { key: "run-grid-{ridx}", class: "video-grid", style: "margin-bottom: 16px;",
+                            div { key: "run-grid-{ridx}", class: "video-grid", style: "margin-bottom: 1rem;",
                                 for item in grid_items.into_iter() {
                                     match item {
                                         Item::Video(v) => rsx! {
@@ -519,7 +586,7 @@ pub fn SearchPage(query: String, initial_filter: SearchFilter) -> Element {
                         ResultRun::Posts(posts) => rsx! {
                             div {
                                 key: "run-post-{ridx}",
-                                style: "display: flex; flex-direction: column; gap: 12px; margin-bottom: 16px; max-width: 720px;",
+                                style: "display: flex; flex-direction: column; gap: 0.75rem; margin-bottom: 1rem; max-width: 45rem;",
                                 for post in posts.into_iter() {
                                     PostCard {
                                         key: "post-{post.id}",

@@ -719,18 +719,55 @@ fn sync_docking(selector: Option<&str>) {
                 try {{ window.__ytDockCleanup(); }} catch (_) {{}}
                 window.__ytDockCleanup = null;
             }}
+            if (window.__ytHostFlipAnim) {{
+                try {{ window.__ytHostFlipAnim.cancel(); }} catch (_) {{}}
+                window.__ytHostFlipAnim = null;
+            }}
+            window.__ytShortsDragging = false;
+            if (window.__ytShortsSnapAnim) {{
+                try {{ window.__ytShortsSnapAnim.cancel(); }} catch (_) {{}}
+                window.__ytShortsSnapAnim = null;
+            }}
             const host = document.getElementById('yt-player-host');
             if (!host) return;
+            const prefersReduced = !!(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
 
             if (!selector) {{
+                const prev = window.__ytLastHostRect;
                 host.style.left = '';
                 host.style.top = '';
                 host.style.right = '';
                 host.style.bottom = '';
                 host.style.width = '';
                 host.style.height = '';
+                host.style.transform = '';
                 host.style.display = '';
                 host.style.clipPath = 'none';
+                if (host.classList.contains('mode-mini')) {{
+                    const next = host.getBoundingClientRect();
+                    window.__ytLastHostRect = {{ left: next.left, top: next.top, width: next.width, height: next.height, mode: 'mini' }};
+                    if (prev && prev.mode === 'docked' && prev.width > 0 && prev.height > 0 && next.width > 0 && next.height > 0 && !prefersReduced && typeof host.animate === 'function') {{
+                        const dx = prev.left - next.left;
+                        const dy = prev.top - next.top;
+                        const sx = prev.width / next.width;
+                        const sy = prev.height / next.height;
+                        if (Math.abs(dx) > 2 || Math.abs(dy) > 2 || Math.abs(sx - 1) > 0.02 || Math.abs(sy - 1) > 0.02) {{
+                            const anim = host.animate(
+                                [
+                                    {{ transformOrigin: 'top left', transform: 'translate3d(' + dx + 'px, ' + dy + 'px, 0) scale(' + sx + ', ' + sy + ')' }},
+                                    {{ transformOrigin: 'top left', transform: 'translate3d(0px, 0px, 0) scale(1, 1)' }},
+                                ],
+                                {{ duration: 210, easing: 'cubic-bezier(0.32, 0.72, 0, 1)' }}
+                            );
+                            window.__ytHostFlipAnim = anim;
+                            anim.onfinish = () => {{
+                                if (window.__ytHostFlipAnim === anim) window.__ytHostFlipAnim = null;
+                            }};
+                        }}
+                    }}
+                }} else {{
+                    window.__ytLastHostRect = null;
+                }}
                 return;
             }}
 
@@ -773,11 +810,20 @@ fn sync_docking(selector: Option<&str>) {
                 visLeft = nextLeft;
             }};
 
+            let didFlipCheck = false;
             const syncSlot = () => {{
                 if (!host.classList.contains('mode-docked')) return false;
                 if (document.fullscreenElement === host) {{
                     if (host.style.clipPath !== 'none') host.style.clipPath = 'none';
-                    return;
+                    if (host.style.transform !== '') host.style.transform = '';
+                    if (host.style.left !== '') host.style.left = '';
+                    if (host.style.top !== '') host.style.top = '';
+                    if (host.style.width !== '') host.style.width = '';
+                    if (host.style.height !== '') host.style.height = '';
+                    return true;
+                }}
+                if (window.__ytShortsDragging && selector === '#yt-shorts-player-slot') {{
+                    return true;
                 }}
                 const slot = document.querySelector(selector);
                 if (!slot) return false;
@@ -790,15 +836,38 @@ fn sync_docking(selector: Option<&str>) {
                 }}
                 const r = slot.getBoundingClientRect();
                 if (r.width > 0 && r.height > 0) {{
-                    const l = r.left + 'px';
-                    const t = r.top + 'px';
+                    const prev = !didFlipCheck ? window.__ytLastHostRect : null;
                     const w = r.width + 'px';
                     const h = r.height + 'px';
-                    if (host.style.left !== l) host.style.left = l;
-                    if (host.style.top !== t) host.style.top = t;
+                    const tf = 'translate3d(' + r.left + 'px, ' + r.top + 'px, 0)';
+                    if (host.style.left !== '0px') host.style.left = '0px';
+                    if (host.style.top !== '0px') host.style.top = '0px';
                     if (host.style.width !== w) host.style.width = w;
                     if (host.style.height !== h) host.style.height = h;
+                    if (host.style.transform !== tf) host.style.transform = tf;
                     if (host.style.display !== 'flex') host.style.display = 'flex';
+                    window.__ytDockPos = {{ x: r.left, y: r.top }};
+                    window.__ytLastHostRect = {{ left: r.left, top: r.top, width: r.width, height: r.height, mode: 'docked' }};
+                    if (!didFlipCheck) {{
+                        didFlipCheck = true;
+                        if (prev && prev.mode === 'mini' && prev.width > 0 && prev.height > 0 && !prefersReduced && typeof host.animate === 'function') {{
+                            const sx = prev.width / r.width;
+                            const sy = prev.height / r.height;
+                            if (Math.abs(prev.left - r.left) > 2 || Math.abs(prev.top - r.top) > 2 || Math.abs(sx - 1) > 0.02 || Math.abs(sy - 1) > 0.02) {{
+                                const anim = host.animate(
+                                    [
+                                        {{ transformOrigin: 'top left', transform: 'translate3d(' + prev.left + 'px, ' + prev.top + 'px, 0) scale(' + sx + ', ' + sy + ')' }},
+                                        {{ transformOrigin: 'top left', transform: 'translate3d(' + r.left + 'px, ' + r.top + 'px, 0) scale(1, 1)' }},
+                                    ],
+                                    {{ duration: 210, easing: 'cubic-bezier(0.32, 0.72, 0, 1)' }}
+                                );
+                                window.__ytHostFlipAnim = anim;
+                                anim.onfinish = () => {{
+                                    if (window.__ytHostFlipAnim === anim) window.__ytHostFlipAnim = null;
+                                }};
+                            }}
+                        }}
+                    }}
 
                     if (isFsOrPip || selector === '#yt-shorts-player-slot') {{
                         if (host.style.clipPath !== 'none') host.style.clipPath = 'none';
@@ -827,15 +896,26 @@ fn sync_docking(selector: Option<&str>) {
                     syncSlot();
                 }});
             }};
-            const onScroll = () => scheduleSync(false);
+            const onScroll = () => {{
+                if (window.__ytHostFlipAnim) {{
+                    try {{ window.__ytHostFlipAnim.cancel(); }} catch (_) {{}}
+                    window.__ytHostFlipAnim = null;
+                }}
+                scheduleSync(false);
+            }};
             const onResizeOrChrome = () => scheduleSync(true);
             const onFsChange = () => {{
                 updateChromeMetrics();
                 metricsDirty = false;
                 if (document.fullscreenElement !== host) {{
                     syncSlot();
-                }} else if (host.style.clipPath !== 'none') {{
-                    host.style.clipPath = 'none';
+                }} else {{
+                    if (host.style.clipPath !== 'none') host.style.clipPath = 'none';
+                    if (host.style.transform !== '') host.style.transform = '';
+                    if (host.style.left !== '') host.style.left = '';
+                    if (host.style.top !== '') host.style.top = '';
+                    if (host.style.width !== '') host.style.width = '';
+                    if (host.style.height !== '') host.style.height = '';
                 }}
             }};
 
@@ -2011,6 +2091,7 @@ pub fn PersistentPlayer() -> Element {
 
     let mut caption_urls = use_signal(Vec::<CaptionEntry>::new);
     let mut storyboard_sheets = use_signal(Vec::<String>::new);
+    let mut storyboard_registered = use_signal(|| false);
     let mut quality_options = use_signal(Vec::<u32>::new);
     let mut audio_options = use_signal(Vec::<String>::new);
     let mut heatmap_path = use_signal(|| None::<String>);
@@ -2173,6 +2254,22 @@ pub fn PersistentPlayer() -> Element {
                 if (!window.__ytSkippedIds) window.__ytSkippedIds = new Set();
                 window.__ytSkippedIds.add(uuid);
                 window.__ytSeek && window.__ytSeek(t);
+            };
+            let seekRippleTimer = 0;
+            window.__ytShowSeekRipple = (side, secs) => {
+                const el = document.getElementById('yt-seek-ripple');
+                if (!el) return;
+                const dir = side === 'left' ? 'left' : 'right';
+                el.dataset.side = dir;
+                el.textContent = dir === 'left' ? ('« ' + secs + 's') : (secs + 's »');
+                el.classList.remove('active');
+                void el.offsetWidth;
+                el.classList.add('active');
+                if (seekRippleTimer) clearTimeout(seekRippleTimer);
+                seekRippleTimer = setTimeout(() => {
+                    el.classList.remove('active');
+                    seekRippleTimer = 0;
+                }, 600);
             };
 
             window.__ytIdleTimer = window.__ytIdleTimer || 0;
@@ -2439,8 +2536,35 @@ pub fn PersistentPlayer() -> Element {
                 didPreviewSeek: false,
                 lastPreviewSeekAt: 0,
                 scrollEl: null,
+                isShorts: false,
             });
             let swipeState = initialSwipeState();
+
+            const snapBackShortsHost = (fromDy) => {
+                window.__ytShortsDragging = false;
+                const host = document.getElementById('yt-player-host');
+                if (!host) return;
+                const base = window.__ytDockPos || { x: 0, y: 0 };
+                const targetTf = 'translate3d(' + base.x + 'px, ' + base.y + 'px, 0)';
+                if (host.classList.contains('mode-docked') && document.fullscreenElement !== host) {
+                    host.style.transform = targetTf;
+                    const reduced = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+                    if (!reduced && Math.abs(fromDy) > 1 && typeof host.animate === 'function') {
+                        if (window.__ytShortsSnapAnim) {
+                            try { window.__ytShortsSnapAnim.cancel(); } catch (_) {}
+                        }
+                        const startTf = 'translate3d(' + base.x + 'px, ' + (base.y + fromDy * 0.42) + 'px, 0)';
+                        const anim = host.animate(
+                            [{ transform: startTf }, { transform: targetTf }],
+                            { duration: 180, easing: 'cubic-bezier(0.23, 1, 0.32, 1)' }
+                        );
+                        window.__ytShortsSnapAnim = anim;
+                        anim.onfinish = () => {
+                            if (window.__ytShortsSnapAnim === anim) window.__ytShortsSnapAnim = null;
+                        };
+                    }
+                }
+            };
 
             const releaseStageCapture = (pid) => {
                 if (pid === null || pid === undefined) return;
@@ -2456,6 +2580,8 @@ pub fn PersistentPlayer() -> Element {
             const resetStageSwipe = (commitToStart) => {
                 stopScrollMomentum();
                 const hadSeeking = swipeState.mode === 'seeking';
+                const hadShortsVertical = swipeState.mode === 'vertical' && swipeState.isShorts;
+                const lastDy = swipeState.lastY - swipeState.startY;
                 const shouldRevert = commitToStart && hadSeeking && swipeState.didPreviewSeek;
                 const startT = swipeState.startTime;
                 const pid = swipeState.pointerId;
@@ -2465,6 +2591,9 @@ pub fn PersistentPlayer() -> Element {
                 updateSwipeHud(false, 0, 0, 0);
                 clearStageScrubPreview();
                 releaseStageCapture(pid);
+                if (hadShortsVertical) {
+                    snapBackShortsHost(lastDy);
+                }
                 if (shouldRevert) {
                     window.__ytSeek(startT);
                 }
@@ -2515,6 +2644,7 @@ pub fn PersistentPlayer() -> Element {
                     didPreviewSeek: false,
                     lastPreviewSeekAt: 0,
                     scrollEl: null,
+                    isShorts: false,
                 };
             };
 
@@ -2548,11 +2678,23 @@ pub fn PersistentPlayer() -> Element {
                         }
                     } else if (Math.abs(dy) > Math.abs(dx) * 1.15) {
                         swipeState.mode = 'vertical';
-                        swipeState.scrollEl = findWatchScrollContainer();
+                        swipeState.isShorts = document.getElementById('yt-shorts-player-slot') !== null;
+                        swipeState.scrollEl = swipeState.isShorts ? null : findWatchScrollContainer();
                         if (shell) {
                             try { shell.setPointerCapture(e.pointerId); } catch (_) {}
                         }
-                        if (swipeState.scrollEl && dy !== 0) {
+                        if (swipeState.isShorts) {
+                            const host = document.getElementById('yt-player-host');
+                            if (host && document.fullscreenElement !== host) {
+                                if (window.__ytShortsSnapAnim) {
+                                    try { window.__ytShortsSnapAnim.cancel(); } catch (_) {}
+                                    window.__ytShortsSnapAnim = null;
+                                }
+                                window.__ytShortsDragging = true;
+                                const base = window.__ytDockPos || { x: 0, y: 0 };
+                                host.style.transform = 'translate3d(' + base.x + 'px, ' + (base.y + dy * 0.42) + 'px, 0)';
+                            }
+                        } else if (swipeState.scrollEl && dy !== 0) {
                             swipeState.scrollEl.scrollTop -= dy;
                             swipeState.velY = Math.max(-4.5, Math.min(4.5, (-dy) / Math.max(dt, 16)));
                         }
@@ -2563,7 +2705,13 @@ pub fn PersistentPlayer() -> Element {
                 }
 
                 if (swipeState.mode === 'vertical') {
-                    if (swipeState.scrollEl && stepDy !== 0) {
+                    if (swipeState.isShorts) {
+                        const host = document.getElementById('yt-player-host');
+                        if (host && document.fullscreenElement !== host) {
+                            const base = window.__ytDockPos || { x: 0, y: 0 };
+                            host.style.transform = 'translate3d(' + base.x + 'px, ' + (base.y + dy * 0.42) + 'px, 0)';
+                        }
+                    } else if (swipeState.scrollEl && stepDy !== 0) {
                         swipeState.scrollEl.scrollTop -= stepDy;
                         const instV = (-stepDy) / dt;
                         swipeState.velY = swipeState.velY * 0.45 + instV * 0.55;
@@ -2613,6 +2761,7 @@ pub fn PersistentPlayer() -> Element {
                 const totalDy = e.clientY - swipeState.startY;
                 const scrollEl = swipeState.scrollEl;
                 const velY = swipeState.velY;
+                const wasShorts = swipeState.isShorts;
 
                 swipeState = initialSwipeState();
                 releaseStageCapture(pid);
@@ -2636,7 +2785,8 @@ pub fn PersistentPlayer() -> Element {
                 } else if (mode === 'vertical') {
                     window.__ytSuppressClickUntil = Date.now() + 350;
                     dioxus.send({ action: 'stage_swipe_done' });
-                    if (document.getElementById('yt-shorts-player-slot') !== null) {
+                    if (wasShorts) {
+                        snapBackShortsHost(totalDy);
                         if (e.type === 'pointerup' && Math.abs(totalDy) >= 48 && Math.abs(totalDy) > Math.abs(totalDx) * 1.25) {
                             dioxus.send({ action: totalDy < 0 ? 'down' : 'up' });
                         }
@@ -2674,7 +2824,28 @@ pub fn PersistentPlayer() -> Element {
             document.addEventListener('pointercancel', onStagePtrEnd, { capture: true, passive: true });
             document.addEventListener('touchmove', onStageTouchMove, { capture: true, passive: false });
 
+            if (window.__ytWheelEaseCleanup) {
+                try { window.__ytWheelEaseCleanup(); } catch (_) {}
+                window.__ytWheelEaseCleanup = null;
+            }
             let lastWheelAt = 0;
+            let wheelRaf = 0;
+            let wheelScrollEl = null;
+            let wheelTargetTop = 0;
+            let wheelLastSetTop = 0;
+            let wheelManualCleanup = null;
+            const stopWheelEase = () => {
+                if (wheelRaf) {
+                    cancelAnimationFrame(wheelRaf);
+                    wheelRaf = 0;
+                }
+                if (wheelManualCleanup) {
+                    try { wheelManualCleanup(); } catch (_) {}
+                    wheelManualCleanup = null;
+                }
+                wheelScrollEl = null;
+            };
+            window.__ytWheelEaseCleanup = stopWheelEase;
             const onHostWheel = (e) => {
                 const host = document.getElementById('yt-player-host');
                 if (!host || !host.classList.contains('mode-docked')) return;
@@ -2685,6 +2856,7 @@ pub fn PersistentPlayer() -> Element {
                 const dy = e.deltaMode === 1 ? e.deltaY * 32 : (e.deltaMode === 2 ? e.deltaY * window.innerHeight : e.deltaY);
                 const shortsSlot = document.getElementById('yt-shorts-player-slot');
                 if (shortsSlot) {
+                    stopWheelEase();
                     e.preventDefault();
                     if (Math.abs(dy) < 15) return;
                     const now = Date.now();
@@ -2698,7 +2870,60 @@ pub fn PersistentPlayer() -> Element {
                     const scrollEl = document.getElementById('yt-main-scroll') || document.querySelector('.main-scroll');
                     if (scrollEl && dy !== 0) {
                         e.preventDefault();
-                        scrollEl.scrollTop += dy;
+                        const maxTop = Math.max(0, scrollEl.scrollHeight - scrollEl.clientHeight);
+                        if (Math.abs(dy) < 40) {
+                            stopWheelEase();
+                            scrollEl.scrollTop = Math.max(0, Math.min(maxTop, scrollEl.scrollTop + dy));
+                            return;
+                        }
+                        if (wheelScrollEl !== scrollEl) {
+                            stopWheelEase();
+                            wheelScrollEl = scrollEl;
+                            wheelTargetTop = scrollEl.scrollTop;
+                            wheelLastSetTop = wheelTargetTop;
+                            const onManualScroll = () => {
+                                if (wheelRaf && wheelScrollEl && Math.abs(wheelScrollEl.scrollTop - wheelLastSetTop) > 3) {
+                                    stopWheelEase();
+                                }
+                            };
+                            const onManualWheelOutside = (ev) => {
+                                if (!host.contains(ev.target)) {
+                                    stopWheelEase();
+                                }
+                            };
+                            scrollEl.addEventListener('scroll', onManualScroll, { passive: true });
+                            scrollEl.addEventListener('pointerdown', stopWheelEase, { passive: true });
+                            document.addEventListener('wheel', onManualWheelOutside, { passive: true });
+                            wheelManualCleanup = () => {
+                                scrollEl.removeEventListener('scroll', onManualScroll);
+                                scrollEl.removeEventListener('pointerdown', stopWheelEase);
+                                document.removeEventListener('wheel', onManualWheelOutside);
+                            };
+                        }
+                        wheelTargetTop = Math.max(0, Math.min(maxTop, wheelTargetTop + dy));
+                        if (!wheelRaf) {
+                            const tick = () => {
+                                if (!wheelScrollEl) {
+                                    wheelRaf = 0;
+                                    return;
+                                }
+                                const maxT = Math.max(0, wheelScrollEl.scrollHeight - wheelScrollEl.clientHeight);
+                                wheelTargetTop = Math.max(0, Math.min(maxT, wheelTargetTop));
+                                const cur = wheelScrollEl.scrollTop;
+                                const diff = wheelTargetTop - cur;
+                                if (Math.abs(diff) < 0.8 || (cur <= 0 && diff < 0) || (cur >= maxT && diff > 0)) {
+                                    wheelLastSetTop = wheelTargetTop;
+                                    wheelScrollEl.scrollTop = wheelTargetTop;
+                                    stopWheelEase();
+                                    return;
+                                }
+                                const nextTop = cur + diff * 0.28;
+                                wheelLastSetTop = nextTop;
+                                wheelScrollEl.scrollTop = nextTop;
+                                wheelRaf = requestAnimationFrame(tick);
+                            };
+                            wheelRaf = requestAnimationFrame(tick);
+                        }
                     }
                 }
             };
@@ -3226,6 +3451,7 @@ pub fn PersistentPlayer() -> Element {
             upnext_seq.set(next_up);
             upnext_countdown.set(None);
             storyboard_sheets.set(Vec::new());
+            storyboard_registered.set(false);
             quality_options.set(Vec::new());
             audio_options.set(Vec::new());
             heatmap_path.set(None);
@@ -3269,6 +3495,7 @@ pub fn PersistentPlayer() -> Element {
             upnext_seq.set(next_up);
             upnext_countdown.set(None);
             storyboard_sheets.set(Vec::new());
+            storyboard_registered.set(false);
             quality_options.set(Vec::new());
             audio_options.set(Vec::new());
             heatmap_path.set(None);
@@ -3404,12 +3631,12 @@ pub fn PersistentPlayer() -> Element {
                         }
 
                         let caps = build_caption_entries(&proxy, &s);
-                        let sheets = register_storyboard_sheets(&proxy, &s);
                         let q_opts = compute_quality_options(&s);
                         let a_opts = compute_audio_options(&s);
 
                         caption_urls.set(caps.clone());
-                        storyboard_sheets.set(sheets);
+                        storyboard_sheets.set(Vec::new());
+                        storyboard_registered.set(false);
                         quality_options.set(q_opts.clone());
                         audio_options.set(a_opts);
 
@@ -4101,11 +4328,11 @@ pub fn PersistentPlayer() -> Element {
                                             player.duration.set(s.length_secs as f64);
                                         }
                                         let caps = build_caption_entries(&proxy_fb, &s);
-                                        let sheets = register_storyboard_sheets(&proxy_fb, &s);
                                         let q_opts = compute_quality_options(&s);
                                         let a_opts = compute_audio_options(&s);
                                         caption_urls.set(caps);
-                                        storyboard_sheets.set(sheets);
+                                        storyboard_sheets.set(Vec::new());
+                                        storyboard_registered.set(false);
                                         quality_options.set(q_opts.clone());
                                         audio_options.set(a_opts.clone());
                                         let cur_q = *selected_quality.peek();
@@ -4512,15 +4739,13 @@ pub fn PersistentPlayer() -> Element {
                     if frac < 0.35 {
                         last_dbl_seek_at.set(Some(Instant::now()));
                         let _ = document::eval(
-                            "const v = document.getElementById('yt-video'); if (v && isFinite(v.currentTime)) { const d = (isFinite(v.duration) && v.duration > 0) ? v.duration : v.currentTime; const target = Math.max(0, Math.min(d, v.currentTime - 10)); v.currentTime = target; if (window.__ytAudio) window.__ytAudio.currentTime = target; }",
+                            "const v = document.getElementById('yt-video'); if (v && isFinite(v.currentTime)) { const d = (isFinite(v.duration) && v.duration > 0) ? v.duration : v.currentTime; const target = Math.max(0, Math.min(d, v.currentTime - 10)); v.currentTime = target; if (window.__ytAudio) window.__ytAudio.currentTime = target; } window.__ytShowSeekRipple && window.__ytShowSeekRipple('left', 10);",
                         );
-                        show_osd(osd_seq, osd_text, "-10s");
                     } else if frac > 0.65 {
                         last_dbl_seek_at.set(Some(Instant::now()));
                         let _ = document::eval(
-                            "const v = document.getElementById('yt-video'); if (v && isFinite(v.currentTime)) { const d = (isFinite(v.duration) && v.duration > 0) ? v.duration : (v.currentTime + 10); const target = Math.max(0, Math.min(d, v.currentTime + 10)); v.currentTime = target; if (window.__ytAudio) window.__ytAudio.currentTime = target; }",
+                            "const v = document.getElementById('yt-video'); if (v && isFinite(v.currentTime)) { const d = (isFinite(v.duration) && v.duration > 0) ? v.duration : (v.currentTime + 10); const target = Math.max(0, Math.min(d, v.currentTime + 10)); v.currentTime = target; if (window.__ytAudio) window.__ytAudio.currentTime = target; } window.__ytShowSeekRipple && window.__ytShowSeekRipple('right', 10);",
                         );
-                        show_osd(osd_seq, osd_text, "+10s");
                     }
                 });
                 return;
@@ -4574,14 +4799,12 @@ pub fn PersistentPlayer() -> Element {
             };
             if frac < 0.35 {
                 let _ = document::eval(
-                    "const v = document.getElementById('yt-video'); if (v && isFinite(v.currentTime)) { const d = (isFinite(v.duration) && v.duration > 0) ? v.duration : v.currentTime; const target = Math.max(0, Math.min(d, v.currentTime - 10)); v.currentTime = target; if (window.__ytAudio) window.__ytAudio.currentTime = target; }",
+                    "const v = document.getElementById('yt-video'); if (v && isFinite(v.currentTime)) { const d = (isFinite(v.duration) && v.duration > 0) ? v.duration : v.currentTime; const target = Math.max(0, Math.min(d, v.currentTime - 10)); v.currentTime = target; if (window.__ytAudio) window.__ytAudio.currentTime = target; } window.__ytShowSeekRipple && window.__ytShowSeekRipple('left', 10);",
                 );
-                show_osd(osd_seq, osd_text, "-10s");
             } else if frac > 0.65 {
                 let _ = document::eval(
-                    "const v = document.getElementById('yt-video'); if (v && isFinite(v.currentTime)) { const d = (isFinite(v.duration) && v.duration > 0) ? v.duration : (v.currentTime + 10); const target = Math.max(0, Math.min(d, v.currentTime + 10)); v.currentTime = target; if (window.__ytAudio) window.__ytAudio.currentTime = target; }",
+                    "const v = document.getElementById('yt-video'); if (v && isFinite(v.currentTime)) { const d = (isFinite(v.duration) && v.duration > 0) ? v.duration : (v.currentTime + 10); const target = Math.max(0, Math.min(d, v.currentTime + 10)); v.currentTime = target; if (window.__ytAudio) window.__ytAudio.currentTime = target; } window.__ytShowSeekRipple && window.__ytShowSeekRipple('right', 10);",
                 );
-                show_osd(osd_seq, osd_text, "+10s");
             } else if is_mini {
                 player.force_mini.set(false);
                 let target = player
@@ -4753,7 +4976,7 @@ pub fn PersistentPlayer() -> Element {
                 if is_loading {
                     div { class: "player-status-overlay",
                         div { class: "yt-spinner" }
-                        span { {tr(&ui_lang, "Loading...")} }
+                        span { class: "player-status-title", {tr(&ui_lang, "Loading...")} }
                     }
                 } else if let Some(err) = active_err {
                     div { class: "player-status-overlay",
@@ -4797,7 +5020,7 @@ pub fn PersistentPlayer() -> Element {
                         class: "player-status-overlay",
                         style: "background: rgba(0, 0, 0, 0.35); pointer-events: none;",
                         div { class: "yt-spinner" }
-                        span { {tr(&ui_lang, "Buffering...")} }
+                        span { class: "player-status-title", {tr(&ui_lang, "Buffering...")} }
                     }
                 }
 
@@ -4820,11 +5043,11 @@ pub fn PersistentPlayer() -> Element {
                                 div {
                                     class: "upnext-card",
                                     div {
-                                        style: "font-size: 12px; font-weight: 600; opacity: 0.85;",
+                                        style: "font-size: 0.75rem; font-weight: 600; opacity: 0.85;",
                                         {format!("{} · {} {}s", tr(&ui_lang, "Up next"), tr(&ui_lang, "Playing next in"), secs)}
                                     }
                                     div {
-                                        style: "display: flex; align-items: center; gap: 10px;",
+                                        style: "display: flex; align-items: center; gap: 0.625rem;",
                                         img {
                                             src: "{next_thumb}",
                                             alt: "{next_title}",
@@ -4833,12 +5056,12 @@ pub fn PersistentPlayer() -> Element {
                                         div {
                                             style: "min-width: 0; flex: 1;",
                                             div {
-                                                style: "font-size: 13.5px; font-weight: 700; overflow: hidden; text-overflow: ellipsis; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical;",
+                                                style: "font-size: 0.84375rem; font-weight: 700; overflow: hidden; text-overflow: ellipsis; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical;",
                                                 "{next_title}"
                                             }
                                             if !next_chan.is_empty() {
                                                 div {
-                                                    style: "font-size: 12px; opacity: 0.78; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; margin-top: 2px;",
+                                                    style: "font-size: 0.75rem; opacity: 0.78; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; margin-top: 2px;",
                                                     "{next_chan}"
                                                 }
                                             }
@@ -4878,6 +5101,12 @@ pub fn PersistentPlayer() -> Element {
 
                 if let Some((_, ref msg)) = osd_text() {
                     div { class: "player-osd", "{msg}" }
+                }
+
+                div {
+                    id: "yt-seek-ripple",
+                    class: "player-seek-ripple",
+                    aria_hidden: "true",
                 }
 
                 div {
@@ -4988,7 +5217,7 @@ pub fn PersistentPlayer() -> Element {
                                 if let Some((_, ref vote_u, ref msg)) = sb_vote_status()
                                     && vote_u == &uuid
                                 {
-                                    span { style: "font-size: 11px; opacity: 0.9;", "{msg}" }
+                                    span { style: "font-size: 0.6875rem; opacity: 0.9;", "{msg}" }
                                 }
                             }
                             button {
@@ -5241,12 +5470,12 @@ pub fn PersistentPlayer() -> Element {
                         button {
                             class: "popover-item",
                             r#type: "button",
-                            style: "font-size: 12.5px; color: #fff;",
+                            style: "font-size: 0.78125rem; color: #fff;",
                             onclick: move |_| {
                                 let next = !*player.loop_playback.peek();
                                 player.loop_playback.set(next);
                             },
-                            span { style: "display: inline-flex; align-items: center; gap: 6px;",
+                            span { style: "display: inline-flex; align-items: center; gap: 0.375rem;",
                                 IconLoop { size: 15 }
                                 {tr(&ui_lang, "Loop video")}
                             }
@@ -5256,12 +5485,12 @@ pub fn PersistentPlayer() -> Element {
                             button {
                                 class: "popover-item",
                                 r#type: "button",
-                                style: "font-size: 12.5px; color: #fff;",
+                                style: "font-size: 0.78125rem; color: #fff;",
                                 onclick: move |_| {
                                     let next = !*player.audio_only.peek();
                                     player.audio_only.set(next);
                                 },
-                                span { style: "display: inline-flex; align-items: center; gap: 6px;",
+                                span { style: "display: inline-flex; align-items: center; gap: 0.375rem;",
                                     IconAudioOnly { size: 15 }
                                     {tr(&ui_lang, "Audio only mode")}
                                 }
@@ -5271,12 +5500,12 @@ pub fn PersistentPlayer() -> Element {
                         button {
                             class: "popover-item",
                             r#type: "button",
-                            style: "font-size: 12.5px; color: #fff;",
+                            style: "font-size: 0.78125rem; color: #fff;",
                             onclick: move |_| {
                                 let next = !*player.show_stats.peek();
                                 player.show_stats.set(next);
                             },
-                            span { style: "display: inline-flex; align-items: center; gap: 6px;",
+                            span { style: "display: inline-flex; align-items: center; gap: 0.375rem;",
                                 IconStats { size: 15 }
                                 {tr(&ui_lang, "Stats for nerds")}
                             }
@@ -5286,7 +5515,7 @@ pub fn PersistentPlayer() -> Element {
                             button {
                                 class: "popover-item",
                                 r#type: "button",
-                                style: "font-size: 12.5px; color: #fff;",
+                                style: "font-size: 0.78125rem; color: #fff;",
                                 onclick: move |_| {
                                     let next = !*sb_submit_open.peek();
                                     sb_submit_open.set(next);
@@ -5296,11 +5525,11 @@ pub fn PersistentPlayer() -> Element {
                             }
                             if sb_submit_open() {
                                 div { class: "sb-submit-box",
-                                    div { class: "row-gap", style: "gap: 6px;",
+                                    div { class: "row-gap", style: "gap: 0.375rem;",
                                         button {
                                             class: "btn",
                                             r#type: "button",
-                                            style: "flex: 1; padding: 4px 6px; font-size: 11.5px; justify-content: center;",
+                                            style: "flex: 1; padding: 0.25rem 0.375rem; font-size: 0.71875rem; justify-content: center;",
                                             onclick: move |_| {
                                                 sb_mark_start.set(Some(*player.current_time.peek()));
                                                 sb_submit_msg.set(None);
@@ -5314,7 +5543,7 @@ pub fn PersistentPlayer() -> Element {
                                         button {
                                             class: "btn",
                                             r#type: "button",
-                                            style: "flex: 1; padding: 4px 6px; font-size: 11.5px; justify-content: center;",
+                                            style: "flex: 1; padding: 0.25rem 0.375rem; font-size: 0.71875rem; justify-content: center;",
                                             onclick: move |_| {
                                                 sb_mark_end.set(Some(*player.current_time.peek()));
                                                 sb_submit_msg.set(None);
@@ -5352,7 +5581,7 @@ pub fn PersistentPlayer() -> Element {
                                         button {
                                             class: "btn btn-primary",
                                             r#type: "button",
-                                            style: "padding: 4px 10px; font-size: 11.5px;",
+                                            style: "padding: 0.25rem 0.625rem; font-size: 0.71875rem;",
                                             disabled: sb_submitting() || sb_mark_start().is_none() || sb_mark_end().is_none(),
                                             onclick: {
                                                 let services = ctx.services.clone();
@@ -5432,9 +5661,9 @@ pub fn PersistentPlayer() -> Element {
                                     if let Some((is_err, ref msg)) = sb_submit_msg() {
                                         div {
                                             style: if is_err {
-                                                "font-size: 11px; color: var(--err-text);"
+                                                "font-size: 0.6875rem; color: var(--err-text);"
                                             } else {
-                                                "font-size: 11px; color: #8be28b;"
+                                                "font-size: 0.6875rem; color: #8be28b;"
                                             },
                                             "{msg}"
                                         }
@@ -5459,6 +5688,7 @@ pub fn PersistentPlayer() -> Element {
                             scrub_frac,
                             hover_frac,
                             storyboard_sheets,
+                            storyboard_registered,
                             heatmap_path,
                             sb_bars,
                             chapter_ticks,
@@ -5815,6 +6045,25 @@ pub fn PersistentPlayer() -> Element {
 
 type SbBarEntry = (String, f64, f64, u32, &'static str);
 
+fn ensure_storyboard_registered(
+    proxy: &yt_proxy::StreamProxy,
+    player: PlayerState,
+    mut storyboard_sheets: Signal<Vec<String>>,
+    mut storyboard_registered: Signal<bool>,
+) {
+    if *storyboard_registered.peek() {
+        return;
+    }
+    let stream_opt = player.active.peek().as_ref().and_then(|a| a.stream.clone());
+    let Some(s) = stream_opt else {
+        return;
+    };
+    storyboard_registered.set(true);
+    if s.storyboard.is_some() {
+        storyboard_sheets.set(register_storyboard_sheets(proxy, &s));
+    }
+}
+
 #[component]
 fn PlayerSeekBar(
     mut seek_el: Signal<Option<Rc<MountedData>>>,
@@ -5823,10 +6072,12 @@ fn PlayerSeekBar(
     scrub_frac: Signal<Option<f64>>,
     mut hover_frac: Signal<Option<f64>>,
     storyboard_sheets: Signal<Vec<String>>,
+    storyboard_registered: Signal<bool>,
     heatmap_path: Signal<Option<String>>,
     sb_bars: Memo<Vec<SbBarEntry>>,
     chapter_ticks: Memo<Vec<(String, f64, String)>>,
 ) -> Element {
+    let ctx = use_context::<AppContext>();
     let player = use_context::<PlayerState>();
     let cur = (player.current_time)();
     let dur = (player.duration)();
@@ -5904,24 +6155,53 @@ fn PlayerSeekBar(
                     }
                 });
             },
-            onmouseenter: move |_| {
-                if let Some(el) = seek_el.peek().clone() {
-                    spawn(async move {
-                        if let Ok(r) = el.get_client_rect().await {
-                            seek_rect.set((r.origin.x, r.size.width));
-                        }
-                    });
+            onmouseenter: {
+                let proxy = ctx.proxy.clone();
+                move |_| {
+                    ensure_storyboard_registered(
+                        &proxy,
+                        player,
+                        storyboard_sheets,
+                        storyboard_registered,
+                    );
+                    if let Some(el) = seek_el.peek().clone() {
+                        spawn(async move {
+                            if let Ok(r) = el.get_client_rect().await {
+                                seek_rect.set((r.origin.x, r.size.width));
+                            }
+                        });
+                    }
                 }
             },
-            onpointerdown: move |e: PointerEvent| {
-                e.stop_propagation();
-                let is_primary = e.pointer_type() != "mouse"
-                    || e.trigger_button() == Some(MouseButton::Primary);
-                if is_primary {
-                    let cx = e.client_coordinates().x;
-                    let _ = document::eval(&format!(
-                        "window.__ytStartScrub && window.__ytStartScrub({cx});"
-                    ));
+            onmousedown: {
+                let proxy = ctx.proxy.clone();
+                move |_| {
+                    ensure_storyboard_registered(
+                        &proxy,
+                        player,
+                        storyboard_sheets,
+                        storyboard_registered,
+                    );
+                }
+            },
+            onpointerdown: {
+                let proxy = ctx.proxy.clone();
+                move |e: PointerEvent| {
+                    e.stop_propagation();
+                    ensure_storyboard_registered(
+                        &proxy,
+                        player,
+                        storyboard_sheets,
+                        storyboard_registered,
+                    );
+                    let is_primary = e.pointer_type() != "mouse"
+                        || e.trigger_button() == Some(MouseButton::Primary);
+                    if is_primary {
+                        let cx = e.client_coordinates().x;
+                        let _ = document::eval(&format!(
+                            "window.__ytStartScrub && window.__ytStartScrub({cx});"
+                        ));
+                    }
                 }
             },
             onmousemove: move |e: MouseEvent| {
@@ -6233,7 +6513,7 @@ fn ManualSponsorSkipButton(
                     if let Some((_, ref vote_u, ref msg)) = sb_vote_status()
                         && vote_u == &sb_uuid
                     {
-                        span { style: "font-size: 11px; opacity: 0.9;", "{msg}" }
+                        span { style: "font-size: 0.6875rem; opacity: 0.9;", "{msg}" }
                     }
                 }
             }
@@ -6264,7 +6544,7 @@ fn PlayerStatsOverlay(
         div {
             class: "stats-overlay",
             onclick: move |e: MouseEvent| e.stop_propagation(),
-            div { style: "display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 6px; font-weight: 700;",
+            div { style: "display: flex; align-items: center; justify-content: space-between; gap: 0.75rem; margin-bottom: 0.375rem; font-weight: 700;",
                 span { {tr(&ui_lang, "Stats for nerds")} }
                 button {
                     class: "ctrl-btn",
@@ -6338,22 +6618,22 @@ fn ShortcutsModal(ui_lang: String) -> Element {
                     }
                 }
                 div { class: "shortcuts-grid",
-                    div { style: "display: flex; justify-content: space-between; gap: 8px;", span { {format!("{} / {}", tr(&ui_lang, "Play"), tr(&ui_lang, "Pause"))} } strong { "Space / K" } }
-                    div { style: "display: flex; justify-content: space-between; gap: 8px;", span { {tr(&ui_lang, "Seek -10s / +10s")} } strong { "J / L" } }
-                    div { style: "display: flex; justify-content: space-between; gap: 8px;", span { {tr(&ui_lang, "Seek -5s / +5s")} } strong { "Left / Right" } }
-                    div { style: "display: flex; justify-content: space-between; gap: 8px;", span { {tr(&ui_lang, "Volume Up / Down")} } strong { "Up / Down" } }
-                    div { style: "display: flex; justify-content: space-between; gap: 8px;", span { {tr(&ui_lang, "Mute")} } strong { "M" } }
-                    div { style: "display: flex; justify-content: space-between; gap: 8px;", span { {tr(&ui_lang, "Fullscreen (f)")} } strong { "F / F11" } }
-                    div { style: "display: flex; justify-content: space-between; gap: 8px;", span { {tr(&ui_lang, "Theater mode (t)")} } strong { "T" } }
-                    div { style: "display: flex; justify-content: space-between; gap: 8px;", span { {tr(&ui_lang, "Miniplayer (i)")} } strong { "I" } }
-                    div { style: "display: flex; justify-content: space-between; gap: 8px;", span { {tr(&ui_lang, "Captions")} } strong { "C" } }
-                    div { style: "display: flex; justify-content: space-between; gap: 8px;", span { {tr(&ui_lang, "Frame step")} } strong { ", / ." } }
-                    div { style: "display: flex; justify-content: space-between; gap: 8px;", span { {tr(&ui_lang, "Slower / Faster speed")} } strong { "< / >" } }
-                    div { style: "display: flex; justify-content: space-between; gap: 8px;", span { "0%..90%" } strong { "0..9" } }
-                    div { style: "display: flex; justify-content: space-between; gap: 8px;", span { {tr(&ui_lang, "Previous / Next track")} } strong { "Shift+P / N" } }
-                    div { style: "display: flex; justify-content: space-between; gap: 8px;", span { {tr(&ui_lang, "Search")} } strong { "/" } }
-                    div { style: "display: flex; justify-content: space-between; gap: 8px;", span { {tr(&ui_lang, "Keyboard shortcuts")} } strong { "?" } }
-                    div { style: "display: flex; justify-content: space-between; gap: 8px;", span { {tr(&ui_lang, "Close")} } strong { "Esc" } }
+                    div { style: "display: flex; justify-content: space-between; gap: 0.5rem;", span { {format!("{} / {}", tr(&ui_lang, "Play"), tr(&ui_lang, "Pause"))} } strong { "Space / K" } }
+                    div { style: "display: flex; justify-content: space-between; gap: 0.5rem;", span { {tr(&ui_lang, "Seek -10s / +10s")} } strong { "J / L" } }
+                    div { style: "display: flex; justify-content: space-between; gap: 0.5rem;", span { {tr(&ui_lang, "Seek -5s / +5s")} } strong { "Left / Right" } }
+                    div { style: "display: flex; justify-content: space-between; gap: 0.5rem;", span { {tr(&ui_lang, "Volume Up / Down")} } strong { "Up / Down" } }
+                    div { style: "display: flex; justify-content: space-between; gap: 0.5rem;", span { {tr(&ui_lang, "Mute")} } strong { "M" } }
+                    div { style: "display: flex; justify-content: space-between; gap: 0.5rem;", span { {tr(&ui_lang, "Fullscreen (f)")} } strong { "F / F11" } }
+                    div { style: "display: flex; justify-content: space-between; gap: 0.5rem;", span { {tr(&ui_lang, "Theater mode (t)")} } strong { "T" } }
+                    div { style: "display: flex; justify-content: space-between; gap: 0.5rem;", span { {tr(&ui_lang, "Miniplayer (i)")} } strong { "I" } }
+                    div { style: "display: flex; justify-content: space-between; gap: 0.5rem;", span { {tr(&ui_lang, "Captions")} } strong { "C" } }
+                    div { style: "display: flex; justify-content: space-between; gap: 0.5rem;", span { {tr(&ui_lang, "Frame step")} } strong { ", / ." } }
+                    div { style: "display: flex; justify-content: space-between; gap: 0.5rem;", span { {tr(&ui_lang, "Slower / Faster speed")} } strong { "< / >" } }
+                    div { style: "display: flex; justify-content: space-between; gap: 0.5rem;", span { "0%..90%" } strong { "0..9" } }
+                    div { style: "display: flex; justify-content: space-between; gap: 0.5rem;", span { {tr(&ui_lang, "Previous / Next track")} } strong { "Shift+P / N" } }
+                    div { style: "display: flex; justify-content: space-between; gap: 0.5rem;", span { {tr(&ui_lang, "Search")} } strong { "/" } }
+                    div { style: "display: flex; justify-content: space-between; gap: 0.5rem;", span { {tr(&ui_lang, "Keyboard shortcuts")} } strong { "?" } }
+                    div { style: "display: flex; justify-content: space-between; gap: 0.5rem;", span { {tr(&ui_lang, "Close")} } strong { "Esc" } }
                 }
             }
         }
