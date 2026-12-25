@@ -272,6 +272,18 @@ pub fn build_http_client(cfg: &ClientConfig) -> Result<reqwest::Client> {
     )
 }
 
+pub(crate) fn build_api_http_client(
+    cfg: &ClientConfig,
+    system_proxy: Option<&str>,
+) -> Result<reqwest::Client> {
+    build_client_inner(
+        cfg,
+        system_proxy,
+        Some(Duration::from_secs(cfg.timeout_secs.max(5))),
+        None,
+    )
+}
+
 pub fn build_api_http_clients(
     cfg: &ClientConfig,
     system_proxy: Option<&str>,

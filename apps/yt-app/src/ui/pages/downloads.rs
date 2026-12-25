@@ -4,7 +4,6 @@ use dioxus::prelude::*;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
 use yt_core::VideoItem;
 use yt_store::downloads::{DownloadJobSnapshot, DownloadStatus};
 
@@ -78,12 +77,18 @@ pub fn DownloadsPage() -> Element {
     let alive_poll = Arc::clone(&alive);
     use_hook(move || {
         spawn(async move {
+            let mut rx = mgr_poll.subscribe();
             loop {
                 if !alive_poll.load(Ordering::SeqCst) {
                     break;
                 }
-                jobs.set(mgr_poll.snapshot());
-                tokio::time::sleep(Duration::from_millis(800)).await;
+                let next = mgr_poll.snapshot();
+                if *jobs.peek() != next {
+                    jobs.set(next);
+                }
+                if rx.changed().await.is_err() {
+                    break;
+                }
             }
         });
     });
@@ -111,20 +116,22 @@ pub fn DownloadsPage() -> Element {
         .into_iter()
         .filter(|j| j.status == DownloadStatus::Completed)
         .collect();
-    let offline_entries: Vec<(VideoItem, OfflineEntryMeta)> = completed_jobs
-        .iter()
-        .filter_map(|j| {
-            j.path.as_ref().filter(|p| !p.is_empty()).map(|p| {
-                let sub = j.subtitle_path.as_ref().filter(|sp| !sp.is_empty()).map(|sp| {
-                    (
-                        sp.clone(),
-                        j.subtitle_lang.clone().unwrap_or_else(|| "en".into()),
-                    )
-                });
-                (j.video.clone(), (p.clone(), j.is_hls_bundle, sub))
+    let offline_entries: std::rc::Rc<Vec<(VideoItem, OfflineEntryMeta)>> = std::rc::Rc::new(
+        completed_jobs
+            .iter()
+            .filter_map(|j| {
+                j.path.as_ref().filter(|p| !p.is_empty()).map(|p| {
+                    let sub = j.subtitle_path.as_ref().filter(|sp| !sp.is_empty()).map(|sp| {
+                        (
+                            sp.clone(),
+                            j.subtitle_lang.clone().unwrap_or_else(|| "en".into()),
+                        )
+                    });
+                    (j.video.clone(), (p.clone(), j.is_hls_bundle, sub))
+                })
             })
-        })
-        .collect();
+            .collect(),
+    );
     let ui_lang = nav.settings.read().ui_language.clone();
     let downloads_dir = ctx.store.downloads_dir();
     let downloads_dir_display = downloads_dir.display().to_string();
@@ -397,7 +404,7 @@ pub fn DownloadsPage() -> Element {
                                     })
                             };
                             let video = job.video.clone();
-                            let entries = offline_entries.clone();
+                            let entries = std::rc::Rc::clone(&offline_entries);
                             rsx! {
                                 div { class: "download-card", key: "done-{jid}",
                                     div { class: "row-gap", style: "flex: 1; min-width: 0; flex-wrap: nowrap;",
@@ -406,6 +413,7 @@ pub fn DownloadsPage() -> Element {
                                             style: "width: 112px; height: 63px;",
                                             src: "{job.video.thumbnail}",
                                             loading: "lazy",
+                                            decoding: "async",
                                         }
                                         div { style: "min-width: 0; flex: 1;",
                                             div { style: "font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;", "{title}" }
@@ -464,7 +472,7 @@ pub fn DownloadsPage() -> Element {
                                                                     .iter()
                                                                     .position(|(v, _)| v.id == vid)
                                                                     .unwrap_or(0);
-                                                                player.set_offline_queue(entries.clone(), idx);
+                                                                player.set_offline_queue((*entries).clone(), idx);
                                                                 player.open_offline(
                                                                     video.clone(),
                                                                     path.clone(),

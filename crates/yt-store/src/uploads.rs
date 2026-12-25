@@ -1,4 +1,5 @@
 use crate::{Store, UploadRecord};
+use bytes::Bytes;
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -7,7 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
-use tokio::sync::Semaphore;
+use tokio::sync::{Semaphore, watch};
 use yt_core::{StudioChunkResult, StudioPrivacy, StudioUploadInit, YtClient, YtError};
 
 pub const MAX_CONCURRENT_UPLOADS: usize = 2;
@@ -176,6 +177,7 @@ pub struct UploadManager {
     sem: Arc<Semaphore>,
     jobs: Arc<RwLock<HashMap<String, JobEntry>>>,
     active_account_id: RwLock<String>,
+    rev_tx: watch::Sender<u64>,
     self_ref: Weak<Self>,
 }
 
@@ -285,14 +287,24 @@ impl UploadManager {
 
         cleanup_orphaned_staged_files(&staging_dir, &keep_staged_paths);
 
+        let (rev_tx, _) = watch::channel(0u64);
         Arc::new_cyclic(|weak| Self {
             store,
             yt,
             sem: Arc::new(Semaphore::new(MAX_CONCURRENT_UPLOADS)),
             jobs: Arc::new(RwLock::new(map)),
             active_account_id: RwLock::new(active_account_id),
+            rev_tx,
             self_ref: weak.clone(),
         })
+    }
+
+    pub fn subscribe(&self) -> watch::Receiver<u64> {
+        self.rev_tx.subscribe()
+    }
+
+    fn bump_rev(&self) {
+        self.rev_tx.send_modify(|rev| *rev = rev.wrapping_add(1));
     }
 
     pub fn on_account_changed(&self, new_account_id: Option<&str>) {
@@ -309,6 +321,9 @@ impl UploadManager {
                 .filter_map(|entry| pause_entry_locked(entry, now))
                 .collect()
         };
+        if !records_to_persist.is_empty() {
+            self.bump_rev();
+        }
         for rec in records_to_persist {
             self.store.upload_upsert(&rec);
         }
@@ -416,6 +431,7 @@ impl UploadManager {
             (id, snapshot, rec)
         };
 
+        self.bump_rev();
         self.store.upload_upsert(&rec);
         self.spawn_worker(id, cancel, paused);
         Ok(snapshot)
@@ -430,6 +446,7 @@ impl UploadManager {
             pause_entry_locked(entry, yt_core::json::now_unix())
         };
         if let Some(rec) = maybe_rec {
+            self.bump_rev();
             self.store.upload_upsert(&rec);
             return true;
         }
@@ -497,6 +514,7 @@ impl UploadManager {
         };
 
         let (rec, cancel, paused) = prepared;
+        self.bump_rev();
         self.store.upload_upsert(&rec);
         self.spawn_worker(id.to_string(), cancel, paused);
         Ok(())
@@ -574,6 +592,7 @@ impl UploadManager {
         };
 
         let (rec, cancel, paused) = prepared;
+        self.bump_rev();
         self.store.upload_upsert(&rec);
         self.spawn_worker(id.to_string(), cancel, paused);
         Ok(())
@@ -608,6 +627,7 @@ impl UploadManager {
         };
 
         if let Some(rec) = maybe_rec {
+            self.bump_rev();
             self.store.upload_upsert(&rec);
             return true;
         }
@@ -617,6 +637,7 @@ impl UploadManager {
     pub fn remove(&self, id: &str) -> bool {
         let removed = self.jobs.write().remove(id);
         if let Some(mut entry) = removed {
+            self.bump_rev();
             entry.cancel.store(true, Ordering::SeqCst);
             if let Some(handle) = entry.abort_handle.take() {
                 handle.abort();
@@ -655,6 +676,9 @@ impl UploadManager {
             ids
         };
 
+        if !removed_ids.is_empty() {
+            self.bump_rev();
+        }
         let mut total_removed = removed_ids.len();
         let removed_set: HashSet<String> = removed_ids.iter().cloned().collect();
         for id in &removed_ids {
@@ -766,6 +790,7 @@ impl UploadManager {
             }
         };
         if let Some(rec) = maybe_rec {
+            self.bump_rev();
             self.store.upload_upsert(&rec);
         }
     }
@@ -787,6 +812,7 @@ impl UploadManager {
             }
         };
         if let Some(rec) = maybe_rec {
+            self.bump_rev();
             self.store.upload_upsert(&rec);
         }
     }
@@ -1039,12 +1065,13 @@ impl UploadManager {
                 return Err("Upload interrupted".to_string());
             }
             let max_bytes = ((file_size - offset).min(UPLOAD_CHUNK_BYTES as u64)) as usize;
-            let mut chunk = read_chunk_at(file, offset, max_bytes)
+            let chunk = read_chunk_at(file, offset, max_bytes)
                 .await
                 .map_err(|e| format!("Failed to read source file chunk: {e}"))?;
             if chunk.is_empty() {
                 return Err("Unexpected end of file while reading upload chunk".to_string());
             }
+            let chunk = Bytes::from(chunk);
 
             let chunk_started = Instant::now();
             let mut chunk_result = None;
@@ -1052,16 +1079,11 @@ impl UploadManager {
                 if paused.load(Ordering::SeqCst) || cancel.load(Ordering::SeqCst) {
                     return Err("Upload interrupted".to_string());
                 }
-                let payload = if attempt < MAX_CHUNK_RETRIES {
-                    chunk.clone()
-                } else {
-                    std::mem::take(&mut chunk)
-                };
                 match self
                     .yt
                     .data_api_upload_chunk(
                         &session_uri,
-                        payload,
+                        chunk.clone(),
                         offset,
                         file_size,
                         &params.mime_type,

@@ -29,7 +29,7 @@ pub fn SearchPage(query: String, initial_filter: SearchFilter) -> Element {
     let mut prop_query = use_signal(|| query.clone());
     let mut prop_initial_filter = use_signal(|| initial_filter);
     let mut filter = use_signal(|| initial_filter);
-    let mut search_region = use_signal(|| yt_core::REGION_ALL.to_string());
+    let mut search_region = use_signal(|| nav.settings.peek().region.clone());
 
     if *prop_query.peek() != query {
         prop_query.set(query.clone());
@@ -429,7 +429,7 @@ pub fn SearchPage(query: String, initial_filter: SearchFilter) -> Element {
                 }
             }
         } else if loading() {
-            div { class: "status-box", {format!("{} \"{query}\"...", crate::i18n::tr(&ui_lang, "Search"))} }
+            crate::ui::cards::VideoSkeletonGrid { count: 8 }
         } else {
             if let Some(corr) = spelling_correction() {
                 div { class: "panel-card row-gap", style: "padding: 10px 14px; margin-bottom: 14px;",

@@ -184,12 +184,27 @@ impl YtClient {
                 body: text_body.chars().take(300).collect(),
             });
         }
-        Ok(serde_json::from_str(&text_body)?)
+        let parsed: Value = serde_json::from_str(&text_body)?;
+        self.maybe_capture_visitor(&parsed);
+        Ok(parsed)
     }
 
     pub async fn explore(&self, channel_id: &str) -> Result<Page> {
+        let cfg = self.config();
+        let cache_key = format!(
+            "explore:{}:{}:{}:{}",
+            self.auth_generation(),
+            cfg.language,
+            cfg.region,
+            channel_id,
+        );
+        if let Some(crate::PageCacheValue::Page(cached)) = self.page_cache_get(&cache_key) {
+            return Ok(cached);
+        }
         let r = self.browse(channel_id, None).await?;
-        Ok(collect_items(&r))
+        let page = collect_items(&r);
+        self.page_cache_put(cache_key, crate::PageCacheValue::Page(page.clone()));
+        Ok(page)
     }
 
     pub async fn search(&self, query: &str, filter: &SearchFilter) -> Result<Page> {
@@ -203,14 +218,27 @@ impl YtClient {
         filter: &SearchFilter,
         region: &str,
     ) -> Result<Page> {
+        let cfg = self.config();
+        let encoded_filter = filter.encode();
+        let cache_key = format!(
+            "search:{}:{}:{}:{}:{}:{}",
+            self.auth_generation(),
+            cfg.language,
+            cfg.region,
+            region.trim(),
+            encoded_filter.as_deref().unwrap_or(""),
+            query.trim(),
+        );
+        if let Some(crate::PageCacheValue::Page(cached)) = self.page_cache_get(&cache_key) {
+            return Ok(cached);
+        }
         let mut body = json!({ "query": query });
-        if let Some(p) = filter.encode() {
+        if let Some(p) = encoded_filter {
             body["params"] = json!(p);
         }
 
         if let Some(gl) = crate::config::effective_gl(region) {
-            let cfg_region = self.config().region;
-            let r = if crate::config::effective_gl(&cfg_region) == Some(gl) {
+            let r = if crate::config::effective_gl(&cfg.region) == Some(gl) {
                 self.call_web_or_tv_prefer_auth("search", body).await?
             } else {
                 self.call_web_localized("search", body, Some(Some(gl)), None)
@@ -220,6 +248,7 @@ impl YtClient {
             if let Some(tok) = page.continuation.take() {
                 page.continuation = Some(encode_reg_cont(gl, &tok));
             }
+            self.page_cache_put(cache_key, crate::PageCacheValue::Page(page.clone()));
             return Ok(page);
         }
 
@@ -256,7 +285,9 @@ impl YtClient {
                 YtError::UnexpectedResponse("all search shards failed".into())
             }));
         }
-        Ok(interleave_shard_pages(pages, meta))
+        let page = interleave_shard_pages(pages, meta);
+        self.page_cache_put(cache_key, crate::PageCacheValue::Page(page.clone()));
+        Ok(page)
     }
 
     pub async fn search_continue(&self, token: &str) -> Result<Page> {
@@ -403,6 +434,23 @@ impl YtClient {
     }
 
     pub async fn channel(&self, channel_id: &str, tab_params: Option<&str>) -> Result<ChannelPage> {
+        let cache_key = if tab_params.map(str::trim).filter(|p| !p.is_empty()).is_none() {
+            let cfg = self.config();
+            Some(format!(
+                "channel:{}:{}:{}:{}",
+                self.auth_generation(),
+                cfg.language,
+                cfg.region,
+                channel_id,
+            ))
+        } else {
+            None
+        };
+        if let Some(ref key) = cache_key
+            && let Some(crate::PageCacheValue::Channel(cached)) = self.page_cache_get(key)
+        {
+            return Ok(cached);
+        }
         let r = self.browse(channel_id, tab_params).await?;
         let mut info = parse_channel_header_info(channel_id, &r);
 
@@ -468,7 +516,7 @@ impl YtClient {
             backfill_channel_meta(&mut shelf.items, &info);
         }
 
-        Ok(ChannelPage {
+        let res = ChannelPage {
             info,
             banner,
             tabs,
@@ -480,7 +528,11 @@ impl YtClient {
             notification_pref_all_params,
             notification_pref_personalized_params,
             notification_pref_none_params,
-        })
+        };
+        if let Some(key) = cache_key {
+            self.page_cache_put(key, crate::PageCacheValue::Channel(res.clone()));
+        }
+        Ok(res)
     }
 
     pub async fn channel_search(&self, channel_id: &str, query: &str) -> Result<Page> {
@@ -529,6 +581,17 @@ impl YtClient {
 
     pub async fn playlist(&self, playlist_id: &str) -> Result<PlaylistPage> {
         let clean_id = crate::auth::normalize_playlist_id(playlist_id);
+        let cfg = self.config();
+        let cache_key = format!(
+            "playlist:{}:{}:{}:{}",
+            self.auth_generation(),
+            cfg.language,
+            cfg.region,
+            clean_id,
+        );
+        if let Some(crate::PageCacheValue::Playlist(cached)) = self.page_cache_get(&cache_key) {
+            return Ok(cached);
+        }
         let browse_res = self.browse(&format!("VL{clean_id}"), None).await;
         let mut info = PlaylistItem {
             id: clean_id.clone(),
@@ -633,14 +696,16 @@ impl YtClient {
         info.thumbnail = videos.first().map(|v| v.thumbnail.clone());
         info.first_video_id = videos.first().map(|v| v.id.clone());
 
-        Ok(PlaylistPage {
+        let res = PlaylistPage {
             info,
             description,
             privacy,
             videos,
             continuation,
             is_editable,
-        })
+        };
+        self.page_cache_put(cache_key, crate::PageCacheValue::Playlist(res.clone()));
+        Ok(res)
     }
 
     pub async fn playlist_all_videos(
@@ -1112,7 +1177,7 @@ fn parse_channel_shelves(content: &Value) -> Vec<ChannelShelf> {
         match v {
             Value::Object(m) => {
                 for (k, child) in m {
-                    if AD_RENDERERS.contains(&k.as_str()) {
+                    if is_ad_renderer(k) {
                         continue;
                     }
                     match k.as_str() {
@@ -1529,7 +1594,7 @@ fn extract_direct_continuation(v: &Value) -> Option<String> {
 fn walk_items(v: &Value, page: &mut Page) {
     match v {
         Value::Object(m) => {
-            if m.keys().any(|k| AD_MARKERS.contains(&k.as_str())) {
+            if m.keys().any(|k| is_ad_marker(k)) {
                 return;
             }
             if page.continuation.is_none()
@@ -1539,7 +1604,7 @@ fn walk_items(v: &Value, page: &mut Page) {
                 page.continuation = Some(t);
             }
             for (k, c) in m {
-                if AD_RENDERERS.contains(&k.as_str()) {
+                if is_ad_renderer(k) {
                     continue;
                 }
                 match k.as_str() {
@@ -1930,6 +1995,21 @@ fn extract_watched_percent(v: &Value) -> Option<u8> {
         .find_map(parse_watched_percent_value)
 }
 
+fn value_has_live_marker(v: &Value) -> bool {
+    match v {
+        Value::String(s) => s == "LIVE" || s.contains("LIVE_NOW"),
+        Value::Object(m) => m
+            .iter()
+            .any(|(k, c)| k == "LIVE" || k.contains("LIVE_NOW") || value_has_live_marker(c)),
+        Value::Array(a) => a.iter().any(value_has_live_marker),
+        _ => false,
+    }
+}
+
+fn has_live_badge(r: &Value) -> bool {
+    r.get("badges").is_some_and(value_has_live_marker)
+}
+
 fn parse_video_renderer(r: &Value) -> Option<VideoItem> {
     if is_ad(r) || r.get("navigationEndpoint").is_some_and(is_promo_or_non_watch_command) {
         return None;
@@ -1956,13 +2036,10 @@ fn parse_video_renderer(r: &Value) -> Option<VideoItem> {
         find_all(r, "thumbnailOverlayTimeStatusRenderer", &mut ov);
         duration_text = ov.first().and_then(|o| opt_text(o.get("text")));
     }
-    let badges = r.get("badges").map(|b| b.to_string()).unwrap_or_default();
-    let is_live = badges.contains("LIVE_NOW")
-        || badges.contains("\"LIVE\"")
+    let is_live = has_live_badge(r)
         || duration_text
             .as_deref()
-            .map(|d| d.eq_ignore_ascii_case("live"))
-            .unwrap_or(false);
+            .is_some_and(|d| d.eq_ignore_ascii_case("live"));
     let is_upcoming = r.get("upcomingEventData").is_some();
     let is_verified = has_verified_badge(r);
     let duration_secs = duration_text.as_deref().and_then(parse_duration);
@@ -2042,9 +2119,7 @@ fn parse_video_card(r: &Value) -> Option<VideoItem> {
         find_all(r, "thumbnailOverlayTimeStatusRenderer", &mut ov);
         duration_text = ov.first().and_then(|o| opt_text(o.get("text")));
     }
-    let badges = r.get("badges").map(|b| b.to_string()).unwrap_or_default();
-    let is_live = badges.contains("LIVE_NOW")
-        || badges.contains("\"LIVE\"")
+    let is_live = has_live_badge(r)
         || duration_text
             .as_deref()
             .is_some_and(|d| d.eq_ignore_ascii_case("live"));

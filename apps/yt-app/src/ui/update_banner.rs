@@ -242,9 +242,11 @@ pub fn UpdateBanner() -> Element {
     let prog = (update.progress)();
     let err_msg = (update.error)();
     let status_msg = (update.status_message)();
-    let pct = prog
-        .as_ref()
-        .and_then(|p| p.total_bytes.filter(|&t| t > 0).map(|t| ((p.downloaded_bytes * 100) / t).min(100)));
+    let frac = prog.as_ref().and_then(|p| {
+        p.total_bytes
+            .filter(|&t| t > 0)
+            .map(|t| (p.downloaded_bytes as f64 / t as f64).clamp(0.0, 1.0))
+    });
     let version_label = format!("v{}", rel.version);
     let primary_label = if downloading {
         prog.as_ref()
@@ -274,11 +276,11 @@ pub fn UpdateBanner() -> Element {
                     }
                 }
             }
-            if downloading && pct.is_some() {
+            if downloading && let Some(frac) = frac {
                 div { class: "update-progress",
                     div {
                         class: "update-progress-bar",
-                        style: format!("width: {}%;", pct.unwrap_or(0)),
+                        style: format!("width: 100%; transform: scaleX({frac:.4}); transform-origin: left center;"),
                     }
                 }
             }

@@ -187,7 +187,7 @@ fn merge_sync_auth(store: &Store, incoming: &SyncPayload) -> bool {
             auth_updated = true;
         }
         if auth_updated {
-            store.accounts_vault_save(&vault);
+            store.accounts_vault_save_locked(&vault);
         }
         return auth_updated;
     }
@@ -219,7 +219,7 @@ fn merge_sync_auth(store: &Store, incoming: &SyncPayload) -> bool {
                 changed = true;
             }
             if changed {
-                store.accounts_vault_save(&vault);
+                store.accounts_vault_save_locked(&vault);
             }
             return changed;
         }
@@ -237,7 +237,7 @@ fn merge_sync_auth(store: &Store, incoming: &SyncPayload) -> bool {
         if should_activate {
             vault.active_id = Some(id);
         }
-        store.accounts_vault_save(&vault);
+        store.accounts_vault_save_locked(&vault);
         return true;
     }
 

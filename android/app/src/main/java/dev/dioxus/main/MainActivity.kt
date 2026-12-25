@@ -65,8 +65,17 @@ class MainActivity : WryActivity() {
     private var connectivityManager: ConnectivityManager? = null
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
 
+    private val networkCacheLock = Any()
+
     @Volatile
     private var lastNetworkFingerprint: String? = null
+
+    private var lastLinkProperties: LinkProperties? = null
+    private var lastLinkPropertiesNetwork: Network? = null
+    private var lastNetworkCaps: NetworkCapabilities? = null
+    private var lastNetworkCapsNetwork: Network? = null
+    private var lastPipPlaying: Boolean? = null
+    private var lastPipAudioOnly: Boolean? = null
 
     private val pipActionReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -118,24 +127,44 @@ class MainActivity : WryActivity() {
             if (cm != null) {
                 val callback = object : ConnectivityManager.NetworkCallback() {
                     override fun onAvailable(network: Network) {
-                        notifyNetworkChange(cm, network, false)
+                        notifyNetworkChange(cm, network, null, null, false)
                     }
 
                     override fun onCapabilitiesChanged(
                         network: Network,
                         networkCapabilities: NetworkCapabilities
                     ) {
-                        notifyNetworkChange(cm, network, false)
+                        val cachedLp = synchronized(networkCacheLock) {
+                            lastNetworkCaps = networkCapabilities
+                            lastNetworkCapsNetwork = network
+                            if (lastLinkPropertiesNetwork == network) lastLinkProperties else null
+                        }
+                        notifyNetworkChange(cm, network, networkCapabilities, cachedLp, false)
                     }
 
                     override fun onLinkPropertiesChanged(
                         network: Network,
                         linkProperties: LinkProperties
                     ) {
-                        notifyNetworkChange(cm, network, false)
+                        val cachedCaps = synchronized(networkCacheLock) {
+                            lastLinkProperties = linkProperties
+                            lastLinkPropertiesNetwork = network
+                            if (lastNetworkCapsNetwork == network) lastNetworkCaps else null
+                        }
+                        notifyNetworkChange(cm, network, cachedCaps, linkProperties, false)
                     }
 
                     override fun onLost(network: Network) {
+                        synchronized(networkCacheLock) {
+                            if (lastLinkPropertiesNetwork == network) {
+                                lastLinkProperties = null
+                                lastLinkPropertiesNetwork = null
+                            }
+                            if (lastNetworkCapsNetwork == network) {
+                                lastNetworkCaps = null
+                                lastNetworkCapsNetwork = null
+                            }
+                        }
                     }
                 }
                 cm.registerDefaultNetworkCallback(callback)
@@ -243,6 +272,14 @@ class MainActivity : WryActivity() {
         }
         networkCallback = null
         connectivityManager = null
+        synchronized(networkCacheLock) {
+            lastLinkProperties = null
+            lastLinkPropertiesNetwork = null
+            lastNetworkCaps = null
+            lastNetworkCapsNetwork = null
+        }
+        lastPipPlaying = null
+        lastPipAudioOnly = null
         if (pipReceiverRegistered) {
             try {
                 unregisterReceiver(pipActionReceiver)
@@ -291,38 +328,20 @@ class MainActivity : WryActivity() {
         }
     }
 
-    private fun buildNetworkFingerprint(cm: ConnectivityManager, network: Network?): String {
+    private fun buildNetworkFingerprint(
+        network: Network,
+        caps: NetworkCapabilities,
+        proxyUrl: String,
+        linkProps: LinkProperties?
+    ): String {
         val handle = try {
-            network?.networkHandle ?: 0L
+            network.networkHandle
         } catch (_: Exception) {
             0L
         }
-        val caps = if (network != null) {
-            try {
-                cm.getNetworkCapabilities(network)
-            } catch (_: Exception) {
-                null
-            }
-        } else {
-            null
-        }
-        val hasVpn = caps?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true
-        val hasWifi = caps?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true
-        val hasCell = caps?.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) == true
-        val proxyUrl = try {
-            formatProxyInfo(cm.defaultProxy)
-        } catch (_: Exception) {
-            ""
-        }
-        val linkProps: LinkProperties? = if (network != null) {
-            try {
-                cm.getLinkProperties(network)
-            } catch (_: Exception) {
-                null
-            }
-        } else {
-            null
-        }
+        val hasVpn = caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
+        val hasWifi = caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
+        val hasCell = caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)
         val addrs = linkProps
             ?.linkAddresses
             ?.filter { it.address?.isLinkLocalAddress != true }
@@ -333,10 +352,21 @@ class MainActivity : WryActivity() {
         return "$handle|$hasVpn|$hasWifi|$hasCell|$proxyUrl|$addrs"
     }
 
-    private fun notifyNetworkChange(cm: ConnectivityManager, network: Network?, isLost: Boolean) {
+    private fun notifyNetworkChange(
+        cm: ConnectivityManager,
+        network: Network?,
+        networkCapabilities: NetworkCapabilities?,
+        linkProperties: LinkProperties?,
+        isLost: Boolean
+    ) {
         if (isLost || network == null) return
-        val caps = try {
-            cm.getNetworkCapabilities(network)
+        val caps = networkCapabilities ?: try {
+            cm.getNetworkCapabilities(network)?.also { fetched ->
+                synchronized(networkCacheLock) {
+                    lastNetworkCaps = fetched
+                    lastNetworkCapsNetwork = network
+                }
+            }
         } catch (_: Exception) {
             null
         }
@@ -348,7 +378,17 @@ class MainActivity : WryActivity() {
         } catch (_: Exception) {
             ""
         }
-        val fp = buildNetworkFingerprint(cm, network)
+        val linkProps = linkProperties ?: try {
+            cm.getLinkProperties(network)?.also { fetched ->
+                synchronized(networkCacheLock) {
+                    lastLinkProperties = fetched
+                    lastLinkPropertiesNetwork = network
+                }
+            }
+        } catch (_: Exception) {
+            null
+        }
+        val fp = buildNetworkFingerprint(network, caps, proxyUrl, linkProps)
         val prev = lastNetworkFingerprint
         if (prev == null) {
             lastNetworkFingerprint = fp
@@ -514,7 +554,7 @@ class MainActivity : WryActivity() {
             try {
                 activeWebView?.setPlaybackRendererPinned(hasActive)
                 activeWebView?.syncBackgroundVisibility(keepBackgroundAlive)
-                if (keepBackgroundAlive) {
+                if (keepBackgroundAlive && !isActivityInForeground) {
                     activeWebView?.onResume()
                     activeWebView?.resumeTimers()
                 }
@@ -522,9 +562,15 @@ class MainActivity : WryActivity() {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
                     packageManager.hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE)
                 ) {
-                    try {
-                        setPictureInPictureParams(buildPipParams(isMediaPlaying, isAudioOnly))
-                    } catch (_: Exception) {
+                    val pipPlaying = isMediaPlaying
+                    val pipAudioOnly = isAudioOnly
+                    if (lastPipPlaying != pipPlaying || lastPipAudioOnly != pipAudioOnly) {
+                        try {
+                            setPictureInPictureParams(buildPipParams(pipPlaying, pipAudioOnly))
+                            lastPipPlaying = pipPlaying
+                            lastPipAudioOnly = pipAudioOnly
+                        } catch (_: Exception) {
+                        }
                     }
                 }
 
@@ -606,7 +652,7 @@ class MainActivity : WryActivity() {
 
             val root = LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
-                setBackgroundColor(Color.parseColor("#0F0F12"))
+                setBackgroundColor(Color.parseColor("#060A12"))
                 layoutParams = ViewGroup.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT,
                     ViewGroup.LayoutParams.MATCH_PARENT
@@ -616,7 +662,7 @@ class MainActivity : WryActivity() {
             val topBar = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.END or Gravity.CENTER_VERTICAL
-                setBackgroundColor(Color.parseColor("#18181B"))
+                setBackgroundColor(Color.parseColor("#0C1628"))
                 val padH = (12 * resources.displayMetrics.density).toInt()
                 val padV = (6 * resources.displayMetrics.density).toInt()
                 setPadding(padH, padV, padH, padV)

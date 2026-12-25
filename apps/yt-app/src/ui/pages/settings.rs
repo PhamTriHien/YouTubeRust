@@ -169,6 +169,12 @@ pub fn SettingsPage() -> Element {
     let mut player = use_context::<PlayerState>();
     let update = use_context::<UpdateState>();
     let s = nav.settings.read().clone();
+    let mut vol_preview = use_signal(|| s.volume);
+    let mut prev_vol_setting = use_signal(|| s.volume);
+    if (*prev_vol_setting.peek() - s.volume).abs() > f64::EPSILON {
+        prev_vol_setting.set(s.volume);
+        vol_preview.set(s.volume);
+    }
 
     let mut proxy_draft = use_signal(|| s.proxy.clone());
     let mut sb_server_draft = use_signal(|| s.sponsorblock_server.clone());
@@ -308,10 +314,12 @@ pub fn SettingsPage() -> Element {
                                 let ctx_sw = ctx.clone();
                                 let ctx_out = ctx.clone();
                                 rsx! {
-                                    div { class: if is_active { "account-row active" } else { "account-row" },
+                                    div {
+                                        key: "{acc_id}",
+                                        class: if is_active { "account-row active" } else { "account-row" },
                                         div { class: "row-gap", style: "min-width: 0;",
                                             if let Some(av) = &disp_av {
-                                                img { class: "avatar-sm", src: "{av}" }
+                                                img { class: "avatar-sm", src: "{av}", decoding: "async" }
                                             } else {
                                                 div {
                                                     class: "avatar-btn",
@@ -547,6 +555,7 @@ pub fn SettingsPage() -> Element {
             div { class: "setting-row",
                 span { {crate::i18n::tr(&ui_lang, "Hide Shorts")} }
                 input {
+                    class: "toggle-switch",
                     r#type: "checkbox",
                     checked: s.hide_shorts,
                     onchange: {
@@ -562,6 +571,7 @@ pub fn SettingsPage() -> Element {
             div { class: "setting-row",
                 span { {crate::i18n::tr(&ui_lang, "Infinite scroll")} }
                 input {
+                    class: "toggle-switch",
                     r#type: "checkbox",
                     checked: s.infinite_scroll,
                     onchange: {
@@ -649,6 +659,7 @@ pub fn SettingsPage() -> Element {
             div { class: "setting-row",
                 span { {crate::i18n::tr(&ui_lang, "Auto-enable captions")} }
                 input {
+                    class: "toggle-switch",
                     r#type: "checkbox",
                     checked: s.captions_enabled,
                     onchange: {
@@ -727,6 +738,7 @@ pub fn SettingsPage() -> Element {
             div { class: "setting-row",
                 span { {crate::i18n::tr(&ui_lang, "Ambient mode")} }
                 input {
+                    class: "toggle-switch",
                     r#type: "checkbox",
                     checked: s.ambient_mode,
                     onchange: {
@@ -742,6 +754,7 @@ pub fn SettingsPage() -> Element {
             div { class: "setting-row",
                 span { {crate::i18n::tr(&ui_lang, "Autoplay next video")} }
                 input {
+                    class: "toggle-switch",
                     r#type: "checkbox",
                     checked: s.autoplay_next,
                     onchange: {
@@ -757,6 +770,7 @@ pub fn SettingsPage() -> Element {
             div { class: "setting-row",
                 span { {crate::i18n::tr(&ui_lang, "Auto-advance Shorts")} }
                 input {
+                    class: "toggle-switch",
                     r#type: "checkbox",
                     checked: s.shorts_autoadvance,
                     onchange: {
@@ -775,6 +789,7 @@ pub fn SettingsPage() -> Element {
             div { class: "setting-row",
                 span { {crate::i18n::tr(&ui_lang, "Resume playback position")} }
                 input {
+                    class: "toggle-switch",
                     r#type: "checkbox",
                     checked: s.resume_playback,
                     onchange: {
@@ -790,6 +805,7 @@ pub fn SettingsPage() -> Element {
             div { class: "setting-row",
                 span { {crate::i18n::tr(&ui_lang, "Prefer original audio track")} }
                 input {
+                    class: "toggle-switch",
                     r#type: "checkbox",
                     checked: s.original_audio,
                     onchange: {
@@ -806,13 +822,15 @@ pub fn SettingsPage() -> Element {
                 span { {crate::i18n::tr(&ui_lang, "Default volume")} }
                 div { class: "row-gap",
                     input {
+                        class: "settings-range",
                         r#type: "range",
                         min: "0",
                         max: "100",
-                        value: "{s.volume.round() as i64}",
+                        value: "{vol_preview().round() as i64}",
                         oninput: move |e| {
                             if let Ok(v) = e.value().parse::<f64>() {
                                 let clamped = v.clamp(0.0, 100.0);
+                                vol_preview.set(clamped);
                                 player.volume.set((clamped / 100.0).clamp(0.0, 1.0));
                             }
                         },
@@ -821,6 +839,7 @@ pub fn SettingsPage() -> Element {
                             move |e| {
                                 if let Ok(v) = e.value().parse::<f64>() {
                                     let clamped = v.clamp(0.0, 100.0);
+                                    vol_preview.set(clamped);
                                     player.volume.set((clamped / 100.0).clamp(0.0, 1.0));
                                     let next = ctx.apply_settings(|st| st.volume = clamped);
                                     nav.settings.set(next);
@@ -830,7 +849,7 @@ pub fn SettingsPage() -> Element {
                     }
                     span {
                         style: "min-width: 40px; text-align: right; font-variant-numeric: tabular-nums;",
-                        "{s.volume.round() as i64}%"
+                        "{vol_preview().round() as i64}%"
                     }
                 }
             }
@@ -838,6 +857,7 @@ pub fn SettingsPage() -> Element {
                 div { class: "setting-row",
                     span { {crate::i18n::tr(&ui_lang, "Theater mode default")} }
                     input {
+                        class: "toggle-switch",
                         r#type: "checkbox",
                         checked: s.theater_mode,
                         onchange: {
@@ -859,6 +879,7 @@ pub fn SettingsPage() -> Element {
             div { class: "setting-row",
                 span { "SponsorBlock" }
                 input {
+                    class: "toggle-switch",
                     r#type: "checkbox",
                     checked: s.sponsorblock,
                     onchange: {
@@ -1023,6 +1044,7 @@ pub fn SettingsPage() -> Element {
             div { class: "setting-row",
                 span { {crate::i18n::tr(&ui_lang, "DeArrow titles")} }
                 input {
+                    class: "toggle-switch",
                     r#type: "checkbox",
                     checked: s.dearrow_titles,
                     onchange: {
@@ -1038,6 +1060,7 @@ pub fn SettingsPage() -> Element {
             div { class: "setting-row",
                 span { {crate::i18n::tr(&ui_lang, "DeArrow thumbnails")} }
                 input {
+                    class: "toggle-switch",
                     r#type: "checkbox",
                     checked: s.dearrow_thumbnails,
                     onchange: {
@@ -1053,6 +1076,7 @@ pub fn SettingsPage() -> Element {
             div { class: "setting-row",
                 span { {crate::i18n::tr(&ui_lang, "Return YouTube Dislike")} }
                 input {
+                    class: "toggle-switch",
                     r#type: "checkbox",
                     checked: s.ryd,
                     onchange: {
@@ -1072,6 +1096,7 @@ pub fn SettingsPage() -> Element {
             div { class: "setting-row",
                 span { {crate::i18n::tr(&ui_lang, "Save watch history")} }
                 input {
+                    class: "toggle-switch",
                     r#type: "checkbox",
                     checked: s.history_enabled,
                     onchange: {
@@ -1087,6 +1112,7 @@ pub fn SettingsPage() -> Element {
             div { class: "setting-row",
                 span { {crate::i18n::tr(&ui_lang, "IPv4 only")} }
                 input {
+                    class: "toggle-switch",
                     r#type: "checkbox",
                     checked: s.ipv4_only,
                     onchange: {
@@ -1150,6 +1176,7 @@ pub fn SettingsPage() -> Element {
                 div { class: "setting-row",
                     span { {crate::i18n::tr(&ui_lang, "Minimize to system tray on close")} }
                     input {
+                        class: "toggle-switch",
                         r#type: "checkbox",
                         checked: s.minimize_to_tray,
                         onchange: {
@@ -1217,6 +1244,7 @@ pub fn SettingsPage() -> Element {
                     div { class: "setting-row",
                         span { {crate::i18n::tr(&ui_lang, "Automatically check for updates")} }
                         input {
+                            class: "toggle-switch",
                             r#type: "checkbox",
                             checked: s.auto_check_updates,
                             onchange: {
@@ -1517,6 +1545,7 @@ pub fn SettingsPage() -> Element {
                     div { class: "row-gap",
                         label { class: "row-gap", style: "gap: 6px; cursor: pointer;",
                             input {
+                                class: "toggle-switch",
                                 r#type: "checkbox",
                                 checked: lan_host_include_auth(),
                                 disabled: lan_host_info().is_some() || lan_host_starting(),
@@ -1784,6 +1813,7 @@ pub fn SettingsPage() -> Element {
                 }
                 label { class: "row-gap", style: "gap: 6px; cursor: pointer;",
                     input {
+                        class: "toggle-switch",
                         r#type: "checkbox",
                         checked: lan_client_include_auth(),
                         onchange: move |e| lan_client_include_auth.set(e.checked()),

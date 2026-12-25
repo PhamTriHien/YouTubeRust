@@ -1334,7 +1334,9 @@ impl YtClient {
                 body: text_body.chars().take(300).collect(),
             });
         }
-        Ok(serde_json::from_str(&text_body)?)
+        let parsed: Value = serde_json::from_str(&text_body)?;
+        self.maybe_capture_visitor(&parsed);
+        Ok(parsed)
     }
 
     pub async fn call_web_authed(&self, endpoint: &str, body: Value) -> Result<Value> {
@@ -1468,9 +1470,28 @@ impl YtClient {
         chip_params: Option<&str>,
         chip_continuation: Option<&str>,
     ) -> Result<HomeFeedPage> {
-        let body = if let Some(cont) = chip_continuation.map(str::trim).filter(|c| !c.is_empty()) {
+        let clean_cont = chip_continuation.map(str::trim).filter(|c| !c.is_empty());
+        let clean_params = chip_params.map(str::trim).filter(|p| !p.is_empty());
+        let cache_key = if clean_cont.is_none() {
+            let cfg = self.config();
+            Some(format!(
+                "home:{}:{}:{}:{}",
+                self.auth_generation(),
+                cfg.language,
+                cfg.region,
+                clean_params.unwrap_or(""),
+            ))
+        } else {
+            None
+        };
+        if let Some(ref key) = cache_key
+            && let Some(crate::PageCacheValue::HomeFeed(cached)) = self.page_cache_get(key)
+        {
+            return Ok(cached);
+        }
+        let body = if let Some(cont) = clean_cont {
             json!({ "continuation": cont })
-        } else if let Some(p) = chip_params.map(str::trim).filter(|p| !p.is_empty()) {
+        } else if let Some(p) = clean_params {
             json!({ "browseId": "FEwhat_to_watch", "params": p })
         } else {
             json!({ "browseId": "FEwhat_to_watch" })
@@ -1485,7 +1506,13 @@ impl YtClient {
 
         let chips = parse_home_chips(&r);
         let page = collect_items(&r);
-        Ok(HomeFeedPage { chips, page })
+        let res = HomeFeedPage { chips, page };
+        if let Some(key) = cache_key
+            && (!res.page.items.is_empty() || !res.chips.is_empty())
+        {
+            self.page_cache_put(key, crate::PageCacheValue::HomeFeed(res.clone()));
+        }
+        Ok(res)
     }
 
     pub async fn authed_browse_continue(&self, token: &str) -> Result<Page> {
@@ -2558,10 +2585,22 @@ impl YtClient {
     }
 
     fn harvest_history_removal_tokens(&self, r: &Value) {
+        const MAX_HISTORY_REMOVAL_TOKENS: usize = 512;
         let mut pairs = Vec::new();
         collect_history_removal_tokens(r, &mut pairs);
         if !pairs.is_empty() {
-            self.inner.history_removal_tokens.lock().extend(pairs);
+            let mut tokens = self.inner.history_removal_tokens.lock();
+            for (k, v) in pairs {
+                if tokens.len() >= MAX_HISTORY_REMOVAL_TOKENS && !tokens.contains_key(&k) {
+                    let drop_count = tokens.len() / 2;
+                    let old_keys: Vec<String> =
+                        tokens.keys().take(drop_count).cloned().collect();
+                    for old_k in old_keys {
+                        tokens.remove(&old_k);
+                    }
+                }
+                tokens.insert(k, v);
+            }
         }
     }
 }

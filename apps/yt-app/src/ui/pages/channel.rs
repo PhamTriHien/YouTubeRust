@@ -237,7 +237,7 @@ pub fn ChannelPage(channel_id: String) -> Element {
         };
     }
     if loading() && ch_opt.is_none() {
-        return rsx! { div { class: "status-box", {crate::i18n::tr(&ui_lang, "Loading...")} } };
+        return rsx! { crate::ui::cards::VideoSkeletonGrid { count: 8 } };
     }
 
     let Some(ch) = ch_opt else {
@@ -377,12 +377,12 @@ pub fn ChannelPage(channel_id: String) -> Element {
 
     rsx! {
         if let Some(banner) = &ch.banner {
-            img { class: "channel-banner", src: "{banner}" }
+            img { class: "channel-banner", src: "{banner}", decoding: "async" }
         }
         div { class: "channel-header",
             div { class: "row-gap", style: "flex: 1; min-width: 0;",
                 if let Some(av) = &ch.info.avatar {
-                    img { class: "avatar-lg", src: "{av}" }
+                    img { class: "avatar-lg", src: "{av}", decoding: "async" }
                 }
                 div { style: "min-width: 0; flex: 1;",
                     div { class: "row-gap", style: "gap: 6px;",
@@ -543,6 +543,7 @@ pub fn ChannelPage(channel_id: String) -> Element {
                                                     let is_cur = notif_pref() == Some(kind);
                                                     rsx! {
                                                         button {
+                                                            key: "notif-{label_key}",
                                                             class: "popover-item",
                                                             r#type: "button",
                                                             disabled: notif_busy(),
@@ -851,7 +852,7 @@ pub fn ChannelPage(channel_id: String) -> Element {
                 }
             }
         } else if loading() {
-            div { class: "status-box", {crate::i18n::tr(&ui_lang, "Loading...")} }
+            crate::ui::cards::VideoSkeletonGrid { count: 8 }
         } else {
             {
                 let tab_panel_body = rsx! {

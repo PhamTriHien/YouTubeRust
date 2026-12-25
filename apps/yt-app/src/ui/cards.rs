@@ -1,10 +1,11 @@
 use crate::state::{AppContext, AuthState, NavState, PlayerState, Route};
 use crate::ui::icons::*;
 use dioxus::prelude::*;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 use yt_core::{ChannelItem, PlaylistItem, PostItem, PostPollChoice, VideoItem};
-use yt_services::{DeArrowBranding, dearrow_thumbnail_url};
+use yt_services::dearrow_thumbnail_url;
 use yt_store::downloads::DownloadRequest;
 
 fn initial_for(name: &str) -> String {
@@ -96,10 +97,14 @@ pub fn VideoCard(
     let nav = use_context::<NavState>();
     let mut auth = use_context::<AuthState>();
     let mut player = use_context::<PlayerState>();
-    let settings = nav.settings.read().clone();
-    let ui_lang = settings.ui_language.clone();
+    let card_cfg = use_memo(move || {
+        let s = nav.settings.read();
+        (s.ui_language.clone(), s.dearrow_titles, s.dearrow_thumbnails)
+    });
+    let (ui_lang, dearrow_titles, dearrow_thumbnails) = card_cfg();
+    let video_rc = Rc::new(video);
 
-    let mut track_id = use_signal(|| video.id.clone());
+    let mut track_id = use_signal(|| video_rc.id.clone());
     let mut hovered = use_signal(|| false);
     let mut menu_open = use_signal(|| false);
     let mut show_pl_sub = use_signal(|| false);
@@ -110,9 +115,10 @@ pub fn VideoCard(
     let mut wl_remote_in = use_signal(|| None::<bool>);
     let mut wl_added = use_signal(|| false);
     let mut wl_seq = use_signal(|| 0u64);
+    let mut preview_failed = use_signal(|| false);
 
-    if *track_id.peek() != video.id {
-        track_id.set(video.id.clone());
+    if *track_id.peek() != video_rc.id {
+        track_id.set(video_rc.id.clone());
         hovered.set(false);
         menu_open.set(false);
         show_pl_sub.set(false);
@@ -121,6 +127,13 @@ pub fn VideoCard(
         wl_added.set(false);
         memberships.set(None);
         mem_loading.set(false);
+        preview_failed.set(false);
+    }
+
+    let mut prev_preview = use_signal(|| video_rc.preview_thumb.clone());
+    if *prev_preview.peek() != video_rc.preview_thumb {
+        prev_preview.set(video_rc.preview_thumb.clone());
+        preview_failed.set(false);
     }
 
     let cur_auth_ver = *auth.version.read();
@@ -134,7 +147,17 @@ pub fn VideoCard(
     }
 
     let mut prev_escape = use_signal(|| *nav.escape_tick.peek());
+    let mut prev_menu_open = use_signal(|| false);
     use_effect(move || {
+        let open = menu_open();
+        if !open {
+            prev_menu_open.set(false);
+            return;
+        }
+        if !*prev_menu_open.peek() {
+            prev_menu_open.set(true);
+            prev_escape.set(*nav.escape_tick.peek());
+        }
         let esc = *nav.escape_tick.read();
         if esc != *prev_escape.peek() {
             prev_escape.set(esc);
@@ -143,15 +166,13 @@ pub fn VideoCard(
         }
     });
 
+    let ctx_branding = ctx.clone();
     let branding = use_resource(move || {
         let id = track_id();
-        let s = nav.settings.read();
-        let want_dearrow = s.dearrow_titles || s.dearrow_thumbnails;
-        let services = ctx.services.clone();
+        let (_, dt, dth) = card_cfg();
+        let services = (dt || dth).then(|| ctx_branding.services.clone());
         async move {
-            if !want_dearrow {
-                return None::<DeArrowBranding>;
-            }
+            let services = services?;
             if let Some(cached) = services.branding_cached(&id) {
                 return cached;
             }
@@ -160,21 +181,21 @@ pub fn VideoCard(
     });
 
     let b = branding.read().as_ref().and_then(|x| x.as_ref()).cloned();
-    let display_title = if settings.dearrow_titles {
+    let display_title = if dearrow_titles {
         b.as_ref()
             .and_then(|x| x.title.clone())
             .filter(|t| !t.is_empty())
-            .unwrap_or_else(|| video.title.clone())
+            .unwrap_or_else(|| video_rc.title.clone())
     } else {
-        video.title.clone()
+        video_rc.title.clone()
     };
-    let display_thumb = if settings.dearrow_thumbnails {
+    let display_thumb = if dearrow_thumbnails {
         b.as_ref()
             .and_then(|x| x.thumbnail_time)
-            .map(|t| dearrow_thumbnail_url(&video.id, t))
-            .unwrap_or_else(|| video.thumbnail.clone())
+            .map(|t| dearrow_thumbnail_url(&video_rc.id, t))
+            .unwrap_or_else(|| video_rc.thumbnail.clone())
     } else {
-        video.thumbnail.clone()
+        video_rc.thumbnail.clone()
     };
 
     let mut thumb_failed = use_signal(|| false);
@@ -185,13 +206,13 @@ pub fn VideoCard(
     }
 
     let mut avatar_failed = use_signal(|| false);
-    let mut prev_avatar = use_signal(|| video.channel_avatar.clone());
-    if *prev_avatar.peek() != video.channel_avatar {
-        prev_avatar.set(video.channel_avatar.clone());
+    let mut prev_avatar = use_signal(|| video_rc.channel_avatar.clone());
+    if *prev_avatar.peek() != video_rc.channel_avatar {
+        prev_avatar.set(video_rc.channel_avatar.clone());
         avatar_failed.set(false);
     }
 
-    let pct = video
+    let pct = video_rc
         .watched_percent
         .filter(|&p| p >= 2)
         .map(|p| (p as f64).clamp(2.0, 100.0));
@@ -200,33 +221,33 @@ pub fn VideoCard(
     let signed_in = *auth.signed_in.read();
     let in_wl = has_web && (wl_remote_in() == Some(true) || wl_added());
 
-    let vid_open = video.clone();
-    let vid_next = video.clone();
-    let vid_end = video.clone();
-    let vid_wl = video.clone();
-    let vid_menu_wl = video.clone();
-    let vid_menu_next = video.clone();
-    let vid_menu_end = video.clone();
-    let vid_menu_dl_best = video.clone();
-    let vid_menu_dl_audio = video.clone();
-    let vid_menu_pl = video.clone();
-    let ch_id = video.channel_id.clone();
-    let ch_id_menu = video.channel_id.clone();
-    let ch_initial = initial_for(&video.channel_name);
-    let video_url = if video.is_short {
-        format!("https://youtube.com/shorts/{}", video.id)
+    let vid_open = Rc::clone(&video_rc);
+    let vid_next = Rc::clone(&video_rc);
+    let vid_end = Rc::clone(&video_rc);
+    let vid_wl = Rc::clone(&video_rc);
+    let vid_menu_wl = Rc::clone(&video_rc);
+    let vid_menu_next = Rc::clone(&video_rc);
+    let vid_menu_end = Rc::clone(&video_rc);
+    let vid_menu_dl_best = Rc::clone(&video_rc);
+    let vid_menu_dl_audio = Rc::clone(&video_rc);
+    let vid_menu_pl = Rc::clone(&video_rc);
+    let ch_id = video_rc.channel_id.clone();
+    let ch_id_menu = video_rc.channel_id.clone();
+    let ch_initial = initial_for(&video_rc.channel_name);
+    let video_url = if video_rc.is_short {
+        format!("https://youtube.com/shorts/{}", video_rc.id)
     } else {
-        format!("https://www.youtube.com/watch?v={}", video.id)
+        format!("https://www.youtube.com/watch?v={}", video_rc.id)
     };
 
-    let has_channel_name = !video.channel_name.trim().is_empty();
-    let views_opt = video.views_text.as_deref().filter(|s| !s.trim().is_empty());
-    let pub_opt = video
+    let has_channel_name = !video_rc.channel_name.trim().is_empty();
+    let views_opt = video_rc.views_text.as_deref().filter(|s| !s.trim().is_empty());
+    let pub_opt = video_rc
         .published_text
         .as_deref()
         .filter(|s| !s.trim().is_empty());
 
-    let avatar_src = video
+    let avatar_src = video_rc
         .channel_avatar
         .as_deref()
         .filter(|s| !s.trim().is_empty());
@@ -234,7 +255,7 @@ pub fn VideoCard(
     rsx! {
         div {
             class: "video-card",
-            onclick: move |_| on_open.call(vid_open.clone()),
+            onclick: move |_| on_open.call((*vid_open).clone()),
             div {
                 class: "thumb-wrap",
                 onmouseenter: move |_| hovered.set(true),
@@ -244,6 +265,7 @@ pub fn VideoCard(
                         class: "thumb-img",
                         src: "{display_thumb}",
                         loading: "lazy",
+                        decoding: "async",
                         alt: "{display_title}",
                         onerror: move |_| thumb_failed.set(true),
                     }
@@ -255,12 +277,16 @@ pub fn VideoCard(
                     }
                 }
                 if hovered()
-                    && let Some(preview) = video.preview_thumb.as_deref().filter(|s| !s.trim().is_empty())
+                    && !preview_failed()
+                    && let Some(preview) = video_rc.preview_thumb.as_deref().filter(|s| !s.trim().is_empty())
                 {
                     img {
                         class: "card-preview-img",
                         src: "{preview}",
+                        loading: "lazy",
+                        decoding: "async",
                         alt: "",
+                        onerror: move |_| preview_failed.set(true),
                     }
                 }
                 div { class: "card-thumb-actions",
@@ -335,7 +361,7 @@ pub fn VideoCard(
                         aria_label: crate::i18n::tr(&ui_lang, "Play Next"),
                         onclick: move |e: MouseEvent| {
                             e.stop_propagation();
-                            player.enqueue_next(vid_next.clone());
+                            player.enqueue_next((*vid_next).clone());
                         },
                         IconPlayNext { size: 14 }
                     }
@@ -347,16 +373,16 @@ pub fn VideoCard(
                         aria_label: crate::i18n::tr(&ui_lang, "Add to Queue"),
                         onclick: move |e: MouseEvent| {
                             e.stop_propagation();
-                            player.enqueue_end(vid_end.clone());
+                            player.enqueue_end((*vid_end).clone());
                         },
                         IconQueue { size: 14 }
                     }
                 }
-                if video.is_live {
+                if video_rc.is_live {
                     span { class: "badge-duration badge-live", {crate::i18n::tr(&ui_lang, "LIVE")} }
-                } else if video.is_upcoming {
+                } else if video_rc.is_upcoming {
                     span { class: "badge-duration", {crate::i18n::tr(&ui_lang, "UPCOMING")} }
-                } else if let Some(dur) = &video.duration_text {
+                } else if let Some(dur) = &video_rc.duration_text {
                     span { class: "badge-duration", "{dur}" }
                 }
                 if let Some(w) = pct {
@@ -371,6 +397,7 @@ pub fn VideoCard(
                         class: "avatar-sm",
                         src: "{av}",
                         loading: "lazy",
+                        decoding: "async",
                         style: if ch_id.is_some() { "cursor: pointer;" } else { "" },
                         onerror: move |_| avatar_failed.set(true),
                         onclick: {
@@ -420,8 +447,8 @@ pub fn VideoCard(
                                         on_channel.call(cid.clone());
                                     }
                                 },
-                                span { "{video.channel_name}" }
-                                if video.is_verified {
+                                span { "{video_rc.channel_name}" }
+                                if video_rc.is_verified {
                                     span {
                                         style: "display: inline-flex; align-items: center;",
                                         title: crate::i18n::tr(&ui_lang, "Verified"),
@@ -740,7 +767,7 @@ pub fn VideoCard(
                                 class: "popover-item",
                                 r#type: "button",
                                 onclick: move |_| {
-                                    player.enqueue_next(vid_menu_next.clone());
+                                    player.enqueue_next((*vid_menu_next).clone());
                                     menu_open.set(false);
                                     show_pl_sub.set(false);
                                 },
@@ -754,7 +781,7 @@ pub fn VideoCard(
                                 class: "popover-item",
                                 r#type: "button",
                                 onclick: move |_| {
-                                    player.enqueue_end(vid_menu_end.clone());
+                                    player.enqueue_end((*vid_menu_end).clone());
                                     menu_open.set(false);
                                     show_pl_sub.set(false);
                                 },
@@ -769,13 +796,13 @@ pub fn VideoCard(
                                 r#type: "button",
                                 onclick: {
                                     let downloads = Arc::clone(&ctx.downloads);
-                                    let st = settings.clone();
                                     let dup_msg = crate::i18n::tr(&ui_lang, "Already queued or downloaded").to_string();
                                     move |_| {
+                                        let st = nav.settings.peek().clone();
                                         let audio_lang = (!st.original_audio && !st.language.is_empty())
                                             .then(|| st.language.clone());
                                         let queued = downloads.enqueue(DownloadRequest {
-                                            video: vid_menu_dl_best.clone(),
+                                            video: (*vid_menu_dl_best).clone(),
                                             audio_only: false,
                                             max_height: 0,
                                             audio_lang,
@@ -800,13 +827,13 @@ pub fn VideoCard(
                                 r#type: "button",
                                 onclick: {
                                     let downloads = Arc::clone(&ctx.downloads);
-                                    let st = settings.clone();
                                     let dup_msg = crate::i18n::tr(&ui_lang, "Already queued or downloaded").to_string();
                                     move |_| {
+                                        let st = nav.settings.peek().clone();
                                         let audio_lang = (!st.original_audio && !st.language.is_empty())
                                             .then(|| st.language.clone());
                                         let queued = downloads.enqueue(DownloadRequest {
-                                            video: vid_menu_dl_audio.clone(),
+                                            video: (*vid_menu_dl_audio).clone(),
                                             audio_only: true,
                                             max_height: 0,
                                             audio_lang,
@@ -875,23 +902,24 @@ pub fn VideoCard(
 pub fn ShortCard(video: VideoItem, on_open: EventHandler<VideoItem>) -> Element {
     let ctx = use_context::<AppContext>();
     let nav = use_context::<NavState>();
-    let settings = nav.settings.read().clone();
-    let ui_lang = settings.ui_language.clone();
+    let card_cfg = use_memo(move || {
+        let s = nav.settings.read();
+        (s.ui_language.clone(), s.dearrow_titles, s.dearrow_thumbnails)
+    });
+    let (ui_lang, dearrow_titles, _dearrow_thumbnails) = card_cfg();
 
     let mut track_id = use_signal(|| video.id.clone());
     if *track_id.peek() != video.id {
         track_id.set(video.id.clone());
     }
 
+    let ctx_branding = ctx.clone();
     let branding = use_resource(move || {
         let id = track_id();
-        let s = nav.settings.read();
-        let want_dearrow = s.dearrow_titles;
-        let services = ctx.services.clone();
+        let (_, dt, _) = card_cfg();
+        let services = dt.then(|| ctx_branding.services.clone());
         async move {
-            if !want_dearrow {
-                return None::<DeArrowBranding>;
-            }
+            let services = services?;
             if let Some(cached) = services.branding_cached(&id) {
                 return cached;
             }
@@ -900,7 +928,7 @@ pub fn ShortCard(video: VideoItem, on_open: EventHandler<VideoItem>) -> Element 
     });
 
     let b = branding.read().as_ref().and_then(|x| x.as_ref()).cloned();
-    let display_title = if settings.dearrow_titles {
+    let display_title = if dearrow_titles {
         b.as_ref()
             .and_then(|x| x.title.clone())
             .filter(|t| !t.is_empty())
@@ -928,6 +956,7 @@ pub fn ShortCard(video: VideoItem, on_open: EventHandler<VideoItem>) -> Element 
                     img {
                         src: "{video.thumbnail}",
                         loading: "lazy",
+                        decoding: "async",
                         alt: "{display_title}",
                         onerror: move |_| thumb_failed.set(true),
                     }
@@ -963,6 +992,11 @@ pub fn ChannelCard(channel: ChannelItem, on_open: EventHandler<String>) -> Eleme
 
     let cid = channel.id.clone();
     let mut avatar_failed = use_signal(|| false);
+    let mut prev_avatar = use_signal(|| channel.avatar.clone());
+    if *prev_avatar.peek() != channel.avatar {
+        prev_avatar.set(channel.avatar.clone());
+        avatar_failed.set(false);
+    }
     let ch_initial = initial_for(&channel.name);
     let handle_opt = channel.handle.as_deref().filter(|s| !s.trim().is_empty());
     let subs_opt = channel
@@ -981,6 +1015,7 @@ pub fn ChannelCard(channel: ChannelItem, on_open: EventHandler<String>) -> Eleme
                     class: "avatar-lg",
                     src: "{av}",
                     loading: "lazy",
+                    decoding: "async",
                     onerror: move |_| avatar_failed.set(true),
                 }
             } else {
@@ -1067,6 +1102,11 @@ pub fn PlaylistCard(playlist: PlaylistItem, on_open: EventHandler<String>) -> El
             .as_deref()
             .is_some_and(|t| t.trim().eq_ignore_ascii_case("mix"));
     let mut thumb_failed = use_signal(|| false);
+    let mut prev_thumb = use_signal(|| playlist.thumbnail.clone());
+    if *prev_thumb.peek() != playlist.thumbnail {
+        prev_thumb.set(playlist.thumbnail.clone());
+        thumb_failed.set(false);
+    }
     let thumb_src = playlist
         .thumbnail
         .as_deref()
@@ -1099,6 +1139,7 @@ pub fn PlaylistCard(playlist: PlaylistItem, on_open: EventHandler<String>) -> El
                         class: "thumb-img",
                         src: "{thumb}",
                         loading: "lazy",
+                        decoding: "async",
                         onerror: move |_| thumb_failed.set(true),
                     }
                 } else {
@@ -1176,6 +1217,11 @@ pub fn PostCard(post: PostItem, on_channel: EventHandler<String>) -> Element {
     }
 
     let mut avatar_failed = use_signal(|| false);
+    let mut prev_avatar = use_signal(|| post.author_avatar.clone());
+    if *prev_avatar.peek() != post.author_avatar {
+        prev_avatar.set(post.author_avatar.clone());
+        avatar_failed.set(false);
+    }
     let author_initial = initial_for(&post.author);
     let author_cid = post.author_id.clone();
     let avatar_src = post
@@ -1198,6 +1244,7 @@ pub fn PostCard(post: PostItem, on_channel: EventHandler<String>) -> Element {
                         class: "avatar-sm",
                         src: "{av}",
                         loading: "lazy",
+                        decoding: "async",
                         style: if author_cid.is_some() { "cursor: pointer;" } else { "" },
                         onerror: move |_| avatar_failed.set(true),
                         onclick: {
@@ -1338,6 +1385,7 @@ pub fn PostCard(post: PostItem, on_channel: EventHandler<String>) -> Element {
                             key: "pimg-{idx}",
                             src: "{img_url}",
                             loading: "lazy",
+                            decoding: "async",
                             style: "max-width: 100%; max-height: 360px; border-radius: 10px; object-fit: cover;",
                         }
                     }
@@ -1366,6 +1414,7 @@ pub fn PostCard(post: PostItem, on_channel: EventHandler<String>) -> Element {
                                 img {
                                     src: "{thumb}",
                                     loading: "lazy",
+                                    decoding: "async",
                                     style: "width: 120px; height: 68px; object-fit: cover; border-radius: 6px; flex-shrink: 0;",
                                 }
                             }
@@ -1408,6 +1457,7 @@ pub fn PostCard(post: PostItem, on_channel: EventHandler<String>) -> Element {
                                 img {
                                     src: "{th}",
                                     loading: "lazy",
+                                    decoding: "async",
                                     style: "width: 120px; height: 68px; object-fit: cover; border-radius: 6px; flex-shrink: 0;",
                                 }
                             } else {
@@ -1520,6 +1570,26 @@ pub fn PostCard(post: PostItem, on_channel: EventHandler<String>) -> Element {
                         }
                     } else {
                         div { class: "card-sub", {crate::i18n::tr(&ui_lang, "Comments are unavailable for this post.")} }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[component]
+pub fn VideoSkeletonGrid(#[props(default = 8)] count: usize) -> Element {
+    rsx! {
+        div { class: "video-grid",
+            for i in 0..count {
+                div { class: "skel-card", key: "skel-{i}",
+                    div { class: "skel-thumb" }
+                    div { class: "skel-meta",
+                        div { class: "skel-avatar" }
+                        div { class: "skel-lines",
+                            div { class: "skel-line" }
+                            div { class: "skel-line skel-line-short" }
+                        }
                     }
                 }
             }

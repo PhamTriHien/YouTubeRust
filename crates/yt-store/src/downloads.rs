@@ -9,9 +9,9 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Weak};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
-use tokio::io::AsyncWriteExt;
-use tokio::sync::Semaphore;
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncWriteExt, BufWriter};
+use tokio::sync::{Semaphore, watch};
 use tokio::task::JoinSet;
 use url::Url;
 use yt_core::types::{CaptionTrack, StreamFormat, StreamInfo, VideoItem};
@@ -27,6 +27,9 @@ const RETRY_BASE_MS: u64 = 300;
 const FIRST_CHUNK_BYTES: u64 = 1 << 20;
 const RANGE_CHUNK_BYTES: u64 = 8 << 20;
 const MAX_STALLS: usize = 5;
+const FILE_WRITE_BUFFER_BYTES: usize = 256 * 1024;
+const PROGRESS_UPDATE_BYTES: u64 = 256 * 1024;
+const PROGRESS_UPDATE_INTERVAL: Duration = Duration::from_millis(100);
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DownloadStatus {
@@ -133,6 +136,7 @@ pub struct DownloadManager {
     yt: YtClient,
     sem: Arc<Semaphore>,
     jobs: Arc<RwLock<HashMap<String, JobEntry>>>,
+    rev_tx: watch::Sender<u64>,
     self_ref: Weak<Self>,
 }
 
@@ -248,13 +252,23 @@ impl DownloadManager {
 
         cleanup_orphaned_download_temps(&downloads_dir, &keep_part_names);
 
+        let (rev_tx, _) = watch::channel(0u64);
         Arc::new_cyclic(|weak| Self {
             store,
             yt,
             sem: Arc::new(Semaphore::new(MAX_CONCURRENT_JOBS)),
             jobs: Arc::new(RwLock::new(map)),
+            rev_tx,
             self_ref: weak.clone(),
         })
+    }
+
+    pub fn subscribe(&self) -> watch::Receiver<u64> {
+        self.rev_tx.subscribe()
+    }
+
+    fn bump_rev(&self) {
+        self.rev_tx.send_modify(|rev| *rev = rev.wrapping_add(1));
     }
 
     pub fn enqueue(self: &Arc<Self>, req: DownloadRequest) -> bool {
@@ -368,6 +382,7 @@ impl DownloadManager {
                 if let Some(stem) = stale_stem {
                     remove_part_artifact(&self.store.downloads_dir(), &stem);
                 }
+                self.bump_rev();
                 self.store.download_upsert(&initial_rec);
                 self.spawn_worker(id, req, cancel, paused);
                 true
@@ -418,6 +433,7 @@ impl DownloadManager {
         if paused_records.is_empty() {
             return false;
         }
+        self.bump_rev();
         for rec in &paused_records {
             self.store.download_upsert(rec);
         }
@@ -512,6 +528,7 @@ impl DownloadManager {
         };
 
         if !prepared.is_empty() {
+            self.bump_rev();
             for item in prepared {
                 self.store.download_upsert(&item.rec);
                 self.spawn_worker(item.job_id, item.req, item.cancel, item.paused);
@@ -595,6 +612,7 @@ impl DownloadManager {
         if spawned.is_empty() {
             return false;
         }
+        self.bump_rev();
         for item in spawned {
             self.store.download_upsert(&item.rec);
             self.spawn_worker(item.job_id, item.req, item.cancel, item.paused);
@@ -700,6 +718,7 @@ impl DownloadManager {
             }
         };
 
+        self.bump_rev();
         remove_part_artifact(&self.store.downloads_dir(), &stem);
         self.store.download_upsert(&rec);
         self.spawn_worker(job_id.to_string(), req, cancel, paused);
@@ -734,6 +753,9 @@ impl DownloadManager {
             }
         }
 
+        if !removed_ids.is_empty() {
+            self.bump_rev();
+        }
         let mut total_removed = removed_ids.len();
         let removed_set: HashSet<String> = removed_ids.iter().cloned().collect();
         for id in &removed_ids {
@@ -833,6 +855,7 @@ impl DownloadManager {
             remove_part_artifact(&self.store.downloads_dir(), &stem);
         }
         if let Some(rec) = maybe_rec {
+            self.bump_rev();
             self.store.download_upsert(&rec);
         }
     }
@@ -840,6 +863,7 @@ impl DownloadManager {
     pub fn remove(&self, id: &str) {
         let removed = self.jobs.write().remove(id);
         if let Some(mut entry) = removed {
+            self.bump_rev();
             entry.cancel.store(true, Ordering::SeqCst);
             if let Some(handle) = entry.abort_handle.take() {
                 handle.abort();
@@ -869,11 +893,19 @@ impl DownloadManager {
     }
 
     fn update_job(&self, id: &str, cancel: &Arc<AtomicBool>, f: impl FnOnce(&mut DownloadJobSnapshot)) {
-        let mut jobs = self.jobs.write();
-        if let Some(entry) = jobs.get_mut(id)
-            && Arc::ptr_eq(&entry.cancel, cancel)
-        {
-            f(&mut entry.snapshot);
+        let updated = {
+            let mut jobs = self.jobs.write();
+            if let Some(entry) = jobs.get_mut(id)
+                && Arc::ptr_eq(&entry.cancel, cancel)
+            {
+                f(&mut entry.snapshot);
+                true
+            } else {
+                false
+            }
+        };
+        if updated {
+            self.bump_rev();
         }
     }
 
@@ -898,6 +930,7 @@ impl DownloadManager {
             }
         };
         if let Some(rec) = maybe_rec {
+            self.bump_rev();
             self.store.download_upsert(&rec);
         }
     }
@@ -1038,6 +1071,7 @@ impl DownloadManager {
                     }
                 };
                 if let Some(rec) = rec_to_save {
+                    self.bump_rev();
                     self.store.download_upsert(&rec);
                 }
             }
@@ -1678,8 +1712,17 @@ impl DownloadManager {
         } else {
             false
         };
-        let a_is_adts =
-            has_audio && !a_is_fmp4 && a_seg_paths.first().is_some_and(|p| fmp4_muxer::is_adts_audio_file(p));
+        let a_is_adts = if has_audio && !a_is_fmp4 {
+            if let Some(first_a) = a_seg_paths.first().cloned() {
+                tokio::task::spawn_blocking(move || fmp4_muxer::is_adts_audio_file(&first_a))
+                    .await
+                    .unwrap_or(false)
+            } else {
+                false
+            }
+        } else {
+            false
+        };
 
         if v_is_fmp4 && (!has_audio || a_is_fmp4 || a_is_adts) {
             let tmp_mp4 = downloads_dir.join(format!("tmp_{stem}_mux.part"));
@@ -3163,7 +3206,7 @@ async fn download_range_to_file(
         return Ok(total);
     }
 
-    let (mut file, mut pos) = if existing_len > 0 && existing_len < total {
+    let (mut writer, mut pos) = if existing_len > 0 && existing_len < total {
         let f = tokio::fs::OpenOptions::new()
             .write(true)
             .append(true)
@@ -3173,16 +3216,20 @@ async fn download_range_to_file(
             s.downloaded_bytes = window.bytes_offset + existing_len;
             s.progress = window.map_progress(existing_len as f32 / total as f32);
         });
-        (f, existing_len)
+        (BufWriter::with_capacity(FILE_WRITE_BUFFER_BYTES, f), existing_len)
     } else {
         let f = tokio::fs::File::create(part_path).await?;
-        (f, 0u64)
+        (BufWriter::with_capacity(FILE_WRITE_BUFFER_BYTES, f), 0u64)
     };
 
     let mut first = pos == 0;
+    let mut flushed_first = pos > 0;
     let mut stalls = 0usize;
+    let mut last_update_pos = pos;
+    let mut last_update_at = Instant::now();
     while pos < total {
         if cancel.load(Ordering::SeqCst) {
+            let _ = writer.flush().await;
             return Err(cancelled_err());
         }
         let chunk_size = if first {
@@ -3197,6 +3244,7 @@ async fn download_range_to_file(
 
         for attempt in 0..=MAX_RETRIES {
             if cancel.load(Ordering::SeqCst) {
+                let _ = writer.flush().await;
                 return Err(cancelled_err());
             }
             let range_header = if pos > 0 {
@@ -3214,9 +3262,13 @@ async fn download_range_to_file(
                 Ok(r) if r.status() == StatusCode::PARTIAL_CONTENT || r.status() == StatusCode::OK => {
                     let is_full_reset = r.status() == StatusCode::OK;
                     if is_full_reset && pos > 0 {
-                        drop(file);
-                        file = tokio::fs::File::create(part_path).await?;
+                        drop(writer);
+                        let f = tokio::fs::File::create(part_path).await?;
+                        writer = BufWriter::with_capacity(FILE_WRITE_BUFFER_BYTES, f);
                         pos = 0;
+                        flushed_first = false;
+                        last_update_pos = 0;
+                        last_update_at = Instant::now();
                         mgr.update_job(id, cancel, |s| {
                             s.downloaded_bytes = window.bytes_offset;
                             s.progress = window.start;
@@ -3227,6 +3279,7 @@ async fn download_range_to_file(
                     let mut read_err = None;
                     while let Some(item) = stream.next().await {
                         if cancel.load(Ordering::SeqCst) {
+                            let _ = writer.flush().await;
                             return Err(cancelled_err());
                         }
                         match item {
@@ -3236,12 +3289,21 @@ async fn download_range_to_file(
                                 }
                                 let remaining = (effective_end - pos + 1) as usize;
                                 let slice = &bytes[..bytes.len().min(remaining)];
-                                file.write_all(slice).await?;
+                                writer.write_all(slice).await?;
                                 pos += slice.len() as u64;
-                                mgr.update_job(id, cancel, |s| {
-                                    s.downloaded_bytes = window.bytes_offset + pos;
-                                    s.progress = window.map_progress(pos as f32 / total as f32);
-                                });
+                                if !flushed_first
+                                    || pos.saturating_sub(last_update_pos) >= PROGRESS_UPDATE_BYTES
+                                    || last_update_at.elapsed() >= PROGRESS_UPDATE_INTERVAL
+                                {
+                                    writer.flush().await?;
+                                    flushed_first = true;
+                                    last_update_pos = pos;
+                                    last_update_at = Instant::now();
+                                    mgr.update_job(id, cancel, |s| {
+                                        s.downloaded_bytes = window.bytes_offset + pos;
+                                        s.progress = window.map_progress(pos as f32 / total as f32);
+                                    });
+                                }
                                 if pos > effective_end {
                                     break;
                                 }
@@ -3253,6 +3315,7 @@ async fn download_range_to_file(
                         }
                     }
                     if let Some(err) = read_err {
+                        let _ = writer.flush().await;
                         last_err = Some(err);
                     } else {
                         chunk_ok = true;
@@ -3273,11 +3336,13 @@ async fn download_range_to_file(
         }
 
         if !chunk_ok {
+            let _ = writer.flush().await;
             return Err(last_err.unwrap_or_else(|| io_other("range download chunk failed")));
         }
         if pos < total && pos <= chunk_end {
             stalls += 1;
             if stalls > MAX_STALLS {
+                let _ = writer.flush().await;
                 return Err(io_other("range download stalled"));
             }
         } else {
@@ -3285,8 +3350,12 @@ async fn download_range_to_file(
         }
     }
 
-    file.flush().await?;
-    drop(file);
+    writer.flush().await?;
+    drop(writer);
+    mgr.update_job(id, cancel, |s| {
+        s.downloaded_bytes = window.bytes_offset + pos;
+        s.progress = window.map_progress(pos as f32 / total as f32);
+    });
     Ok(pos)
 }
 
@@ -3316,7 +3385,7 @@ async fn download_unbounded_to_file(
         }
         match req.send().await {
             Ok(resp) if resp.status().is_success() => {
-                let (mut file, mut written, expected) =
+                let (mut writer, mut written, expected) =
                     if offset > 0 && resp.status() == StatusCode::PARTIAL_CONTENT {
                         let expected = parse_content_range_total(&resp)
                             .or_else(|| resp.content_length().map(|cl| offset + cl));
@@ -3333,7 +3402,7 @@ async fn download_unbounded_to_file(
                                 s.progress = window.map_progress(offset as f32 / tot as f32);
                             }
                         });
-                        (f, offset, expected)
+                        (BufWriter::with_capacity(FILE_WRITE_BUFFER_BYTES, f), offset, expected)
                     } else {
                         let expected = resp.content_length();
                         let f = tokio::fs::File::create(part_path).await?;
@@ -3343,28 +3412,41 @@ async fn download_unbounded_to_file(
                                 s.progress = window.start;
                             });
                         }
-                        (f, 0u64, expected)
+                        (BufWriter::with_capacity(FILE_WRITE_BUFFER_BYTES, f), 0u64, expected)
                     };
                 let mut stream = resp.bytes_stream();
                 let mut read_err = None;
+                let mut flushed_first = written > 0;
+                let mut last_update_bytes = written;
+                let mut last_update_at = Instant::now();
                 while let Some(item) = stream.next().await {
                     if cancel.load(Ordering::SeqCst) {
+                        let _ = writer.flush().await;
                         return Err(cancelled_err());
                     }
                     match item {
                         Ok(chunk) => {
                             if !chunk.is_empty() {
-                                file.write_all(&chunk).await?;
+                                writer.write_all(&chunk).await?;
                                 written += chunk.len() as u64;
-                                mgr.update_job(id, cancel, |s| {
-                                    s.downloaded_bytes = window.bytes_offset + written;
-                                    if let Some(tot) = expected
-                                        && tot > 0
-                                    {
-                                        s.progress =
-                                            window.map_progress(written as f32 / tot as f32);
-                                    }
-                                });
+                                if !flushed_first
+                                    || written.saturating_sub(last_update_bytes) >= PROGRESS_UPDATE_BYTES
+                                    || last_update_at.elapsed() >= PROGRESS_UPDATE_INTERVAL
+                                {
+                                    writer.flush().await?;
+                                    flushed_first = true;
+                                    last_update_bytes = written;
+                                    last_update_at = Instant::now();
+                                    mgr.update_job(id, cancel, |s| {
+                                        s.downloaded_bytes = window.bytes_offset + written;
+                                        if let Some(tot) = expected
+                                            && tot > 0
+                                        {
+                                            s.progress =
+                                                window.map_progress(written as f32 / tot as f32);
+                                        }
+                                    });
+                                }
                             }
                         }
                         Err(err) => {
@@ -3374,10 +3456,19 @@ async fn download_unbounded_to_file(
                     }
                 }
                 if let Some(err) = read_err {
+                    let _ = writer.flush().await;
                     last_err = Some(err);
                 } else {
-                    file.flush().await?;
-                    drop(file);
+                    writer.flush().await?;
+                    drop(writer);
+                    mgr.update_job(id, cancel, |s| {
+                        s.downloaded_bytes = window.bytes_offset + written;
+                        if let Some(tot) = expected
+                            && tot > 0
+                        {
+                            s.progress = window.map_progress(written as f32 / tot as f32);
+                        }
+                    });
                     return Ok(written);
                 }
             }

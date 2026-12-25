@@ -8,6 +8,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const STREAM_CACHE_TTL: Duration = Duration::from_secs(4 * 3600);
+const STREAM_CACHE_MAX_ENTRIES: usize = 128;
 const STREAM_EXPIRE_MARGIN_SECS: u64 = 300;
 const VISITOR_CACHE_TTL: Duration = Duration::from_secs(6 * 3600);
 
@@ -127,7 +128,7 @@ pub(crate) fn extract_url_expire(raw_url: &str) -> Option<u64> {
     None
 }
 
-fn stream_is_expired(info: &StreamInfo, now_unix: u64) -> bool {
+pub(crate) fn compute_earliest_expire(info: &StreamInfo) -> Option<u64> {
     let mut earliest: Option<u64> = None;
     let mut consider = |raw_url: &str| {
         if raw_url.is_empty() {
@@ -148,7 +149,16 @@ fn stream_is_expired(info: &StreamInfo, now_unix: u64) -> bool {
     {
         consider(&fmt.url);
     }
-    earliest.is_some_and(|exp| exp <= now_unix.saturating_add(STREAM_EXPIRE_MARGIN_SECS))
+    earliest
+}
+
+fn earliest_expire_is_expired(earliest_expire: Option<u64>, now_unix: u64) -> bool {
+    earliest_expire.is_some_and(|exp| exp <= now_unix.saturating_add(STREAM_EXPIRE_MARGIN_SECS))
+}
+
+#[cfg(test)]
+fn stream_is_expired(info: &StreamInfo, now_unix: u64) -> bool {
+    earliest_expire_is_expired(compute_earliest_expire(info), now_unix)
 }
 
 impl YtClient {
@@ -165,22 +175,41 @@ impl YtClient {
         let cache = self.inner.stream_cache.lock();
         cache
             .get(video_id)
-            .filter(|(info, ts)| {
-                ts.elapsed() < STREAM_CACHE_TTL && !stream_is_expired(info, now_unix)
+            .filter(|entry| {
+                entry.inserted_at.elapsed() < STREAM_CACHE_TTL
+                    && !earliest_expire_is_expired(entry.earliest_expire, now_unix)
             })
-            .map(|(info, _)| info.clone())
+            .map(|entry| entry.info.clone())
     }
 
     fn cache_put_stream(&self, video_id: &str, info: &StreamInfo) {
         if info.is_live {
             return;
         }
+        let earliest_expire = compute_earliest_expire(info);
         let now_unix = current_unix_secs();
         let mut cache = self.inner.stream_cache.lock();
-        cache.retain(|_, (cached, ts)| {
-            ts.elapsed() < STREAM_CACHE_TTL && !stream_is_expired(cached, now_unix)
+        cache.retain(|_, entry| {
+            entry.inserted_at.elapsed() < STREAM_CACHE_TTL
+                && !earliest_expire_is_expired(entry.earliest_expire, now_unix)
         });
-        cache.insert(video_id.to_string(), (info.clone(), Instant::now()));
+        if cache.len() >= STREAM_CACHE_MAX_ENTRIES
+            && !cache.contains_key(video_id)
+            && let Some(oldest_key) = cache
+                .iter()
+                .min_by_key(|(_, entry)| entry.inserted_at)
+                .map(|(k, _)| k.clone())
+        {
+            cache.remove(&oldest_key);
+        }
+        cache.insert(
+            video_id.to_string(),
+            crate::CachedStreamEntry {
+                info: info.clone(),
+                inserted_at: Instant::now(),
+                earliest_expire,
+            },
+        );
     }
 
     fn inflight_lock(&self, video_id: &str) -> Arc<tokio::sync::Mutex<()>> {
@@ -474,7 +503,7 @@ impl YtClient {
         range: Option<&str>,
         timeout: Option<Duration>,
     ) -> Result<reqwest::Response> {
-        let clients = self.api_http_clients();
+        let clients = self.stream_http_clients();
         let (client, pinned) = clients.client_for_url(url);
         let send = |c: &reqwest::Client, req_timeout: Option<Duration>| {
             let mut req = c.get(url).header("User-Agent", ua);
@@ -681,12 +710,13 @@ impl YtClient {
         let mut info = parse_player(&r);
         if let Some(hls) = info.hls_url.clone() {
             let hls_err = match self.fetch_hls_variants(&hls, spec.ua).await {
-                Ok((video, audio)) if !video.is_empty() => {
+                Ok((resolved_url, text, video, audio)) if !video.is_empty() => {
                     info.audio.clear();
                     info.muxed.clear();
                     info.video = video;
                     info.audio = audio;
                     info.hls_only = true;
+                    info.hls_master_manifest = Some((resolved_url, text));
                     info.source = spec.source;
                     return Ok(info);
                 }
@@ -733,11 +763,12 @@ impl YtClient {
         &self,
         master_url: &str,
         ua: &str,
-    ) -> Result<(Vec<StreamFormat>, Vec<StreamFormat>)> {
+    ) -> Result<(String, String, Vec<StreamFormat>, Vec<StreamFormat>)> {
         for attempt in 0..2 {
             match self.send_get_ip_matched(master_url, ua, None, None).await {
                 Ok(resp) => {
                     let status = resp.status().as_u16();
+                    let resolved_url = resp.url().to_string();
                     let text = match resp.text().await {
                         Ok(t) => t,
                         Err(_) if attempt == 0 => {
@@ -759,7 +790,8 @@ impl YtClient {
                             body: text.chars().take(200).collect(),
                         });
                     }
-                    return Ok(parse_hls_master(&text));
+                    let (video, audio) = parse_hls_master(&text);
+                    return Ok((resolved_url, text, video, audio));
                 }
                 Err(e) => {
                     if attempt == 0 {
@@ -850,13 +882,14 @@ impl YtClient {
         if info.video.is_empty()
             && info.muxed.is_empty()
             && let Some(hls) = info.hls_url.clone()
-            && let Ok((video, audio)) = self.fetch_hls_variants(&hls, ANDROID_UA).await
+            && let Ok((resolved_url, text, video, audio)) = self.fetch_hls_variants(&hls, ANDROID_UA).await
             && !video.is_empty()
         {
             info.audio = audio;
             info.muxed.clear();
             info.video = video;
             info.hls_only = true;
+            info.hls_master_manifest = Some((resolved_url, text));
         }
         if !info.hls_only && (!info.video.is_empty() || !info.muxed.is_empty()) {
             self.probe_stream_info(&mut info, ANDROID_UA).await?;
@@ -942,13 +975,14 @@ impl YtClient {
         if info.video.is_empty()
             && info.muxed.is_empty()
             && let Some(hls) = info.hls_url.clone()
-            && let Ok((video, audio)) = self.fetch_hls_variants(&hls, VR_UA).await
+            && let Ok((resolved_url, text, video, audio)) = self.fetch_hls_variants(&hls, VR_UA).await
             && !video.is_empty()
         {
             info.audio = audio;
             info.muxed.clear();
             info.video = video;
             info.hls_only = true;
+            info.hls_master_manifest = Some((resolved_url, text));
         }
         if !info.hls_only && (!info.video.is_empty() || !info.muxed.is_empty()) {
             self.probe_stream_info(&mut info, VR_UA).await?;
@@ -1108,10 +1142,11 @@ impl YtClient {
             && info.muxed.is_empty()
             && let Some(hls) = info.hls_url.clone()
         {
-            let (video, audio) = self.fetch_hls_variants(&hls, ua).await?;
+            let (resolved_url, text, video, audio) = self.fetch_hls_variants(&hls, ua).await?;
             info.video = video;
             info.audio = audio;
             info.hls_only = true;
+            info.hls_master_manifest = Some((resolved_url, text));
         }
         if !info.video.is_empty() || !info.muxed.is_empty() || info.hls_url.is_some() {
             info.source = source;
@@ -1490,20 +1525,20 @@ fn parse_format(f: &Value) -> Option<StreamFormat> {
 }
 
 fn parse_player(r: &Value) -> StreamInfo {
-    let vd = r.get("videoDetails").cloned().unwrap_or(Value::Null);
-    let sd = r.get("streamingData").cloned().unwrap_or(Value::Null);
+    let vd = r.get("videoDetails").unwrap_or(&Value::Null);
+    let sd = r.get("streamingData").unwrap_or(&Value::Null);
     let mut info = StreamInfo {
-        id: s(&vd, "/videoId").unwrap_or_default(),
-        title: s(&vd, "/title").unwrap_or_default(),
-        author: s(&vd, "/author").unwrap_or_default(),
-        channel_id: s(&vd, "/channelId").unwrap_or_default(),
-        length_secs: s(&vd, "/lengthSeconds")
+        id: s(vd, "/videoId").unwrap_or_default(),
+        title: s(vd, "/title").unwrap_or_default(),
+        author: s(vd, "/author").unwrap_or_default(),
+        channel_id: s(vd, "/channelId").unwrap_or_default(),
+        length_secs: s(vd, "/lengthSeconds")
             .and_then(|x| x.parse().ok())
             .unwrap_or(0),
-        view_count: s(&vd, "/viewCount").and_then(|x| x.parse().ok()),
-        description: s(&vd, "/shortDescription").unwrap_or_default(),
+        view_count: s(vd, "/viewCount").and_then(|x| x.parse().ok()),
+        description: s(vd, "/shortDescription").unwrap_or_default(),
         is_live: vd.get("isLive").and_then(Value::as_bool).unwrap_or(false),
-        hls_url: s(&sd, "/hlsManifestUrl"),
+        hls_url: s(sd, "/hlsManifestUrl"),
         ..Default::default()
     };
     for f in sd
@@ -2465,5 +2500,38 @@ v60.m3u8
             select_user_stream_error(&proxy_err),
             "Invalid proxy configuration"
         );
+    }
+
+    #[test]
+    fn stream_cache_is_bounded_and_uses_precomputed_expiry() {
+        let client = YtClient::new(Default::default()).unwrap();
+        let now = current_unix_secs();
+        let expired = StreamInfo {
+            id: "expired".into(),
+            hls_url: Some(format!(
+                "https://manifest.googlevideo.com/api/manifest/expire/{}/master.m3u8",
+                now.saturating_sub(10)
+            )),
+            ..Default::default()
+        };
+        client.cache_put_stream("expired", &expired);
+        assert!(client.cache_get_stream("expired").is_none());
+
+        for i in 0..(STREAM_CACHE_MAX_ENTRIES + 20) {
+            let id = format!("vid_{i}");
+            let info = StreamInfo {
+                id: id.clone(),
+                hls_url: Some(format!(
+                    "https://manifest.googlevideo.com/api/manifest/expire/{}/master.m3u8",
+                    now + 7200
+                )),
+                ..Default::default()
+            };
+            client.cache_put_stream(&id, &info);
+        }
+        let cache = client.inner.stream_cache.lock();
+        assert_eq!(cache.len(), STREAM_CACHE_MAX_ENTRIES);
+        assert!(cache.contains_key(&format!("vid_{}", STREAM_CACHE_MAX_ENTRIES + 19)));
+        assert!(!cache.contains_key("vid_0"));
     }
 }

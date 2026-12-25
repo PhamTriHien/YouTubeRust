@@ -42,6 +42,7 @@ pub fn HomePage() -> Element {
 
     let mut prev_signed = use_signal(|| initial_signed);
     let mut prev_auth_ver = use_signal(|| initial_ver);
+    let mut prev_home_tick = use_signal(|| *nav.home_refresh_tick.peek());
     let mut load_seq = use_signal(|| 0u64);
     let mut inf_epoch = use_signal(|| 0u64);
     let mut inf_triggered = use_signal(|| None::<String>);
@@ -58,6 +59,10 @@ pub fn HomePage() -> Element {
         let auth_ver = *auth.version.read();
         let tick = *reload_tick.read();
         let home_tick = *nav.home_refresh_tick.read();
+        if home_tick != *prev_home_tick.peek() {
+            prev_home_tick.set(home_tick);
+            ctx_load.yt.clear_page_cache();
+        }
         let was_signed = *prev_signed.peek();
         let prev_ver = *prev_auth_ver.peek();
 
@@ -289,6 +294,7 @@ pub fn HomePage() -> Element {
                 }
                 for (name, id) in categories.iter() {
                     button {
+                        key: "cat-{id}",
                         class: if cur_tab == *id { "chip active" } else { "chip" },
                         onclick: {
                             let cid = (*id).to_string();
@@ -337,19 +343,19 @@ pub fn HomePage() -> Element {
                 button {
                     class: "btn",
                     style: "margin-top: 10px;",
-                    onclick: move |_| {
-                        let n = *reload_tick.peek() + 1;
-                        reload_tick.set(n);
+                    onclick: {
+                        let yt = ctx.yt.clone();
+                        move |_| {
+                            yt.clear_page_cache();
+                            let n = *reload_tick.peek() + 1;
+                            reload_tick.set(n);
+                        }
                     },
                     {crate::i18n::tr(&ui_lang, "Retry")}
                 }
             }
         } else if loading() {
-            div { class: "video-grid",
-                for i in 0..12 {
-                    div { class: "skel-card", key: "skel-{i}" }
-                }
-            }
+            crate::ui::cards::VideoSkeletonGrid { count: 12 }
         } else {
             if main_items.is_empty() && shorts_items.is_empty() {
                 if total_loaded > 0 && settings.hide_shorts {

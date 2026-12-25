@@ -166,15 +166,21 @@ pub fn run() {
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
     let _ = tracing_subscriber::fmt().with_env_filter(filter).try_init();
 
-    let rt = Arc::new(tokio::runtime::Runtime::new().expect("tokio runtime"));
+    let rt = Arc::new(
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("tokio runtime"),
+    );
     let store = Store::open(app_data_dir()).expect("open application store");
     let settings = store.settings_snapshot();
     let cfg = settings_to_client_config(&settings);
-    let yt = YtClient::new(cfg).expect("initialize YouTube client");
     #[cfg(target_os = "android")]
-    if let Err(err) = yt.set_system_proxy(android::default_system_proxy()) {
-        tracing::warn!(error = %err, "failed to set Android system proxy");
-    }
+    let yt = YtClient::new_with_system_proxy(cfg, android::default_system_proxy())
+        .expect("initialize YouTube client");
+    #[cfg(not(target_os = "android"))]
+    let yt = YtClient::new(cfg).expect("initialize YouTube client");
     let initial_vault = store.accounts_vault_load();
     if let Some(active) = initial_vault
         .active_id
@@ -183,7 +189,10 @@ pub fn run() {
     {
         yt.swap_account_session(Some(active.session.clone()), active.studio_oauth.clone());
     }
-    yt_services::cleanup_old_update_files(&store.updates_dir());
+    {
+        let updates_dir = store.updates_dir();
+        rt.spawn_blocking(move || yt_services::cleanup_old_update_files(&updates_dir));
+    }
     let services = ServicesClient::new(yt.http_client());
     let downloads = {
         let _guard = rt.enter();
@@ -194,11 +203,13 @@ pub fn run() {
         yt_store::UploadManager::new(Arc::clone(&store), yt.clone())
     };
     let proxy = rt
-        .block_on(StreamProxy::start_with_clients(
+        .block_on(StreamProxy::start_with_assets(
             yt.stream_http_clients(),
             HLS_MIN_JS,
+            STYLE_CSS.as_bytes(),
         ))
         .expect("start local stream proxy");
+    let css_url = proxy.style_css_url();
 
     let initial_theme = settings.theme.clone();
     let init_w = settings.window_width.clamp(640, 7680) as f64;
@@ -269,7 +280,9 @@ pub fn run() {
             .with_window(wb)
             .with_close_behaviour(close_behav)
             .with_menu(None)
-            .with_custom_head(DESKTOP_FAVICON_HEAD.to_string());
+            .with_custom_head(format!(
+                "{DESKTOP_FAVICON_HEAD}<link rel=\"stylesheet\" href=\"{css_url}\">"
+            ));
         #[cfg(target_os = "windows")]
         {
             desktop_cfg = desktop_cfg.with_background_color((0, 0, 0, 0));
@@ -287,10 +300,9 @@ pub fn run() {
         let mut builder = dioxus::LaunchBuilder::new().with_context(app_ctx);
         #[cfg(all(feature = "mobile", any(target_os = "ios", target_os = "android")))]
         {
-            let mobile_cfg = dioxus::mobile::Config::new().with_custom_head(
-                r#"<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">"#
-                    .to_string(),
-            );
+            let mobile_cfg = dioxus::mobile::Config::new().with_custom_head(format!(
+                r#"<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover"><link rel="stylesheet" href="{css_url}">"#
+            ));
             builder = builder.with_cfg(mobile_cfg);
         }
         builder.launch(App);
@@ -732,8 +744,7 @@ fn persist_window_geometry(
 #[component]
 fn StaticAppAssets(hls_js_url: String) -> Element {
     rsx! {
-        style { dangerous_inner_html: "{STYLE_CSS}" }
-        script { src: "{hls_js_url}" }
+        script { src: "{hls_js_url}", defer: true }
     }
 }
 
@@ -741,12 +752,13 @@ fn StaticAppAssets(hls_js_url: String) -> Element {
 fn AppShell(native_glass: Signal<bool>) -> Element {
     let nav = use_context::<NavState>();
     let player = use_context::<PlayerState>();
+    let settings_render = nav.settings.read().clone();
+    let is_light = settings_render.theme == "light";
 
     #[cfg(feature = "desktop")]
     {
-        let settings_snap = nav.settings.read().clone();
-        let is_light_eff = settings_snap.theme == "light";
-        let min_tray = settings_snap.minimize_to_tray;
+        let is_light_eff = is_light;
+        let min_tray = settings_render.minimize_to_tray;
         use_effect(use_reactive((&is_light_eff, &min_tray), move |(light, tray)| {
             let win = dioxus_desktop::window();
             win.set_theme(Some(if light {
@@ -771,7 +783,7 @@ fn AppShell(native_glass: Signal<bool>) -> Element {
         }));
     }
 
-    let ui_scale_eff = nav.settings.read().ui_scale;
+    let ui_scale_eff = settings_render.ui_scale;
     use_effect(use_reactive((&ui_scale_eff,), move |(scale,)| {
         let js = if scale == 0 {
             "document.documentElement.style.setProperty('--ui-scale', '1'); document.documentElement.style.removeProperty('--base-font-size');".to_string()
@@ -784,8 +796,6 @@ fn AppShell(native_glass: Signal<bool>) -> Element {
         let _ = document::eval(&js);
     }));
 
-    let settings_render = nav.settings.read().clone();
-    let is_light = settings_render.theme == "light";
     let is_fullscreen = *player.is_fullscreen.read();
     let is_pip = *player.pip_window.read();
     let mut shell_class = String::from("app-shell");
@@ -802,7 +812,8 @@ fn AppShell(native_glass: Signal<bool>) -> Element {
         shell_class.push_str(" native-glass");
     }
     let cur_route = nav.current();
-    let has_mini = player.active.read().is_some()
+    let has_active = use_memo(move || player.active.read().is_some());
+    let has_mini = has_active()
         && !matches!(cur_route, Route::Shorts { .. })
         && (!matches!(cur_route, Route::Watch { .. }) || *player.force_mini.read());
     if matches!(cur_route, Route::Shorts { .. }) {

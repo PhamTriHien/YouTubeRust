@@ -43,6 +43,8 @@ class RustWebChromeClient(appActivity: WryActivity) : WebChromeClient() {
   private var activityLauncher: ActivityResultLauncher<Intent>
   private var permissionListener: PermissionListener? = null
   private var activityListener: ActivityResultListener? = null
+  private val isDebuggable: Boolean
+    get() = (activity.applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0
 
   init {
     activity = appActivity
@@ -388,18 +390,24 @@ class RustWebChromeClient(appActivity: WryActivity) : WebChromeClient() {
   }
 
   override fun onConsoleMessage(consoleMessage: ConsoleMessage): Boolean {
-    val tag: String = Logger.tags("Console")
-    if (consoleMessage.message() != null && isValidMsg(consoleMessage.message())) {
+    val message = consoleMessage.message()
+    if (message != null && isValidMsg(message)) {
+      val level = consoleMessage.messageLevel().name
+      val isError = "ERROR".equals(level, ignoreCase = true)
+      val isWarning = "WARNING".equals(level, ignoreCase = true)
+      if (!isError && !isWarning && !isDebuggable) {
+        return true
+      }
+      val tag: String = Logger.tags("Console")
       val msg = String.format(
         "File: %s - Line %d - Msg: %s",
         consoleMessage.sourceId(),
         consoleMessage.lineNumber(),
-        consoleMessage.message()
+        message
       )
-      val level = consoleMessage.messageLevel().name
-      if ("ERROR".equals(level, ignoreCase = true)) {
+      if (isError) {
         Logger.error(tag, msg, null)
-      } else if ("WARNING".equals(level, ignoreCase = true)) {
+      } else if (isWarning) {
         Logger.warn(tag, msg)
       } else if ("TIP".equals(level, ignoreCase = true)) {
         Logger.debug(tag, msg)

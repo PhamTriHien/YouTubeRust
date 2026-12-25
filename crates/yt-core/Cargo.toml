@@ -8,6 +8,7 @@ license.workspace = true
 browser-login = ["dep:tungstenite"]
 
 [dependencies]
+bytes.workspace = true
 tokio.workspace = true
 reqwest.workspace = true
 serde.workspace = true

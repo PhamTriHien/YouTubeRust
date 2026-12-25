@@ -523,13 +523,14 @@ fn resolve_online_playback(
         if let Some(hls) = &stream.hls_url {
             let audio_pick = hls_audio_choice(stream, audio, st.original_audio, &st.language);
             return Some(OnlinePlaybackTarget {
-                video_url: proxy.register_hls_with_options(
+                video_url: proxy.register_hls_with_options_and_manifest(
                     hls,
                     q,
                     audio_pick.as_deref(),
                     &st.codec_pref,
                     true,
                     ua,
+                    stream.hls_master_manifest.clone(),
                 ),
                 audio_url: None,
                 is_hls: true,
@@ -543,12 +544,14 @@ fn resolve_online_playback(
     if let Some(hls) = &stream.hls_url {
         let audio_pick = hls_audio_choice(stream, audio, st.original_audio, &st.language);
         return Some(OnlinePlaybackTarget {
-            video_url: proxy.register_hls_with_ua(
+            video_url: proxy.register_hls_with_options_and_manifest(
                 hls,
                 q,
                 audio_pick.as_deref(),
                 &st.codec_pref,
+                false,
                 ua,
+                stream.hls_master_manifest.clone(),
             ),
             audio_url: None,
             is_hls: true,
@@ -733,11 +736,42 @@ fn sync_docking(selector: Option<&str>) {
 
             let rafId = 0;
             let scheduled = false;
+            let metricsDirty = true;
             let ro = null;
             let mo = null;
+            let classMo = null;
             let scrollEl = null;
+            let appShell = null;
+            let ms = null;
+            let tb = null;
+            let sb = null;
+            let isFsOrPip = false;
+            let visTop = 0;
+            let visLeft = 0;
             let observedSlot = null;
             let observedStage = null;
+
+            const updateChromeMetrics = () => {{
+                appShell = document.querySelector('.app-shell');
+                ms = document.getElementById('yt-main-scroll') || document.querySelector('.main-scroll');
+                tb = document.querySelector('.top-bar');
+                sb = document.querySelector('.sidebar');
+                isFsOrPip = !!(appShell && (appShell.classList.contains('native-fullscreen') || appShell.classList.contains('pip-window')));
+                let nextTop = ms ? ms.getBoundingClientRect().top : 0;
+                if (tb) {{
+                    const tbr = tb.getBoundingClientRect();
+                    if (tbr.height > 0) nextTop = Math.max(nextTop, tbr.bottom);
+                }}
+                let nextLeft = ms ? ms.getBoundingClientRect().left : 0;
+                if (sb) {{
+                    const sbr = sb.getBoundingClientRect();
+                    if (sbr.width > 0 && sbr.height > 0 && getComputedStyle(sb).display !== 'none') {{
+                        nextLeft = Math.max(nextLeft, sbr.right);
+                    }}
+                }}
+                visTop = nextTop;
+                visLeft = nextLeft;
+            }};
 
             const syncSlot = () => {{
                 if (!host.classList.contains('mode-docked')) return false;
@@ -766,48 +800,38 @@ fn sync_docking(selector: Option<&str>) {
                     if (host.style.height !== h) host.style.height = h;
                     if (host.style.display !== 'flex') host.style.display = 'flex';
 
-                    const appShell = document.querySelector('.app-shell');
-                    const isFsOrPip = !!(appShell && (appShell.classList.contains('native-fullscreen') || appShell.classList.contains('pip-window')));
                     if (isFsOrPip || selector === '#yt-shorts-player-slot') {{
                         if (host.style.clipPath !== 'none') host.style.clipPath = 'none';
-                    }} else {{
-                        const ms = document.getElementById('yt-main-scroll');
-                        const tb = document.querySelector('.top-bar');
-                        const sb = document.querySelector('.sidebar');
-                        let visTop = ms ? ms.getBoundingClientRect().top : 0;
-                        if (tb) {{
-                            const tbr = tb.getBoundingClientRect();
-                            if (tbr.height > 0) visTop = Math.max(visTop, tbr.bottom);
-                        }}
-                        let visLeft = ms ? ms.getBoundingClientRect().left : 0;
-                        if (sb) {{
-                            const sbr = sb.getBoundingClientRect();
-                            if (sbr.width > 0 && sbr.height > 0 && getComputedStyle(sb).display !== 'none') {{
-                                visLeft = Math.max(visLeft, sbr.right);
-                            }}
-                        }}
-                        if (r.top < visTop || r.left < visLeft) {{
-                            const clipTop = Math.max(0, visTop - r.top);
-                            const clipLeft = Math.max(0, visLeft - r.left);
-                            const nextClip = 'inset(' + clipTop + 'px 0px 0px ' + clipLeft + 'px)';
-                            if (host.style.clipPath !== nextClip) host.style.clipPath = nextClip;
-                        }} else if (host.style.clipPath !== 'none') {{
-                            host.style.clipPath = 'none';
-                        }}
+                    }} else if (r.top < visTop || r.left < visLeft) {{
+                        const clipTop = Math.max(0, visTop - r.top);
+                        const clipLeft = Math.max(0, visLeft - r.left);
+                        const nextClip = 'inset(' + clipTop + 'px 0px 0px ' + clipLeft + 'px)';
+                        if (host.style.clipPath !== nextClip) host.style.clipPath = nextClip;
+                    }} else if (host.style.clipPath !== 'none') {{
+                        host.style.clipPath = 'none';
                     }}
                 }}
                 return true;
             }};
 
-            const scheduleSync = () => {{
+            const scheduleSync = (dirtyMetrics) => {{
+                if (dirtyMetrics) metricsDirty = true;
                 if (scheduled) return;
                 scheduled = true;
                 rafId = requestAnimationFrame(() => {{
                     scheduled = false;
+                    if (metricsDirty) {{
+                        metricsDirty = false;
+                        updateChromeMetrics();
+                    }}
                     syncSlot();
                 }});
             }};
+            const onScroll = () => scheduleSync(false);
+            const onResizeOrChrome = () => scheduleSync(true);
             const onFsChange = () => {{
+                updateChromeMetrics();
+                metricsDirty = false;
                 if (document.fullscreenElement !== host) {{
                     syncSlot();
                 }} else if (host.style.clipPath !== 'none') {{
@@ -815,31 +839,40 @@ fn sync_docking(selector: Option<&str>) {
                 }}
             }};
 
-            scrollEl = document.getElementById('yt-main-scroll') || document.querySelector('.main-scroll');
+            updateChromeMetrics();
+            metricsDirty = false;
+            scrollEl = ms;
             if (typeof ResizeObserver !== 'undefined') {{
-                ro = new ResizeObserver(scheduleSync);
+                ro = new ResizeObserver(onResizeOrChrome);
                 if (scrollEl) ro.observe(scrollEl);
-                const sbEl = document.querySelector('.sidebar');
-                if (sbEl) ro.observe(sbEl);
+                if (tb) ro.observe(tb);
+                if (sb) ro.observe(sb);
+                if (appShell) ro.observe(appShell);
             }}
-            if (typeof MutationObserver !== 'undefined' && scrollEl) {{
-                mo = new MutationObserver(() => {{
+            if (typeof MutationObserver !== 'undefined') {{
+                if (scrollEl) {{
+                    mo = new MutationObserver(() => {{
+                        const stage = document.querySelector('.shorts-stage');
+                        if (stage && stage !== observedStage) {{
+                            observedStage = stage;
+                            mo.observe(stage, {{ childList: true }});
+                        }}
+                        scheduleSync(true);
+                    }});
+                    mo.observe(scrollEl, {{ childList: true }});
                     const stage = document.querySelector('.shorts-stage');
-                    if (stage && stage !== observedStage) {{
+                    if (stage) {{
                         observedStage = stage;
                         mo.observe(stage, {{ childList: true }});
                     }}
-                    scheduleSync();
-                }});
-                mo.observe(scrollEl, {{ childList: true }});
-                const stage = document.querySelector('.shorts-stage');
-                if (stage) {{
-                    observedStage = stage;
-                    mo.observe(stage, {{ childList: true }});
+                }}
+                if (appShell) {{
+                    classMo = new MutationObserver(onResizeOrChrome);
+                    classMo.observe(appShell, {{ attributes: true, attributeFilter: ['class'] }});
                 }}
             }}
-            if (scrollEl) scrollEl.addEventListener('scroll', scheduleSync, {{ passive: true }});
-            window.addEventListener('resize', scheduleSync);
+            if (scrollEl) scrollEl.addEventListener('scroll', onScroll, {{ passive: true }});
+            window.addEventListener('resize', onResizeOrChrome);
             document.addEventListener('fullscreenchange', onFsChange);
 
             let attempts = 0;
@@ -856,8 +889,9 @@ fn sync_docking(selector: Option<&str>) {
                 if (rafId) cancelAnimationFrame(rafId);
                 if (ro) ro.disconnect();
                 if (mo) mo.disconnect();
-                if (scrollEl) scrollEl.removeEventListener('scroll', scheduleSync);
-                window.removeEventListener('resize', scheduleSync);
+                if (classMo) classMo.disconnect();
+                if (scrollEl) scrollEl.removeEventListener('scroll', onScroll);
+                window.removeEventListener('resize', onResizeOrChrome);
                 document.removeEventListener('fullscreenchange', onFsChange);
             }};
         }})();"#
@@ -1998,8 +2032,8 @@ pub fn PersistentPlayer() -> Element {
     let mut engine_seq = use_signal(|| 0u64);
     let mut wt_tx = use_signal(|| None::<mpsc::UnboundedSender<WatchtimeEvent>>);
 
-    let mut seek_el = use_signal(|| None::<Rc<MountedData>>);
-    let mut seek_rect = use_signal(|| (0.0_f64, 0.0_f64));
+    let seek_el = use_signal(|| None::<Rc<MountedData>>);
+    let seek_rect = use_signal(|| (0.0_f64, 0.0_f64));
     let mut hover_frac = use_signal(|| None::<f64>);
     let mut scrub_frac = use_signal(|| None::<f64>);
     let mut buffered_secs = use_signal(|| 0.0_f64);
@@ -2237,16 +2271,19 @@ pub fn PersistentPlayer() -> Element {
             if (window.__ytScrubPtrMoveListener) window.removeEventListener('pointermove', window.__ytScrubPtrMoveListener);
             if (window.__ytScrubPtrUpListener) window.removeEventListener('pointerup', window.__ytScrubPtrUpListener);
             if (window.__ytScrubPtrCancelListener) window.removeEventListener('pointercancel', window.__ytScrubPtrCancelListener);
-            window.__ytScrubMoveListener = onScrubMove;
-            window.__ytScrubUpListener = onScrubUp;
-            window.__ytScrubPtrMoveListener = onScrubMove;
-            window.__ytScrubPtrUpListener = onScrubUp;
-            window.__ytScrubPtrCancelListener = onScrubUp;
-            window.addEventListener('mousemove', onScrubMove);
-            window.addEventListener('mouseup', onScrubUp);
-            window.addEventListener('pointermove', onScrubMove);
-            window.addEventListener('pointerup', onScrubUp);
-            window.addEventListener('pointercancel', onScrubUp);
+            if (typeof PointerEvent !== 'undefined') {
+                window.__ytScrubPtrMoveListener = onScrubMove;
+                window.__ytScrubPtrUpListener = onScrubUp;
+                window.__ytScrubPtrCancelListener = onScrubUp;
+                window.addEventListener('pointermove', onScrubMove);
+                window.addEventListener('pointerup', onScrubUp);
+                window.addEventListener('pointercancel', onScrubUp);
+            } else {
+                window.__ytScrubMoveListener = onScrubMove;
+                window.__ytScrubUpListener = onScrubUp;
+                window.addEventListener('mousemove', onScrubMove);
+                window.addEventListener('mouseup', onScrubUp);
+            }
 
             window.__ytLastTouchAt = window.__ytLastTouchAt || 0;
             window.__ytSuppressClickUntil = 0;
@@ -2264,10 +2301,14 @@ pub fn PersistentPlayer() -> Element {
             window.__ytShellPtrDownListener = onShellPointerDown;
             document.addEventListener('pointerdown', onShellPointerDown, { capture: true, passive: true });
 
+            let lastShellMoveAt = 0;
             const onShellMouseMove = (e) => {
                 if (Date.now() - (window.__ytLastTouchAt || 0) < 1000) return;
                 const shell = document.getElementById('yt-player-shell');
                 if (shell && (e.target instanceof Element) && shell.contains(e.target)) {
+                    const now = Date.now();
+                    if (now - lastShellMoveAt < 150) return;
+                    lastShellMoveAt = now;
                     window.__ytLastPointerType = 'mouse';
                     window.__ytTouchControls();
                 }
@@ -2805,25 +2846,6 @@ pub fn PersistentPlayer() -> Element {
             window.addEventListener('mouseup', onMouseNav);
             await new Promise(() => {});
         "#;
-
-        spawn(async move {
-            loop {
-                tokio::time::sleep(Duration::from_secs(1)).await;
-                let end_opt = *player.sleep_timer_end.peek();
-                if let Some(end_ts) = end_opt {
-                    if now_unix() >= end_ts {
-                        player.sleep_timer_end.set(None);
-                        sleep_preset.set("off".into());
-                        let _ = document::eval("window.__ytPause && window.__ytPause();");
-                        let lang = nav.settings.peek().ui_language.clone();
-                        show_osd(osd_seq, osd_text, tr(&lang, "Sleep timer paused playback"));
-                    } else if *show_player_settings.peek() {
-                        let t = *sleep_ui_tick.peek() + 1;
-                        sleep_ui_tick.set(t);
-                    }
-                }
-            }
-        });
 
         let mut net_rx = ctx_hook.network_gen.subscribe();
         spawn(async move {
@@ -4162,6 +4184,32 @@ pub fn PersistentPlayer() -> Element {
         }
     });
 
+    // Gate sleep timer loop to only run while a countdown is active
+    use_effect(move || {
+        let Some(end_ts) = (player.sleep_timer_end)() else {
+            return;
+        };
+        spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                if *player.sleep_timer_end.peek() != Some(end_ts) {
+                    break;
+                }
+                if now_unix() >= end_ts {
+                    player.sleep_timer_end.set(None);
+                    sleep_preset.set("off".into());
+                    let _ = document::eval("window.__ytPause && window.__ytPause();");
+                    let lang = nav.settings.peek().ui_language.clone();
+                    show_osd(osd_seq, osd_text, tr(&lang, "Sleep timer paused playback"));
+                    break;
+                } else if *show_player_settings.peek() {
+                    let t = *sleep_ui_tick.peek() + 1;
+                    sleep_ui_tick.set(t);
+                }
+            }
+        });
+    });
+
     // Sync settings changes (codec_pref, volume, default_speed)
     use_effect(move || {
         let s = nav.settings.read();
@@ -4241,37 +4289,60 @@ pub fn PersistentPlayer() -> Element {
     let is_audio_only = (player.audio_only)();
     let is_loop = (player.loop_playback)();
     let show_stats = (player.show_stats)();
-    let show_shortcuts = (player.show_shortcuts)();
-    let cur = (player.current_time)();
-    let dur = (player.duration)();
-    let buf_s = buffered_secs();
-    let pct = if dur > 0.0 {
-        ((cur / dur) * 100.0).clamp(0.0, 100.0)
-    } else {
-        0.0
-    };
-    let buf_pct = if dur > 0.0 {
-        ((buf_s / dur) * 100.0).clamp(0.0, 100.0)
-    } else {
-        0.0
-    };
-    let scrub_val = scrub_frac();
-    let display_pct = scrub_val
-        .map(|f| (f * 100.0).clamp(0.0, 100.0))
-        .unwrap_or(pct);
-    let display_cur = scrub_val
-        .filter(|_| dur > 0.0)
-        .map(|f| f * dur)
-        .unwrap_or(cur);
 
     let settings_snap = nav.settings.read().clone();
     let cap_list = caption_urls.read().clone();
-    let sb_sheets = storyboard_sheets.read().clone();
     let q_opts = quality_options.read().clone();
     let a_opts = audio_options.read().clone();
-    let hm_path = heatmap_path.read().clone();
 
-    let hover_val = hover_frac();
+    let sb_enabled = use_memo(move || nav.settings.read().sponsorblock);
+    let sb_bars = use_memo(move || {
+        let dur = (player.duration)();
+        if dur <= 0.0 || !sb_enabled() {
+            return Vec::<(String, f64, f64, u32, &'static str)>::new();
+        }
+        let active_guard = player.active.read();
+        let Some(a) = active_guard.as_ref() else {
+            return Vec::new();
+        };
+        if a.offline_playback.is_some() {
+            return Vec::new();
+        }
+        a.segments
+            .iter()
+            .enumerate()
+            .map(|(idx, seg)| {
+                let left = ((seg.start / dur) * 100.0).clamp(0.0, 100.0);
+                let width = (((seg.end - seg.start) / dur) * 100.0).clamp(0.4, 100.0 - left);
+                (
+                    format!("{idx}-{}", seg.uuid),
+                    left,
+                    width,
+                    sponsor_category_color(&seg.category),
+                    sponsor_category_name(&seg.category),
+                )
+            })
+            .collect()
+    });
+    let chapter_ticks = use_memo(move || {
+        let dur = (player.duration)();
+        if dur <= 0.0 {
+            return Vec::<(String, f64, String)>::new();
+        }
+        let active_guard = player.active.read();
+        let Some(w) = active_guard.as_ref().and_then(|a| a.watch.as_ref()) else {
+            return Vec::new();
+        };
+        w.chapters
+            .iter()
+            .enumerate()
+            .filter(|(_, ch)| ch.start > 0.0 && ch.start < dur)
+            .map(|(idx, ch)| {
+                let left = ((ch.start / dur) * 100.0).clamp(0.0, 100.0);
+                (format!("{idx}-{}", ch.title), left, ch.title.clone())
+            })
+            .collect()
+    });
 
     let (
         has_active,
@@ -4282,11 +4353,6 @@ pub fn PersistentPlayer() -> Element {
         is_live,
         media_title,
         poster_url,
-        current_chapter,
-        manual_sb_seg,
-        sb_bars,
-        chapter_ticks,
-        storyboard_tooltip,
     ) = {
         let active_guard = player.active.read();
         let active_ref = active_guard.as_ref();
@@ -4317,114 +4383,6 @@ pub fn PersistentPlayer() -> Element {
             })
             .unwrap_or_default();
 
-        let active_watch = active_ref.and_then(|a| a.watch.as_ref());
-        let current_chapter = active_chapter_title(active_watch, display_cur).map(str::to_string);
-
-        let manual_sb_seg = if settings_snap.sponsorblock && !is_offline {
-            active_ref.and_then(|a| {
-                a.segments.iter().find_map(|seg| {
-                    let act = settings_snap
-                        .sb_actions
-                        .get(&seg.category)
-                        .map(String::as_str)
-                        .unwrap_or("show");
-                    if act == "show" && cur >= seg.start && cur < seg.end - 0.15 {
-                        Some((
-                            seg.uuid.clone(),
-                            sponsor_category_name(&seg.category),
-                            seg.end,
-                        ))
-                    } else {
-                        None
-                    }
-                })
-            })
-        } else {
-            None
-        };
-
-        let sb_bars: Vec<(String, f64, f64, u32, &'static str)> =
-            if dur > 0.0 && settings_snap.sponsorblock && !is_offline {
-                active_ref
-                    .map(|a| {
-                        a.segments
-                            .iter()
-                            .enumerate()
-                            .map(|(idx, seg)| {
-                                let left = ((seg.start / dur) * 100.0).clamp(0.0, 100.0);
-                                let width = (((seg.end - seg.start) / dur) * 100.0)
-                                    .clamp(0.4, 100.0 - left);
-                                (
-                                    format!("{idx}-{}", seg.uuid),
-                                    left,
-                                    width,
-                                    sponsor_category_color(&seg.category),
-                                    sponsor_category_name(&seg.category),
-                                )
-                            })
-                            .collect()
-                    })
-                    .unwrap_or_default()
-            } else {
-                Vec::new()
-            };
-
-        let chapter_ticks: Vec<(String, f64, String)> = if dur > 0.0 {
-            active_watch
-                .map(|w| {
-                    w.chapters
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, ch)| ch.start > 0.0 && ch.start < dur)
-                        .map(|(idx, ch)| {
-                            let left = ((ch.start / dur) * 100.0).clamp(0.0, 100.0);
-                            (format!("{idx}-{}", ch.title), left, ch.title.clone())
-                        })
-                        .collect()
-                })
-                .unwrap_or_default()
-        } else {
-            Vec::new()
-        };
-
-        let active_sb = active_ref
-            .and_then(|a| a.stream.as_ref())
-            .and_then(|s| s.storyboard.as_ref());
-        let storyboard_tooltip = hover_val.and_then(|frac| {
-            if dur <= 0.0 {
-                return None;
-            }
-            let hover_secs = (frac * dur).clamp(0.0, dur);
-            let ts = format_duration(hover_secs.round() as u64);
-            let ch = active_chapter_title(active_watch, hover_secs).map(str::to_string);
-            let tip_pct = (frac * 100.0).clamp(8.0, 92.0);
-            let sprite = active_sb.and_then(|sb| {
-                if sb_sheets.is_empty() {
-                    return None;
-                }
-                let (raw_url, col, row) = sb.frame_at(hover_secs, dur)?;
-                let sheet_idx = (0..sb_sheets.len())
-                    .find(|idx| sb.url_template.replace("$M", &idx.to_string()) == raw_url)
-                    .unwrap_or(0);
-                let proxy_url = sb_sheets.get(sheet_idx)?.clone();
-                let (disp_w, disp_h) = if sb.width > 0 && sb.height > 0 {
-                    if sb.width > 180 {
-                        let h = (sb.height as f64 * 160.0 / sb.width as f64).round() as u32;
-                        (160, h.max(1))
-                    } else {
-                        (sb.width, sb.height)
-                    }
-                } else {
-                    (160, 90)
-                };
-                let bg_w = disp_w * sb.cols;
-                let pos_x = col * disp_w;
-                let pos_y = row * disp_h;
-                Some((proxy_url, disp_w, disp_h, bg_w, pos_x, pos_y))
-            });
-            Some((tip_pct, ts, ch, sprite))
-        });
-
         (
             has_active,
             active_vid_id,
@@ -4434,11 +4392,6 @@ pub fn PersistentPlayer() -> Element {
             is_live,
             media_title,
             poster_url,
-            current_chapter,
-            manual_sb_seg,
-            sb_bars,
-            chapter_ticks,
-            storyboard_tooltip,
         )
     };
 
@@ -4478,19 +4431,9 @@ pub fn PersistentPlayer() -> Element {
     };
     let is_pip = (player.pip_window)();
     let ui_lang = settings_snap.ui_language.clone();
-    let has_next = player.next_candidate(true, settings_snap.hide_shorts).is_some();
+    let has_next = player.has_next_candidate(true, settings_snap.hide_shorts);
     let has_prev = player.has_prev_track();
-    let is_playing_past_start = cur > 3.0;
-
-    let time_label_text = if is_live && dur <= 0.0 {
-        tr(&ui_lang, "Live").to_string()
-    } else {
-        format!(
-            "{} / {}",
-            format_duration(display_cur.max(0.0) as u64),
-            format_duration(dur.max(0.0) as u64)
-        )
-    };
+    let is_playing_past_start = use_memo(move || *player.current_time.read() > 3.0);
 
     let vol_slider_val = if is_muted {
         0
@@ -4809,6 +4752,7 @@ pub fn PersistentPlayer() -> Element {
 
                 if is_loading {
                     div { class: "player-status-overlay",
+                        div { class: "yt-spinner" }
                         span { {tr(&ui_lang, "Loading...")} }
                     }
                 } else if let Some(err) = active_err {
@@ -4852,6 +4796,7 @@ pub fn PersistentPlayer() -> Element {
                     div {
                         class: "player-status-overlay",
                         style: "background: rgba(0, 0, 0, 0.35); pointer-events: none;",
+                        div { class: "yt-spinner" }
                         span { {tr(&ui_lang, "Buffering...")} }
                     }
                 }
@@ -4947,112 +4892,27 @@ pub fn PersistentPlayer() -> Element {
                     }
                 }
 
-                if let Some((sb_uuid, cat_name, seg_end)) = manual_sb_seg && !is_mini {
-                    div {
-                        class: "sb-manual-skip",
-                        style: "display: inline-flex; align-items: center; gap: 8px;",
-                        onclick: move |e: MouseEvent| e.stop_propagation(),
-                        button {
-                            class: "sb-skip-btn",
-                            r#type: "button",
-                            onclick: move |_| player.request_seek(seg_end),
-                            {format!("{} {cat_name}", tr(&ui_lang, "Skip"))}
-                        }
-                        if !sb_uuid.is_empty() {
-                            div { class: "sb-vote-row",
-                                button {
-                                    class: "ctrl-btn",
-                                    style: "min-width: 22px; height: 22px; padding: 0;",
-                                    r#type: "button",
-                                    title: tr(&ui_lang, "Upvote"),
-                                    onclick: {
-                                        let srv = ctx.services.clone();
-                                        let srv_url = settings_snap.sponsorblock_server.clone();
-                                        let uid = settings_snap.sb_user_id.clone();
-                                        let u = sb_uuid.clone();
-                                        let lang = ui_lang.clone();
-                                        move |_| {
-                                            trigger_sb_vote(
-                                                srv.clone(),
-                                                srv_url.clone(),
-                                                u.clone(),
-                                                uid.clone(),
-                                                true,
-                                                sb_vote_seq,
-                                                sb_vote_status,
-                                                lang.clone(),
-                                            );
-                                        }
-                                    },
-                                    IconThumbUp { size: 13 }
-                                }
-                                button {
-                                    class: "ctrl-btn",
-                                    style: "min-width: 22px; height: 22px; padding: 0;",
-                                    r#type: "button",
-                                    title: tr(&ui_lang, "Downvote"),
-                                    onclick: {
-                                        let srv = ctx.services.clone();
-                                        let srv_url = settings_snap.sponsorblock_server.clone();
-                                        let uid = settings_snap.sb_user_id.clone();
-                                        let u = sb_uuid.clone();
-                                        let lang = ui_lang.clone();
-                                        move |_| {
-                                            trigger_sb_vote(
-                                                srv.clone(),
-                                                srv_url.clone(),
-                                                u.clone(),
-                                                uid.clone(),
-                                                false,
-                                                sb_vote_seq,
-                                                sb_vote_status,
-                                                lang.clone(),
-                                            );
-                                        }
-                                    },
-                                    IconThumbDown { size: 13 }
-                                }
-                                if let Some((_, ref vote_u, ref msg)) = sb_vote_status()
-                                    && vote_u == &sb_uuid
-                                {
-                                    span { style: "font-size: 11px; opacity: 0.9;", "{msg}" }
-                                }
-                            }
-                        }
+                if !is_mini {
+                    ManualSponsorSkipButton {
+                        is_offline,
+                        sponsorblock_enabled: settings_snap.sponsorblock,
+                        sb_server: settings_snap.sponsorblock_server.clone(),
+                        sb_user_id: settings_snap.sb_user_id.clone(),
+                        sb_vote_seq,
+                        sb_vote_status,
+                        ui_lang: ui_lang.clone(),
                     }
                 }
 
                 if show_stats && !is_mini && !is_shorts {
-                    {
-                        let (mode_str, res_str, codec_str) = playback_stats().unwrap_or_else(|| {
-                            ("Unknown".into(), "Unknown".into(), "Unknown".into())
-                        });
-                        let buf_ahead = (buf_s - cur).max(0.0);
-                        let spd = selected_speed();
-                        let vol_now = if is_muted { 0.0 } else { volume() };
-                        rsx! {
-                            div {
-                                class: "stats-overlay",
-                                onclick: move |e: MouseEvent| e.stop_propagation(),
-                                div { style: "display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 6px; font-weight: 700;",
-                                    span { {tr(&ui_lang, "Stats for nerds")} }
-                                    button {
-                                        class: "ctrl-btn",
-                                        style: "min-width: 22px; height: 22px; padding: 0;",
-                                        r#type: "button",
-                                        title: tr(&ui_lang, "Close"),
-                                        onclick: move |_| player.show_stats.set(false),
-                                        IconClose { size: 14 }
-                                    }
-                                }
-                                div { {format!("{}: {active_vid_id}", tr(&ui_lang, "Video ID"))} }
-                                div { {format!("{}: {mode_str}", tr(&ui_lang, "Stream"))} }
-                                div { {format!("{}: {res_str}", tr(&ui_lang, "Resolution"))} }
-                                div { {format!("{}: {codec_str}", tr(&ui_lang, "Codecs"))} }
-                                div { {format!("{}: {spd}x · {}: {vol_now:.0}%", tr(&ui_lang, "Speed"), tr(&ui_lang, "Volume"))} }
-                                div { {format!("{}: {buf_ahead:.1}s", tr(&ui_lang, "Buffer Health"))} }
-                            }
-                        }
+                    PlayerStatsOverlay {
+                        active_vid_id: active_vid_id.clone(),
+                        buffered_secs,
+                        playback_stats,
+                        selected_speed,
+                        volume,
+                        is_muted,
+                        ui_lang: ui_lang.clone(),
                     }
                 }
 
@@ -5586,138 +5446,22 @@ pub fn PersistentPlayer() -> Element {
                 }
 
                 if is_shorts {
-                    div {
-                        id: "yt-shorts-progress",
-                        class: "shorts-progress-bar",
-                        onclick: move |e: MouseEvent| {
-                            e.stop_propagation();
-                            let d = *player.duration.peek();
-                            if d <= 0.0 {
-                                return;
-                            }
-                            let client_x = e.client_coordinates().x;
-                            let _ = document::eval(&format!(
-                                "const el = document.getElementById('yt-shorts-progress'); if (el) {{ const r = el.getBoundingClientRect(); if (r.width > 1) {{ const f = Math.max(0, Math.min(1, ({client_x} - r.left) / r.width)); window.__ytSeek && window.__ytSeek(f * {d}); }} }}"
-                            ));
-                        },
-                        div { class: "shorts-progress-fill", style: "width: {pct:.2}%;" }
-                    }
+                    ShortsProgressOverlay {}
                 } else if !is_mini && !is_loading && !has_active_err {
                     div {
                         class: "player-overlay-controls",
                         onclick: move |e: MouseEvent| e.stop_propagation(),
                         ondoubleclick: move |e: MouseEvent| e.stop_propagation(),
-                        div {
-                            id: "yt-seek-wrap",
-                            class: if scrub_val.is_some() { "seek-wrap scrubbing" } else { "seek-wrap" },
-                            onmounted: move |e| {
-                                let data = e.data();
-                                seek_el.set(Some(data.clone()));
-                                spawn(async move {
-                                    if let Ok(r) = data.get_client_rect().await {
-                                        seek_rect.set((r.origin.x, r.size.width));
-                                    }
-                                });
-                            },
-                            onmouseenter: move |_| {
-                                if let Some(el) = seek_el.peek().clone() {
-                                    spawn(async move {
-                                        if let Ok(r) = el.get_client_rect().await {
-                                            seek_rect.set((r.origin.x, r.size.width));
-                                        }
-                                    });
-                                }
-                            },
-                            onpointerdown: move |e: PointerEvent| {
-                                e.stop_propagation();
-                                let is_primary = e.pointer_type() != "mouse"
-                                    || e.trigger_button() == Some(MouseButton::Primary);
-                                if is_primary {
-                                    let cx = e.client_coordinates().x;
-                                    let _ = document::eval(&format!(
-                                        "window.__ytStartScrub && window.__ytStartScrub({cx});"
-                                    ));
-                                }
-                            },
-                            onmousemove: move |e: MouseEvent| {
-                                let (left_x, width) = *seek_rect.peek();
-                                let client_x = e.client_coordinates().x;
-                                if width > 1.0 {
-                                    let frac = ((client_x - left_x) / width).clamp(0.0, 1.0);
-                                    hover_frac.set(Some(frac));
-                                } else if let Some(el) = seek_el.peek().clone() {
-                                    spawn(async move {
-                                        if let Ok(r) = el.get_client_rect().await
-                                            && r.size.width > 1.0
-                                        {
-                                            seek_rect.set((r.origin.x, r.size.width));
-                                            let frac = ((client_x - r.origin.x) / r.size.width).clamp(0.0, 1.0);
-                                            hover_frac.set(Some(frac));
-                                        }
-                                    });
-                                }
-                            },
-                            onmouseleave: move |_| {
-                                if scrub_frac.peek().is_none() {
-                                    hover_frac.set(None);
-                                }
-                            },
-
-                            if let Some((tip_pct, ts, ch, sprite)) = storyboard_tooltip {
-                                div {
-                                    class: "storyboard-preview",
-                                    style: "display: block; left: {tip_pct:.2}%;",
-                                    if let Some((proxy_url, disp_w, disp_h, bg_w, pos_x, pos_y)) = sprite {
-                                        div {
-                                            style: "width: {disp_w}px; height: {disp_h}px; background-image: url('{proxy_url}'); background-size: {bg_w}px auto; background-position: -{pos_x}px -{pos_y}px; background-repeat: no-repeat;",
-                                        }
-                                    }
-                                    div { class: "storyboard-time",
-                                        if let Some(ch_title) = ch {
-                                            "{ts} · {ch_title}"
-                                        } else {
-                                            "{ts}"
-                                        }
-                                    }
-                                }
-                            }
-
-                            if let Some(ref d_path) = hm_path {
-                                svg {
-                                    class: "heatmap-svg",
-                                    view_box: "0 0 1000 32",
-                                    preserve_aspect_ratio: "none",
-                                    path {
-                                        d: "{d_path}",
-                                        fill: "rgba(255, 255, 255, 0.35)",
-                                    }
-                                }
-                            }
-
-                            div { class: "seek-track",
-                                div { class: "seek-buffered", style: "width: {buf_pct:.2}%;" }
-                                div { class: "seek-fill", style: "width: {display_pct:.2}%;" }
-
-                                for (seg_key, left, width, color, name) in sb_bars {
-                                    div {
-                                        key: "{seg_key}",
-                                        class: "sb-seg",
-                                        title: "{name}",
-                                        style: "left: {left:.2}%; width: {width:.2}%; background: #{color:06x};",
-                                    }
-                                }
-
-                                for (ch_key, left, ch_title) in chapter_ticks {
-                                    div {
-                                        key: "{ch_key}",
-                                        class: "chapter-tick",
-                                        title: "{ch_title}",
-                                        style: "left: {left:.2}%;",
-                                    }
-                                }
-
-                                div { class: "seek-thumb", style: "left: {display_pct:.2}%;" }
-                            }
+                        PlayerSeekBar {
+                            seek_el,
+                            seek_rect,
+                            buffered_secs,
+                            scrub_frac,
+                            hover_frac,
+                            storyboard_sheets,
+                            heatmap_path,
+                            sb_bars,
+                            chapter_ticks,
                         }
 
                         div { class: "ctrl-row",
@@ -5725,7 +5469,7 @@ pub fn PersistentPlayer() -> Element {
                                 class: "ctrl-btn",
                                 r#type: "button",
                                 title: tr(&ui_lang, "Previous"),
-                                disabled: !has_prev && !is_playing_past_start,
+                                disabled: !has_prev && !is_playing_past_start(),
                                 onclick: move |_| {
                                     if let Some(prev) = player.step_prev()
                                         && matches!(nav.current(), Route::Watch { .. })
@@ -5809,11 +5553,10 @@ pub fn PersistentPlayer() -> Element {
                                 onchange: on_vol_change.clone(),
                             }
 
-                            span { class: "time-label",
-                                "{time_label_text}"
-                                if let Some(ch_title) = current_chapter {
-                                    span { class: "chapter-pill", style: "margin-left: 8px; opacity: 0.85;", title: "{ch_title}", "· {ch_title}" }
-                                }
+                            PlayerTimeAndChapter {
+                                scrub_frac,
+                                is_live,
+                                ui_lang: ui_lang.clone(),
                             }
 
                             div { style: "margin-left: auto;" }
@@ -5922,27 +5665,13 @@ pub fn PersistentPlayer() -> Element {
             }
 
             if is_mini {
-                div {
-                    id: "yt-mini-progress",
-                    class: "mini-progress-bar",
-                    onclick: move |e: MouseEvent| {
-                        let d = *player.duration.peek();
-                        if d <= 0.0 {
-                            return;
-                        }
-                        let client_x = e.client_coordinates().x;
-                        let _ = document::eval(&format!(
-                            "const el = document.getElementById('yt-mini-progress'); if (el) {{ const r = el.getBoundingClientRect(); if (r.width > 1) {{ const f = Math.max(0, Math.min(1, ({client_x} - r.left) / r.width)); window.__ytSeek && window.__ytSeek(f * {d}); }} }}"
-                        ));
-                    },
-                    div { class: "mini-progress-fill", style: "width: {pct:.2}%;" }
-                }
+                MiniProgressOverlay {}
                 div { class: "mini-transport",
                     button {
                         class: "ctrl-btn mini-desktop-only",
                         r#type: "button",
                         title: tr(&ui_lang, "Previous"),
-                        disabled: !has_prev && !is_playing_past_start,
+                        disabled: !has_prev && !is_playing_past_start(),
                         onclick: move |_| {
                             let was_mini = *player.force_mini.peek();
                             if let Some(prev) = player.step_prev()
@@ -6027,7 +5756,11 @@ pub fn PersistentPlayer() -> Element {
                         },
                         IconNext { size: 18 }
                     }
-                    span { class: "mini-time mini-desktop-only", "{time_label_text}" }
+                    MiniTimeLabel {
+                        is_live,
+                        ui_lang: ui_lang.clone(),
+                        scrub_frac,
+                    }
                     button {
                         class: "ctrl-btn mini-desktop-only",
                         r#type: "button",
@@ -6076,41 +5809,551 @@ pub fn PersistentPlayer() -> Element {
                 }
             }
         }
-        if show_shortcuts {
-            div {
-                class: "modal-backdrop",
-                onclick: move |_| player.show_shortcuts.set(false),
+        ShortcutsModal { ui_lang: ui_lang.clone() }
+    }
+}
+
+type SbBarEntry = (String, f64, f64, u32, &'static str);
+
+#[component]
+fn PlayerSeekBar(
+    mut seek_el: Signal<Option<Rc<MountedData>>>,
+    mut seek_rect: Signal<(f64, f64)>,
+    buffered_secs: Signal<f64>,
+    scrub_frac: Signal<Option<f64>>,
+    mut hover_frac: Signal<Option<f64>>,
+    storyboard_sheets: Signal<Vec<String>>,
+    heatmap_path: Signal<Option<String>>,
+    sb_bars: Memo<Vec<SbBarEntry>>,
+    chapter_ticks: Memo<Vec<(String, f64, String)>>,
+) -> Element {
+    let player = use_context::<PlayerState>();
+    let cur = (player.current_time)();
+    let dur = (player.duration)();
+    let buf_s = buffered_secs();
+    let scrub_val = scrub_frac();
+    let hover_val = hover_frac();
+    let pct = if dur > 0.0 {
+        ((cur / dur) * 100.0).clamp(0.0, 100.0)
+    } else {
+        0.0
+    };
+    let buf_pct = if dur > 0.0 {
+        ((buf_s / dur) * 100.0).clamp(0.0, 100.0)
+    } else {
+        0.0
+    };
+    let display_pct = scrub_val
+        .map(|f| (f * 100.0).clamp(0.0, 100.0))
+        .unwrap_or(pct);
+    let hm_path = heatmap_path.read().clone();
+    let storyboard_tooltip = hover_val.and_then(|frac| {
+        if dur <= 0.0 {
+            return None;
+        }
+        let sb_sheets = storyboard_sheets.read();
+        let active_guard = player.active.read();
+        let active_ref = active_guard.as_ref();
+        let active_watch = active_ref.and_then(|a| a.watch.as_ref());
+        let active_sb = active_ref
+            .and_then(|a| a.stream.as_ref())
+            .and_then(|s| s.storyboard.as_ref());
+        let hover_secs = (frac * dur).clamp(0.0, dur);
+        let ts = format_duration(hover_secs.round() as u64);
+        let ch = active_chapter_title(active_watch, hover_secs).map(str::to_string);
+        let tip_pct = (frac * 100.0).clamp(8.0, 92.0);
+        let sprite = active_sb.and_then(|sb| {
+            if sb_sheets.is_empty() {
+                return None;
+            }
+            let (raw_url, col, row) = sb.frame_at(hover_secs, dur)?;
+            let sheet_idx = (0..sb_sheets.len())
+                .find(|idx| sb.url_template.replace("$M", &idx.to_string()) == raw_url)
+                .unwrap_or(0);
+            let proxy_url = sb_sheets.get(sheet_idx)?.clone();
+            let (disp_w, disp_h) = if sb.width > 0 && sb.height > 0 {
+                if sb.width > 180 {
+                    let h = (sb.height as f64 * 160.0 / sb.width as f64).round() as u32;
+                    (160, h.max(1))
+                } else {
+                    (sb.width, sb.height)
+                }
+            } else {
+                (160, 90)
+            };
+            let bg_w = disp_w * sb.cols;
+            let pos_x = col * disp_w;
+            let pos_y = row * disp_h;
+            Some((proxy_url, disp_w, disp_h, bg_w, pos_x, pos_y))
+        });
+        Some((tip_pct, ts, ch, sprite))
+    });
+    let bars = sb_bars();
+    let ticks = chapter_ticks();
+
+    rsx! {
+        div {
+            id: "yt-seek-wrap",
+            class: if scrub_val.is_some() { "seek-wrap scrubbing" } else { "seek-wrap" },
+            onmounted: move |e| {
+                let data = e.data();
+                seek_el.set(Some(data.clone()));
+                spawn(async move {
+                    if let Ok(r) = data.get_client_rect().await {
+                        seek_rect.set((r.origin.x, r.size.width));
+                    }
+                });
+            },
+            onmouseenter: move |_| {
+                if let Some(el) = seek_el.peek().clone() {
+                    spawn(async move {
+                        if let Ok(r) = el.get_client_rect().await {
+                            seek_rect.set((r.origin.x, r.size.width));
+                        }
+                    });
+                }
+            },
+            onpointerdown: move |e: PointerEvent| {
+                e.stop_propagation();
+                let is_primary = e.pointer_type() != "mouse"
+                    || e.trigger_button() == Some(MouseButton::Primary);
+                if is_primary {
+                    let cx = e.client_coordinates().x;
+                    let _ = document::eval(&format!(
+                        "window.__ytStartScrub && window.__ytStartScrub({cx});"
+                    ));
+                }
+            },
+            onmousemove: move |e: MouseEvent| {
+                let (left_x, width) = *seek_rect.peek();
+                let client_x = e.client_coordinates().x;
+                if width > 1.0 {
+                    let frac = ((client_x - left_x) / width).clamp(0.0, 1.0);
+                    hover_frac.set(Some(frac));
+                } else if let Some(el) = seek_el.peek().clone() {
+                    spawn(async move {
+                        if let Ok(r) = el.get_client_rect().await
+                            && r.size.width > 1.0
+                        {
+                            seek_rect.set((r.origin.x, r.size.width));
+                            let frac = ((client_x - r.origin.x) / r.size.width).clamp(0.0, 1.0);
+                            hover_frac.set(Some(frac));
+                        }
+                    });
+                }
+            },
+            onmouseleave: move |_| {
+                if scrub_frac.peek().is_none() {
+                    hover_frac.set(None);
+                }
+            },
+
+            if let Some((tip_pct, ts, ch, sprite)) = storyboard_tooltip {
                 div {
-                    class: "modal-dialog",
-                    onclick: move |e: MouseEvent| e.stop_propagation(),
-                    div { class: "modal-header",
-                        h3 { {tr(&ui_lang, "Keyboard shortcuts")} }
-                        button {
-                            class: "icon-btn",
-                            r#type: "button",
-                            title: tr(&ui_lang, "Close"),
-                            onclick: move |_| player.show_shortcuts.set(false),
-                            IconClose { size: 18 }
+                    class: "storyboard-preview",
+                    style: "display: block; left: {tip_pct:.2}%;",
+                    if let Some((proxy_url, disp_w, disp_h, bg_w, pos_x, pos_y)) = sprite {
+                        div {
+                            style: "width: {disp_w}px; height: {disp_h}px; background-image: url('{proxy_url}'); background-size: {bg_w}px auto; background-position: -{pos_x}px -{pos_y}px; background-repeat: no-repeat;",
                         }
                     }
-                    div { style: "display: grid; grid-template-columns: 1fr 1fr; gap: 8px 16px; font-size: 13px;",
-                        div { style: "display: flex; justify-content: space-between; gap: 8px;", span { {format!("{} / {}", tr(&ui_lang, "Play"), tr(&ui_lang, "Pause"))} } strong { "Space / K" } }
-                        div { style: "display: flex; justify-content: space-between; gap: 8px;", span { {tr(&ui_lang, "Seek -10s / +10s")} } strong { "J / L" } }
-                        div { style: "display: flex; justify-content: space-between; gap: 8px;", span { {tr(&ui_lang, "Seek -5s / +5s")} } strong { "Left / Right" } }
-                        div { style: "display: flex; justify-content: space-between; gap: 8px;", span { {tr(&ui_lang, "Volume Up / Down")} } strong { "Up / Down" } }
-                        div { style: "display: flex; justify-content: space-between; gap: 8px;", span { {tr(&ui_lang, "Mute")} } strong { "M" } }
-                        div { style: "display: flex; justify-content: space-between; gap: 8px;", span { {tr(&ui_lang, "Fullscreen (f)")} } strong { "F / F11" } }
-                        div { style: "display: flex; justify-content: space-between; gap: 8px;", span { {tr(&ui_lang, "Theater mode (t)")} } strong { "T" } }
-                        div { style: "display: flex; justify-content: space-between; gap: 8px;", span { {tr(&ui_lang, "Miniplayer (i)")} } strong { "I" } }
-                        div { style: "display: flex; justify-content: space-between; gap: 8px;", span { {tr(&ui_lang, "Captions")} } strong { "C" } }
-                        div { style: "display: flex; justify-content: space-between; gap: 8px;", span { {tr(&ui_lang, "Frame step")} } strong { ", / ." } }
-                        div { style: "display: flex; justify-content: space-between; gap: 8px;", span { {tr(&ui_lang, "Slower / Faster speed")} } strong { "< / >" } }
-                        div { style: "display: flex; justify-content: space-between; gap: 8px;", span { "0%..90%" } strong { "0..9" } }
-                        div { style: "display: flex; justify-content: space-between; gap: 8px;", span { {tr(&ui_lang, "Previous / Next track")} } strong { "Shift+P / N" } }
-                        div { style: "display: flex; justify-content: space-between; gap: 8px;", span { {tr(&ui_lang, "Search")} } strong { "/" } }
-                        div { style: "display: flex; justify-content: space-between; gap: 8px;", span { {tr(&ui_lang, "Keyboard shortcuts")} } strong { "?" } }
-                        div { style: "display: flex; justify-content: space-between; gap: 8px;", span { {tr(&ui_lang, "Close")} } strong { "Esc" } }
+                    div { class: "storyboard-time",
+                        if let Some(ch_title) = ch {
+                            "{ts} · {ch_title}"
+                        } else {
+                            "{ts}"
+                        }
                     }
+                }
+            }
+
+            if let Some(ref d_path) = hm_path {
+                svg {
+                    class: "heatmap-svg",
+                    view_box: "0 0 1000 32",
+                    preserve_aspect_ratio: "none",
+                    path {
+                        d: "{d_path}",
+                        fill: "rgba(255, 255, 255, 0.35)",
+                    }
+                }
+            }
+
+            div { class: "seek-track",
+                div { class: "seek-buffered", style: "width: {buf_pct:.2}%;" }
+                div { class: "seek-fill", style: "width: {display_pct:.2}%;" }
+
+                for (seg_key, left, width, color, name) in bars {
+                    div {
+                        key: "{seg_key}",
+                        class: "sb-seg",
+                        title: "{name}",
+                        style: "left: {left:.2}%; width: {width:.2}%; background: #{color:06x};",
+                    }
+                }
+
+                for (ch_key, left, ch_title) in ticks {
+                    div {
+                        key: "{ch_key}",
+                        class: "chapter-tick",
+                        title: "{ch_title}",
+                        style: "left: {left:.2}%;",
+                    }
+                }
+
+                div { class: "seek-thumb", style: "left: {display_pct:.2}%;" }
+            }
+        }
+    }
+}
+
+#[component]
+fn PlayerTimeAndChapter(scrub_frac: Signal<Option<f64>>, is_live: bool, ui_lang: String) -> Element {
+    let player = use_context::<PlayerState>();
+    let cur = (player.current_time)();
+    let dur = (player.duration)();
+    let display_cur = scrub_frac()
+        .filter(|_| dur > 0.0)
+        .map(|f| f * dur)
+        .unwrap_or(cur);
+    let time_label_text = if is_live && dur <= 0.0 {
+        tr(&ui_lang, "Live").to_string()
+    } else {
+        format!(
+            "{} / {}",
+            format_duration(display_cur.max(0.0) as u64),
+            format_duration(dur.max(0.0) as u64)
+        )
+    };
+    let current_chapter = {
+        let active_guard = player.active.read();
+        let active_watch = active_guard.as_ref().and_then(|a| a.watch.as_ref());
+        active_chapter_title(active_watch, display_cur).map(str::to_string)
+    };
+
+    rsx! {
+        span { class: "time-label",
+            "{time_label_text}"
+            if let Some(ch_title) = current_chapter {
+                span { class: "chapter-pill", style: "margin-left: 8px; opacity: 0.85;", title: "{ch_title}", "· {ch_title}" }
+            }
+        }
+    }
+}
+
+#[component]
+fn ShortsProgressOverlay() -> Element {
+    let player = use_context::<PlayerState>();
+    let cur = (player.current_time)();
+    let dur = (player.duration)();
+    let pct = if dur > 0.0 {
+        ((cur / dur) * 100.0).clamp(0.0, 100.0)
+    } else {
+        0.0
+    };
+    rsx! {
+        div {
+            id: "yt-shorts-progress",
+            class: "shorts-progress-bar",
+            onclick: move |e: MouseEvent| {
+                e.stop_propagation();
+                let d = *player.duration.peek();
+                if d <= 0.0 {
+                    return;
+                }
+                let client_x = e.client_coordinates().x;
+                let _ = document::eval(&format!(
+                    "const el = document.getElementById('yt-shorts-progress'); if (el) {{ const r = el.getBoundingClientRect(); if (r.width > 1) {{ const f = Math.max(0, Math.min(1, ({client_x} - r.left) / r.width)); window.__ytSeek && window.__ytSeek(f * {d}); }} }}"
+                ));
+            },
+            div { class: "shorts-progress-fill", style: "width: {pct:.2}%;" }
+        }
+    }
+}
+
+#[component]
+fn MiniProgressOverlay() -> Element {
+    let player = use_context::<PlayerState>();
+    let cur = (player.current_time)();
+    let dur = (player.duration)();
+    let pct = if dur > 0.0 {
+        ((cur / dur) * 100.0).clamp(0.0, 100.0)
+    } else {
+        0.0
+    };
+    rsx! {
+        div {
+            id: "yt-mini-progress",
+            class: "mini-progress-bar",
+            onclick: move |e: MouseEvent| {
+                let d = *player.duration.peek();
+                if d <= 0.0 {
+                    return;
+                }
+                let client_x = e.client_coordinates().x;
+                let _ = document::eval(&format!(
+                    "const el = document.getElementById('yt-mini-progress'); if (el) {{ const r = el.getBoundingClientRect(); if (r.width > 1) {{ const f = Math.max(0, Math.min(1, ({client_x} - r.left) / r.width)); window.__ytSeek && window.__ytSeek(f * {d}); }} }}"
+                ));
+            },
+            div { class: "mini-progress-fill", style: "width: {pct:.2}%;" }
+        }
+    }
+}
+
+#[component]
+fn MiniTimeLabel(is_live: bool, ui_lang: String, scrub_frac: Signal<Option<f64>>) -> Element {
+    let player = use_context::<PlayerState>();
+    let cur = (player.current_time)();
+    let dur = (player.duration)();
+    let display_cur = scrub_frac()
+        .filter(|_| dur > 0.0)
+        .map(|f| f * dur)
+        .unwrap_or(cur);
+    let time_label_text = if is_live && dur <= 0.0 {
+        tr(&ui_lang, "Live").to_string()
+    } else {
+        format!(
+            "{} / {}",
+            format_duration(display_cur.max(0.0) as u64),
+            format_duration(dur.max(0.0) as u64)
+        )
+    };
+    rsx! {
+        span { class: "mini-time mini-desktop-only", "{time_label_text}" }
+    }
+}
+
+#[component]
+fn ManualSponsorSkipButton(
+    is_offline: bool,
+    sponsorblock_enabled: bool,
+    sb_server: String,
+    sb_user_id: String,
+    sb_vote_seq: Signal<u64>,
+    sb_vote_status: Signal<Option<(u64, String, String)>>,
+    ui_lang: String,
+) -> Element {
+    if !sponsorblock_enabled || is_offline {
+        return rsx! {};
+    }
+    let ctx = use_context::<AppContext>();
+    let nav = use_context::<NavState>();
+    let mut player = use_context::<PlayerState>();
+    let cur = (player.current_time)();
+    let manual_sb_seg = {
+        let settings_guard = nav.settings.read();
+        let active_guard = player.active.read();
+        active_guard.as_ref().and_then(|a| {
+            a.segments.iter().find_map(|seg| {
+                let act = settings_guard
+                    .sb_actions
+                    .get(&seg.category)
+                    .map(String::as_str)
+                    .unwrap_or("show");
+                if act == "show" && cur >= seg.start && cur < seg.end - 0.15 {
+                    Some((
+                        seg.uuid.clone(),
+                        sponsor_category_name(&seg.category),
+                        seg.end,
+                    ))
+                } else {
+                    None
+                }
+            })
+        })
+    };
+    let Some((sb_uuid, cat_name, seg_end)) = manual_sb_seg else {
+        return rsx! {};
+    };
+    rsx! {
+        div {
+            class: "sb-manual-skip",
+            style: "display: inline-flex; align-items: center; gap: 8px;",
+            onclick: move |e: MouseEvent| e.stop_propagation(),
+            button {
+                class: "sb-skip-btn",
+                r#type: "button",
+                onclick: move |_| player.request_seek(seg_end),
+                {format!("{} {cat_name}", tr(&ui_lang, "Skip"))}
+            }
+            if !sb_uuid.is_empty() {
+                div { class: "sb-vote-row",
+                    button {
+                        class: "ctrl-btn",
+                        style: "min-width: 22px; height: 22px; padding: 0;",
+                        r#type: "button",
+                        title: tr(&ui_lang, "Upvote"),
+                        onclick: {
+                            let srv = ctx.services.clone();
+                            let srv_url = sb_server.clone();
+                            let uid = sb_user_id.clone();
+                            let u = sb_uuid.clone();
+                            let lang = ui_lang.clone();
+                            move |_| {
+                                trigger_sb_vote(
+                                    srv.clone(),
+                                    srv_url.clone(),
+                                    u.clone(),
+                                    uid.clone(),
+                                    true,
+                                    sb_vote_seq,
+                                    sb_vote_status,
+                                    lang.clone(),
+                                );
+                            }
+                        },
+                        IconThumbUp { size: 13 }
+                    }
+                    button {
+                        class: "ctrl-btn",
+                        style: "min-width: 22px; height: 22px; padding: 0;",
+                        r#type: "button",
+                        title: tr(&ui_lang, "Downvote"),
+                        onclick: {
+                            let srv = ctx.services.clone();
+                            let srv_url = sb_server.clone();
+                            let uid = sb_user_id.clone();
+                            let u = sb_uuid.clone();
+                            let lang = ui_lang.clone();
+                            move |_| {
+                                trigger_sb_vote(
+                                    srv.clone(),
+                                    srv_url.clone(),
+                                    u.clone(),
+                                    uid.clone(),
+                                    false,
+                                    sb_vote_seq,
+                                    sb_vote_status,
+                                    lang.clone(),
+                                );
+                            }
+                        },
+                        IconThumbDown { size: 13 }
+                    }
+                    if let Some((_, ref vote_u, ref msg)) = sb_vote_status()
+                        && vote_u == &sb_uuid
+                    {
+                        span { style: "font-size: 11px; opacity: 0.9;", "{msg}" }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[component]
+fn PlayerStatsOverlay(
+    active_vid_id: String,
+    buffered_secs: Signal<f64>,
+    playback_stats: Signal<Option<(String, String, String)>>,
+    selected_speed: Signal<f64>,
+    volume: Signal<f64>,
+    is_muted: bool,
+    ui_lang: String,
+) -> Element {
+    let mut player = use_context::<PlayerState>();
+    let cur = (player.current_time)();
+    let buf_s = buffered_secs();
+    let (mode_str, res_str, codec_str) = playback_stats().unwrap_or_else(|| {
+        ("Unknown".into(), "Unknown".into(), "Unknown".into())
+    });
+    let buf_ahead = (buf_s - cur).max(0.0);
+    let spd = selected_speed();
+    let vol_now = if is_muted { 0.0 } else { volume() };
+    rsx! {
+        div {
+            class: "stats-overlay",
+            onclick: move |e: MouseEvent| e.stop_propagation(),
+            div { style: "display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 6px; font-weight: 700;",
+                span { {tr(&ui_lang, "Stats for nerds")} }
+                button {
+                    class: "ctrl-btn",
+                    style: "min-width: 22px; height: 22px; padding: 0;",
+                    r#type: "button",
+                    title: tr(&ui_lang, "Close"),
+                    onclick: move |_| player.show_stats.set(false),
+                    IconClose { size: 14 }
+                }
+            }
+            div { {format!("{}: {active_vid_id}", tr(&ui_lang, "Video ID"))} }
+            div { {format!("{}: {mode_str}", tr(&ui_lang, "Stream"))} }
+            div { {format!("{}: {res_str}", tr(&ui_lang, "Resolution"))} }
+            div { {format!("{}: {codec_str}", tr(&ui_lang, "Codecs"))} }
+            div { {format!("{}: {spd}x · {}: {vol_now:.0}%", tr(&ui_lang, "Speed"), tr(&ui_lang, "Volume"))} }
+            div { {format!("{}: {buf_ahead:.1}s", tr(&ui_lang, "Buffer Health"))} }
+        }
+    }
+}
+
+#[component]
+fn ShortcutsModal(ui_lang: String) -> Element {
+    let mut player = use_context::<PlayerState>();
+    let mut mounted = use_signal(|| *player.show_shortcuts.peek());
+    let mut close_seq = use_signal(|| 0u64);
+
+    use_effect(move || {
+        let open = (player.show_shortcuts)();
+        let next_seq = *close_seq.peek() + 1;
+        close_seq.set(next_seq);
+        if open {
+            mounted.set(true);
+        } else if *mounted.peek() {
+            spawn(async move {
+                tokio::time::sleep(Duration::from_millis(165)).await;
+                if *close_seq.peek() == next_seq && !*player.show_shortcuts.peek() {
+                    mounted.set(false);
+                }
+            });
+        }
+    });
+
+    let open = (player.show_shortcuts)();
+    if !mounted() && !open {
+        return rsx! {};
+    }
+    let closing = !open;
+    rsx! {
+        div {
+            class: if closing { "modal-backdrop is-closing" } else { "modal-backdrop" },
+            onclick: move |_| {
+                if !closing {
+                    player.show_shortcuts.set(false);
+                }
+            },
+            div {
+                class: "modal-dialog",
+                onclick: move |e: MouseEvent| e.stop_propagation(),
+                div { class: "modal-header",
+                    h3 { {tr(&ui_lang, "Keyboard shortcuts")} }
+                    button {
+                        class: "icon-btn",
+                        r#type: "button",
+                        title: tr(&ui_lang, "Close"),
+                        onclick: move |_| {
+                            if !closing {
+                                player.show_shortcuts.set(false);
+                            }
+                        },
+                        IconClose { size: 18 }
+                    }
+                }
+                div { class: "shortcuts-grid",
+                    div { style: "display: flex; justify-content: space-between; gap: 8px;", span { {format!("{} / {}", tr(&ui_lang, "Play"), tr(&ui_lang, "Pause"))} } strong { "Space / K" } }
+                    div { style: "display: flex; justify-content: space-between; gap: 8px;", span { {tr(&ui_lang, "Seek -10s / +10s")} } strong { "J / L" } }
+                    div { style: "display: flex; justify-content: space-between; gap: 8px;", span { {tr(&ui_lang, "Seek -5s / +5s")} } strong { "Left / Right" } }
+                    div { style: "display: flex; justify-content: space-between; gap: 8px;", span { {tr(&ui_lang, "Volume Up / Down")} } strong { "Up / Down" } }
+                    div { style: "display: flex; justify-content: space-between; gap: 8px;", span { {tr(&ui_lang, "Mute")} } strong { "M" } }
+                    div { style: "display: flex; justify-content: space-between; gap: 8px;", span { {tr(&ui_lang, "Fullscreen (f)")} } strong { "F / F11" } }
+                    div { style: "display: flex; justify-content: space-between; gap: 8px;", span { {tr(&ui_lang, "Theater mode (t)")} } strong { "T" } }
+                    div { style: "display: flex; justify-content: space-between; gap: 8px;", span { {tr(&ui_lang, "Miniplayer (i)")} } strong { "I" } }
+                    div { style: "display: flex; justify-content: space-between; gap: 8px;", span { {tr(&ui_lang, "Captions")} } strong { "C" } }
+                    div { style: "display: flex; justify-content: space-between; gap: 8px;", span { {tr(&ui_lang, "Frame step")} } strong { ", / ." } }
+                    div { style: "display: flex; justify-content: space-between; gap: 8px;", span { {tr(&ui_lang, "Slower / Faster speed")} } strong { "< / >" } }
+                    div { style: "display: flex; justify-content: space-between; gap: 8px;", span { "0%..90%" } strong { "0..9" } }
+                    div { style: "display: flex; justify-content: space-between; gap: 8px;", span { {tr(&ui_lang, "Previous / Next track")} } strong { "Shift+P / N" } }
+                    div { style: "display: flex; justify-content: space-between; gap: 8px;", span { {tr(&ui_lang, "Search")} } strong { "/" } }
+                    div { style: "display: flex; justify-content: space-between; gap: 8px;", span { {tr(&ui_lang, "Keyboard shortcuts")} } strong { "?" } }
+                    div { style: "display: flex; justify-content: space-between; gap: 8px;", span { {tr(&ui_lang, "Close")} } strong { "Esc" } }
                 }
             }
         }

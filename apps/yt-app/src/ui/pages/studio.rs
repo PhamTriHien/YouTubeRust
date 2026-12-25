@@ -518,7 +518,6 @@ impl PartialEq for EditModalState {
 impl EditModalState {
     fn close(&mut self, staged_tracker: &StagedFilesTracker) {
         self.open.set(false);
-        self.video_id.set(None);
         self.err.set(None);
         self.picking_thumb.set(false);
         self.thumb_picked.set(None);
@@ -685,11 +684,39 @@ pub fn StudioPage(initial_tab: String) -> Element {
         picking_thumb: use_signal(|| false),
     };
 
+    let mut edit_modal_mounted = use_signal(|| *(edit_modal.open.peek()));
+    let mut edit_modal_close_seq = use_signal(|| 0u64);
+    {
+        let alive_em = Arc::clone(&alive);
+        let mut m_em = edit_modal;
+        use_effect(move || {
+            let open = (m_em.open)();
+            let next_seq = *edit_modal_close_seq.peek() + 1;
+            edit_modal_close_seq.set(next_seq);
+            if open {
+                edit_modal_mounted.set(true);
+            } else if *edit_modal_mounted.peek() {
+                let alive_flag = Arc::clone(&alive_em);
+                spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(165)).await;
+                    if alive_flag.load(Ordering::SeqCst)
+                        && *edit_modal_close_seq.peek() == next_seq
+                        && !*m_em.open.peek()
+                    {
+                        edit_modal_mounted.set(false);
+                        m_em.video_id.set(None);
+                    }
+                });
+            }
+        });
+    }
+
     {
         let uploads_poll = Arc::clone(&ctx.uploads);
         let alive_poll = Arc::clone(&alive);
         use_hook(move || {
             spawn(async move {
+                let mut rx = uploads_poll.subscribe();
                 loop {
                     if !alive_poll.load(Ordering::SeqCst) {
                         break;
@@ -702,7 +729,9 @@ pub fn StudioPage(initial_tab: String) -> Element {
                     if *auth.active_uploads.peek() != cnt {
                         auth.active_uploads.set(cnt);
                     }
-                    tokio::time::sleep(Duration::from_millis(700)).await;
+                    if rx.changed().await.is_err() {
+                        break;
+                    }
                 }
             });
         });
@@ -924,9 +953,10 @@ pub fn StudioPage(initial_tab: String) -> Element {
             }
         }
 
-        if (edit_modal.open)() {
+        if edit_modal_mounted() || (edit_modal.open)() {
             EditVideoModal {
                 modal: edit_modal,
+                closing: !(edit_modal.open)(),
                 categories,
                 videos,
                 studio_banner,
@@ -1467,6 +1497,7 @@ fn UploadTab(
                     div { class: "studio-checkbox-row",
                         label {
                             input {
+                                class: "toggle-switch",
                                 r#type: "checkbox",
                                 checked: made_for_kids(),
                                 onchange: move |e| made_for_kids.set(e.checked()),
@@ -2273,6 +2304,7 @@ fn VideosTab(
 #[component]
 fn EditVideoModal(
     mut modal: EditModalState,
+    closing: bool,
     categories: Signal<Vec<StudioVideoCategory>>,
     mut videos: Signal<Vec<StudioVideoItem>>,
     mut studio_banner: Signal<Option<(bool, String)>>,
@@ -2299,12 +2331,12 @@ fn EditVideoModal(
 
     rsx! {
         div {
-            class: "modal-backdrop",
+            class: if closing { "modal-backdrop is-closing" } else { "modal-backdrop" },
             onclick: {
                 let mut m = modal;
                 let tracker = staged_tracker.clone();
                 move |_| {
-                    if !*m.saving.peek() {
+                    if !closing && !*m.saving.peek() {
                         m.close(&tracker);
                     }
                 }
@@ -2545,6 +2577,7 @@ fn EditVideoModal(
                         div { class: "studio-checkbox-row",
                             label {
                                 input {
+                                    class: "toggle-switch",
                                     r#type: "checkbox",
                                     disabled: is_saving,
                                     checked: (modal.made_for_kids)(),
@@ -2555,6 +2588,7 @@ fn EditVideoModal(
                             if (modal.backend)() == StudioBackend::StudioWeb {
                                 label {
                                     input {
+                                        class: "toggle-switch",
                                         r#type: "checkbox",
                                         disabled: is_saving,
                                         checked: (modal.allow_comments)(),

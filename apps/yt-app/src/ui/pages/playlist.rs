@@ -250,7 +250,7 @@ pub fn PlaylistPage(playlist_id: String) -> Element {
 
     let settings_snap = nav.settings.read().clone();
     let ui_lang = settings_snap.ui_language.clone();
-    let list = videos.read().clone();
+    let list = std::rc::Rc::new(videos.read().clone());
     let signed_in = *auth.signed_in.read();
     let has_web = *auth.has_web.read();
     let wl_locked = clean_pid == "WL" && !has_web;
@@ -321,7 +321,7 @@ pub fn PlaylistPage(playlist_id: String) -> Element {
         };
     }
     if loading() {
-        return rsx! { div { class: "status-box", {crate::i18n::tr(&ui_lang, "Loading...")} } };
+        return rsx! { crate::ui::cards::VideoSkeletonGrid { count: 8 } };
     }
 
     let cur_title = title();
@@ -463,10 +463,10 @@ pub fn PlaylistPage(playlist_id: String) -> Element {
                         class: "btn btn-primary",
                         onclick: {
                             let first_id = first.id.clone();
-                            let list_all = list.clone();
+                            let list_all = std::rc::Rc::clone(&list);
                             let pl_arg = Some(clean_pid.clone());
                             move |_| {
-                                player.set_queue_and_play(list_all.clone(), 0, pl_arg.clone());
+                                player.set_queue_and_play((*list_all).clone(), 0, pl_arg.clone());
                                 nav.navigate(Route::watch(first_id.clone(), pl_arg.clone()));
                             }
                         },
@@ -476,11 +476,11 @@ pub fn PlaylistPage(playlist_id: String) -> Element {
                     button {
                         class: "btn",
                         onclick: {
-                            let list_all = list.clone();
+                            let list_all = std::rc::Rc::clone(&list);
                             let pl_arg = Some(clean_pid.clone());
                             move |_| {
                                 if let Some(first_vid) =
-                                    player.start_shuffled_queue(list_all.clone(), pl_arg.clone())
+                                    player.start_shuffled_queue((*list_all).clone(), pl_arg.clone())
                                 {
                                     nav.navigate(Route::watch(first_vid.id, pl_arg.clone()));
                                 }
@@ -492,7 +492,7 @@ pub fn PlaylistPage(playlist_id: String) -> Element {
                     button {
                         class: "btn",
                         onclick: {
-                            let list_all = list.clone();
+                            let list_all = std::rc::Rc::clone(&list);
                             let added_lbl = crate::i18n::tr(&ui_lang, "Added to queue").to_string();
                             move |_| {
                                 let count = list_all.len();
@@ -704,14 +704,14 @@ pub fn PlaylistPage(playlist_id: String) -> Element {
                         let vid_id = v.id.clone();
                         let set_vid = v.set_video_id.clone();
                         let pl_arg = Some(clean_pid.clone());
-                        let list_for_click = list.clone();
+                        let list_for_click = std::rc::Rc::clone(&list);
                         let list_len = list.len();
                         rsx! {
                             div { key: "{vid_id}-{vidx}",
                                 VideoCard {
                                     video: v,
                                     on_open: move |vid: VideoItem| {
-                                        player.set_queue_and_play(list_for_click.clone(), vidx, pl_arg.clone());
+                                        player.set_queue_and_play((*list_for_click).clone(), vidx, pl_arg.clone());
                                         nav.navigate(Route::watch(vid.id, pl_arg.clone()));
                                     },
                                     on_channel: move |cid: String| nav.navigate(Route::Channel { channel_id: cid }),

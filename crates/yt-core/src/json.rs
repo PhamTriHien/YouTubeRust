@@ -175,11 +175,80 @@ pub const AD_MARKERS: &[&str] = &[
     "adInfoRenderer",
 ];
 
+pub fn is_ad_renderer(key: &str) -> bool {
+    matches!(
+        key,
+        "adSlotRenderer"
+            | "inFeedAdLayoutRenderer"
+            | "adSlotAndLayoutMetadata"
+            | "promotedVideoRenderer"
+            | "compactPromotedVideoRenderer"
+            | "promotedSparklesWebRenderer"
+            | "promotedSparklesTextSearchRenderer"
+            | "promotedSparklesTextCtRenderer"
+            | "searchPyvRenderer"
+            | "bannerPromoRenderer"
+            | "statementBannerRenderer"
+            | "mealbarPromoRenderer"
+            | "compactPromotedItemRenderer"
+            | "backgroundPromoRenderer"
+            | "defaultPromoPanelRenderer"
+            | "upsellDialogRenderer"
+            | "feedNudgeRenderer"
+            | "guideSigninPromoRenderer"
+            | "adsEngagementPanelContentRenderer"
+            | "brandVideoShelfRenderer"
+            | "brandVideoSingletonRenderer"
+            | "videoMastheadAdV3Renderer"
+            | "mastheadAdV4Renderer"
+            | "primetimePromoRenderer"
+            | "playerLegacyDesktopWatchAdsRenderer"
+            | "playerLegacyDesktopYpcOfferRenderer"
+            | "playerLegacyDesktopYpcTrailerRenderer"
+            | "ypcTrailerRenderer"
+            | "offerModuleRenderer"
+            | "inlineSurveyRenderer"
+            | "checkboxSurveyRenderer"
+            | "singleOptionSurveyRenderer"
+            | "merchandiseShelfRenderer"
+            | "productListRenderer"
+            | "ticketShelfRenderer"
+            | "adBreakServiceRenderer"
+            | "displayAdRenderer"
+            | "actionCompanionAdRenderer"
+            | "feedAdMetadataViewModel"
+            | "miniGameCardViewModel"
+            | "genAiFeedbackFormViewModel"
+            | "singleActionEmergencySupportRenderer"
+            | "fullWidthPortraitAdLayoutRenderer"
+            | "clarificationRenderer"
+            | "emergencyOneboxRenderer"
+            | "infoPanelContainerRenderer"
+            | "infoPanelContentRenderer"
+    )
+}
+
+pub fn is_ad_marker(key: &str) -> bool {
+    matches!(
+        key,
+        "adSlotLoggingData"
+            | "adLayoutLoggingData"
+            | "adClientParams"
+            | "adVideoId"
+            | "promotedVideoRenderer"
+            | "promoConfig"
+            | "promoId"
+            | "ypcGetOffersEndpoint"
+            | "ypcGetCartEndpoint"
+            | "adInfoRenderer"
+    )
+}
+
 pub fn is_ad(v: &Value) -> bool {
     match v {
         Value::Object(m) => m.iter().any(|(k, c)| {
-            AD_MARKERS.contains(&k.as_str())
-                || AD_RENDERERS.contains(&k.as_str())
+            is_ad_marker(k)
+                || is_ad_renderer(k)
                 || ((k == "style" || k == "badgeStyle")
                     && matches!(
                         c.as_str(),
@@ -443,5 +512,17 @@ mod tests {
         assert_eq!(format_duration(3723), "1:02:03");
         assert_eq!(parse_count("1.2M views"), Some(1_200_000));
         assert_eq!(compact_number(12_500), "12.5K");
+    }
+
+    #[test]
+    fn ad_matchers_cover_constants() {
+        for key in AD_RENDERERS {
+            assert!(is_ad_renderer(key), "missing renderer {key}");
+        }
+        for key in AD_MARKERS {
+            assert!(is_ad_marker(key), "missing marker {key}");
+        }
+        assert!(!is_ad_renderer("videoRenderer"));
+        assert!(!is_ad_marker("videoId"));
     }
 }

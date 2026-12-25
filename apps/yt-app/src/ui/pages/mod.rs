@@ -77,12 +77,12 @@ pub fn RouteView() -> Element {
             rsx! { subscriptions::SubscriptionsPage {} },
         ),
         Route::Library { tab } => (
-            format!("lib-{tab}"),
+            "library".to_string(),
             rsx! { library::LibraryPage { initial_tab: tab } },
         ),
         Route::Downloads => ("downloads".to_string(), rsx! { downloads::DownloadsPage {} }),
         Route::Studio { tab } => (
-            format!("studio-{tab}"),
+            "studio".to_string(),
             rsx! { studio::StudioPage { initial_tab: tab } },
         ),
         Route::Settings => ("settings".to_string(), rsx! { settings::SettingsPage {} }),
@@ -729,6 +729,7 @@ fn render_comment_body(
                             src: "{url}",
                             alt: "{code}",
                             title: "{code}",
+                            decoding: "async",
                         }
                     },
                 }
@@ -1285,6 +1286,7 @@ pub(super) fn CommentsSection(
                             class: "avatar-sm",
                             src: "{av}",
                             loading: "lazy",
+                            decoding: "async",
                         }
                     }
                     div { style: "flex: 1; min-width: 0;",
@@ -1377,6 +1379,7 @@ pub(super) fn CommentsSection(
                                     class: "avatar-sm",
                                     src: "{av}",
                                     loading: "lazy",
+                                    decoding: "async",
                                     style: if author_cid.is_some() { "cursor: pointer;" } else { "" },
                                     onclick: {
                                         let ch = author_cid.clone();
@@ -1511,6 +1514,7 @@ pub(super) fn CommentsSection(
                                         class: "comment-inline-img",
                                         src: "{img_url}",
                                         loading: "lazy",
+                                        decoding: "async",
                                     }
                                 }
 
@@ -1883,6 +1887,7 @@ pub(super) fn CommentsSection(
                                                                     class: "avatar-xs",
                                                                     src: "{av}",
                                                                     loading: "lazy",
+                                                                    decoding: "async",
                                                                     style: if rep_author_cid.is_some() { "cursor: pointer; flex-shrink: 0;" } else { "flex-shrink: 0;" },
                                                                     onclick: {
                                                                         let ch = rep_author_cid.clone();
@@ -1986,6 +1991,7 @@ pub(super) fn CommentsSection(
                                                                         class: "comment-inline-img",
                                                                         src: "{img_url}",
                                                                         loading: "lazy",
+                                                                        decoding: "async",
                                                                     }
                                                                 }
                                                                 div { class: "card-sub", style: "margin-top: 4px; align-items: center; gap: 6px;",

@@ -81,12 +81,18 @@ impl AppContext {
     }
 
     pub fn reset_network_state(&self, system_proxy_override: Option<Option<String>>) {
-        if let Some(sp) = system_proxy_override
-            && let Err(err) = self.yt.set_system_proxy(sp)
-        {
-            tracing::warn!(error = %err, "failed to apply system proxy");
+        let mut rebuilt = false;
+        if let Some(sp) = system_proxy_override {
+            match self.yt.set_system_proxy(sp) {
+                Ok(changed) => rebuilt = changed,
+                Err(err) => {
+                    tracing::warn!(error = %err, "failed to apply system proxy");
+                }
+            }
         }
-        if let Err(err) = self.yt.reset_network_state() {
+        if !rebuilt
+            && let Err(err) = self.yt.reset_network_state()
+        {
             tracing::warn!(error = %err, "failed to reset network state");
         }
         self.sync_http_clients();
@@ -934,6 +940,55 @@ impl PlayerState {
             self.shuffle_order.set(Vec::new());
             self.shuffle_pos.set(0);
         }
+    }
+
+    pub fn has_next_candidate(&self, allow_related: bool, hide_shorts: bool) -> bool {
+        let q = self.queue.read();
+        let cur = *self.queue_index.peek();
+        let rep = *self.repeat_mode.peek();
+        let shuf = *self.shuffle.peek();
+
+        if !q.is_empty() {
+            if shuf && q.len() > 1 {
+                let order = self.shuffle_order.read();
+                let pos = *self.shuffle_pos.peek();
+                if order.len() == q.len() {
+                    if pos + 1 < order.len() || (rep == 1 && !order.is_empty()) {
+                        return true;
+                    }
+                } else if (0..q.len()).any(|i| i != cur) {
+                    return true;
+                }
+            } else if (*self.queue_detached.peek() && !shuf && cur < q.len())
+                || cur + 1 < q.len()
+                || rep == 1
+            {
+                return true;
+            }
+        }
+        drop(q);
+
+        if *self.is_offline_session.peek() {
+            return false;
+        }
+
+        if allow_related
+            && let Some(active) = self.active.read().as_ref()
+            && let Some(watch) = &active.watch
+        {
+            if let Some(pl) = &watch.playlist
+                && let Some(pos) = pl.items.iter().position(|v| v.id == active.video.id)
+                && pl.items.get(pos + 1).is_some()
+            {
+                return true;
+            }
+            if watch.related.iter().any(|it| {
+                matches!(it, yt_core::Item::Video(v) if v.id != active.video.id && !(hide_shorts && v.is_short))
+            }) {
+                return true;
+            }
+        }
+        false
     }
 
     pub fn next_candidate(&self, autoplay_related: bool, hide_shorts: bool) -> Option<(usize, VideoItem, Option<String>)> {

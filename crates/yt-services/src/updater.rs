@@ -502,7 +502,8 @@ where
     }
 
     let total_bytes = resp.content_length().or(release.asset_size);
-    let mut file = tokio::fs::File::create(part_path).await?;
+    let file = tokio::fs::File::create(part_path).await?;
+    let mut writer = tokio::io::BufWriter::with_capacity(256 * 1024, file);
     let mut hasher = Sha256::new();
     let mut downloaded_bytes: u64 = 0;
     let mut last_reported_bytes: u64 = 0;
@@ -517,7 +518,7 @@ where
     while let Some(chunk_res) = stream.next().await {
         let chunk = chunk_res?;
         hasher.update(&chunk);
-        file.write_all(&chunk).await?;
+        writer.write_all(&chunk).await?;
         downloaded_bytes += chunk.len() as u64;
 
         if downloaded_bytes - last_reported_bytes >= PROGRESS_NOTIFY_INTERVAL_BYTES {
@@ -538,8 +539,8 @@ where
         });
     }
 
-    file.flush().await?;
-    drop(file);
+    writer.flush().await?;
+    drop(writer);
 
     on_progress(UpdateProgress {
         stage: UpdateStage::Verifying,

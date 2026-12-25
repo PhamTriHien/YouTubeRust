@@ -52,6 +52,21 @@ class RustWebViewClient(context: Context): WebViewClient() {
         return if (withAssetLoader()) {
             assetLoader.shouldInterceptRequest(request.url)
         } else {
+            if (!request.isForMainFrame) {
+                val host = request.url?.host?.lowercase(java.util.Locale.ROOT)
+                if (host != null &&
+                    host != "dioxus.localhost" &&
+                    host != "wry.localhost" &&
+                    (host == "127.0.0.1" ||
+                        host == "localhost" ||
+                        host.endsWith(".ytimg.com") ||
+                        host.endsWith(".ggpht.com") ||
+                        host.endsWith(".googleusercontent.com") ||
+                        host.endsWith(".googlevideo.com"))
+                ) {
+                    return null
+                }
+            }
             val rustWebview = view as RustWebView
             val response = handleRequest(rustWebview.id, request, rustWebview.isDocumentStartScriptEnabled)
             if (request.isForMainFrame) {

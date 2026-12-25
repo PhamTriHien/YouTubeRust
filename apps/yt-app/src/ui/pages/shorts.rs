@@ -186,6 +186,9 @@ pub fn ShortsPage(initial_id: Option<String>) -> Element {
     let mut feed_error = use_signal(|| None::<String>);
 
     let mut show_comments = use_signal(|| false);
+    let mut comments_mounted = use_signal(|| false);
+    let mut comments_close_seq = use_signal(|| 0u64);
+    let mut prefetched_next_id = use_signal(|| None::<String>);
     let mut subscribed = use_signal(|| false);
     let mut rating = use_signal(|| 0i8);
     let mut base_rating = use_signal(|| 0i8);
@@ -260,6 +263,27 @@ pub fn ShortsPage(initial_id: Option<String>) -> Element {
             if *show_comments.peek() {
                 show_comments.set(false);
             }
+        }
+    });
+
+    let alive_cmts = Arc::clone(&alive);
+    use_effect(move || {
+        let open = show_comments();
+        let next_seq = *comments_close_seq.peek() + 1;
+        comments_close_seq.set(next_seq);
+        if open {
+            comments_mounted.set(true);
+        } else if *comments_mounted.peek() {
+            let alive_flag = Arc::clone(&alive_cmts);
+            spawn(async move {
+                tokio::time::sleep(Duration::from_millis(175)).await;
+                if alive_flag.load(Ordering::SeqCst)
+                    && *comments_close_seq.peek() == next_seq
+                    && !*show_comments.peek()
+                {
+                    comments_mounted.set(false);
+                }
+            });
         }
     });
 
@@ -379,12 +403,13 @@ pub fn ShortsPage(initial_id: Option<String>) -> Element {
         });
     });
 
-    // Sync selected Short with PlayerState and prefetch next batch when near end.
     let ctx_play = ctx.clone();
+    let alive_pre = Arc::clone(&alive);
     use_effect(move || {
         let cur_idx = *idx.read();
         let cur_list = list.read();
         let cur_short = cur_list.get(cur_idx).cloned();
+        let next_short_id = cur_list.get(cur_idx + 1).map(|v| v.id.clone());
         let list_len = cur_list.len();
         drop(cur_list);
 
@@ -393,10 +418,35 @@ pub fn ShortsPage(initial_id: Option<String>) -> Element {
         player.force_mini.set(false);
 
         if let Some(short_item) = cur_short {
+            let cur_short_id = short_item.id.clone();
             let active_id = player.active.peek().as_ref().map(|a| a.video.id.clone());
-            if active_id.as_deref() != Some(short_item.id.as_str()) {
+            if active_id.as_deref() != Some(cur_short_id.as_str()) {
                 subscribed.set(false);
                 player.open_short(short_item);
+            }
+
+            if let Some(next_id) = next_short_id
+                && !next_id.is_empty()
+                && prefetched_next_id.peek().as_deref() != Some(next_id.as_str())
+            {
+                let yt_pre = ctx_play.yt.clone();
+                let alive_flag = Arc::clone(&alive_pre);
+                spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                    if !alive_flag.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    if list.peek().get(*idx.peek()).map(|v| v.id.as_str())
+                        != Some(cur_short_id.as_str())
+                    {
+                        return;
+                    }
+                    if prefetched_next_id.peek().as_deref() == Some(next_id.as_str()) {
+                        return;
+                    }
+                    prefetched_next_id.set(Some(next_id.clone()));
+                    let _ = yt_pre.get_streams(&next_id).await;
+                });
             }
 
             if cur_idx + 3 >= list_len && !*loading_more.peek() {
@@ -500,14 +550,7 @@ pub fn ShortsPage(initial_id: Option<String>) -> Element {
             rating.set(0);
             base_rating.set(0);
         }
-        if !active.loading {
-            let spd = *player.playback_rate.peek();
-            if (spd - 1.0).abs() > 0.01 {
-                let _ = document::eval(&format!(
-                    "if (window.__ytSetSpeed) {{ window.__ytSetSpeed({spd}); }} else {{ const v = document.getElementById('yt-shorts-video') || document.getElementById('yt-video'); if (v) v.playbackRate = {spd}; }}"
-                ));
-            }
-        }
+
         if !active.loading && active.watch.is_none() && watch_wait_done.peek().as_deref() != Some(short_id.as_str()) {
             let sid = short_id.clone();
             spawn(async move {
@@ -916,9 +959,6 @@ pub fn ShortsPage(initial_id: Option<String>) -> Element {
                                 if *player.muted.peek() != muted_js {
                                     player.muted.set(muted_js);
                                 }
-                                let _ = document::eval(&format!(
-                                    "if (window.__ytSetVol) {{ window.__ytSetVol({vol_f}, {muted_js}); }} else {{ const v = document.getElementById('yt-shorts-video') || document.getElementById('yt-video'); if (v) {{ v.volume = {vol_f}; v.muted = {muted_js}; }} }}"
-                                ));
                             }
                         },
                         onchange: {
@@ -951,9 +991,6 @@ pub fn ShortsPage(initial_id: Option<String>) -> Element {
                             1.0
                         };
                         player.playback_rate.set(next);
-                        let _ = document::eval(&format!(
-                            "if (window.__ytSetSpeed) {{ window.__ytSetSpeed({next}); }} else {{ const v = document.getElementById('yt-shorts-video') || document.getElementById('yt-video'); if (v) v.playbackRate = {next}; }}"
-                        ));
                     },
                     div {
                         class: if (cur_speed - 1.0).abs() > 0.01 {
@@ -1033,8 +1070,13 @@ pub fn ShortsPage(initial_id: Option<String>) -> Element {
                 }
             }
 
-            if show_comments() && !cur_short_id.is_empty() {
-                div { class: "shorts-comments-drawer",
+            if (comments_mounted() || show_comments()) && !cur_short_id.is_empty() {
+                div {
+                    class: if !show_comments() {
+                        "shorts-comments-drawer is-closing"
+                    } else {
+                        "shorts-comments-drawer"
+                    },
                     div { class: "chat-header",
                         span { style: "font-weight: 700;", {tr(&ui_lang, "Comments")} }
                         button {

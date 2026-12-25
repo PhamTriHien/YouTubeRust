@@ -18,16 +18,20 @@ use url::Url;
 use yt_core::{StreamHttpClients, stream_user_agent};
 
 const FIRST_CHUNK: u64 = 512 << 10;
-const CHUNK: u64 = 2 << 20;
-const LOCAL_FILE_CHUNK: usize = 64 * 1024;
-const MAX_REGISTRY_ENTRIES: usize = 20_000;
+const CHUNK: u64 = 4 << 20;
+const LOCAL_FILE_CHUNK: usize = 256 * 1024;
+const MAX_REGISTRY_ENTRIES: usize = 8_000;
 const MAX_LONG_LIVED_REMOTE: usize = 2_000;
-const KEEP_WINDOW: u64 = 10_000;
+const KEEP_WINDOW: u64 = 4_000;
+const HLS_MANIFEST_CACHE_MAX: usize = 32;
+const HLS_MANIFEST_CACHE_TTL: Duration = Duration::from_secs(60);
 const MAX_RETRIES: u64 = 5;
 const RETRY_BASE_MS: u64 = 300;
 const MAX_RETRY_ELAPSED: Duration = Duration::from_secs(10);
 const MAX_STALLS: usize = 5;
 const REQUEST_HEADER_TIMEOUT: Duration = Duration::from_secs(10);
+const KEEP_ALIVE_IDLE_TIMEOUT: Duration = Duration::from_secs(20);
+const MAX_KEEP_ALIVE_REQUESTS: usize = 128;
 const MAX_HEADER_LINES: usize = 128;
 
 #[derive(Debug, thiserror::Error)]
@@ -43,7 +47,7 @@ enum StreamEntry {
         ua: &'static str,
     },
     Pass {
-        url: String,
+        url: Arc<str>,
         ua: &'static str,
     },
     Stream {
@@ -70,8 +74,11 @@ struct Registry {
     long_lived: HashMap<u64, StreamEntry>,
     long_lived_seq: HashMap<u64, u64>,
     hls_by_url: HashMap<String, u64>,
-    pass: HashMap<u64, (String, &'static str, u64)>,
-    pass_by_url: HashMap<String, u64>,
+    hls_manifest_cache: HashMap<u64, (String, String, Instant)>,
+    local_file_by_key: HashMap<(PathBuf, String), u64>,
+    local_dir_by_path: HashMap<PathBuf, u64>,
+    pass: HashMap<u64, (Arc<str>, &'static str, u64)>,
+    pass_by_url: HashMap<Arc<str>, u64>,
 }
 
 impl Registry {
@@ -82,9 +89,38 @@ impl Registry {
             long_lived: HashMap::new(),
             long_lived_seq: HashMap::new(),
             hls_by_url: HashMap::new(),
+            hls_manifest_cache: HashMap::new(),
+            local_file_by_key: HashMap::new(),
+            local_dir_by_path: HashMap::new(),
             pass: HashMap::new(),
             pass_by_url: HashMap::new(),
         }
+    }
+
+    fn set_hls_manifest(&mut self, id: u64, resolved_url: String, text: String) {
+        self.hls_manifest_cache
+            .retain(|_, (_, _, ts)| ts.elapsed() < HLS_MANIFEST_CACHE_TTL);
+        if self.hls_manifest_cache.len() >= HLS_MANIFEST_CACHE_MAX
+            && !self.hls_manifest_cache.contains_key(&id)
+            && let Some(oldest_id) = self
+                .hls_manifest_cache
+                .iter()
+                .min_by_key(|(_, (_, _, ts))| *ts)
+                .map(|(&k, _)| k)
+        {
+            self.hls_manifest_cache.remove(&oldest_id);
+        }
+        self.hls_manifest_cache
+            .insert(id, (resolved_url, text, Instant::now()));
+    }
+
+    fn take_hls_manifest(&mut self, id: u64) -> Option<(Url, String)> {
+        let (resolved, text, ts) = self.hls_manifest_cache.remove(&id)?;
+        if ts.elapsed() >= HLS_MANIFEST_CACHE_TTL {
+            return None;
+        }
+        let parsed = Url::parse(&resolved).ok()?;
+        Some((parsed, text))
     }
 
     fn evict_long_lived_remote_if_needed(&mut self) {
@@ -100,6 +136,7 @@ impl Registry {
         let remove_count = oldest.len() / 2;
         for (id, _) in oldest.into_iter().take(remove_count) {
             self.long_lived_seq.remove(&id);
+            self.hls_manifest_cache.remove(&id);
             if let Some(removed) = self.long_lived.remove(&id)
                 && let StreamEntry::Hls { url, .. } = removed
                 && self.hls_by_url.get(&url).copied() == Some(id)
@@ -109,49 +146,58 @@ impl Registry {
         }
     }
 
+    fn insert_pass(&mut self, url: Arc<str>, ua: &'static str) -> u64 {
+        self.touch_seq = self.touch_seq.wrapping_add(1);
+        if let Some(&existing_id) = self.pass_by_url.get(&url)
+            && let Some(slot) = self.pass.get_mut(&existing_id)
+        {
+            slot.1 = ua;
+            slot.2 = self.touch_seq;
+            return existing_id;
+        }
+        if self.pass.len() >= MAX_REGISTRY_ENTRIES {
+            let min_keep = self.touch_seq.saturating_sub(KEEP_WINDOW);
+            let pass_by_url = &mut self.pass_by_url;
+            self.pass.retain(|_, (entry_url, _, last_used)| {
+                if *last_used >= min_keep {
+                    true
+                } else {
+                    pass_by_url.remove(entry_url);
+                    false
+                }
+            });
+        }
+        if self.pass.len() >= MAX_REGISTRY_ENTRIES {
+            let mut oldest: Vec<(u64, u64)> = self
+                .pass
+                .iter()
+                .map(|(&id, (_, _, last_used))| (id, *last_used))
+                .collect();
+            oldest.sort_unstable_by_key(|&(_, last_used)| last_used);
+            let remove_count = oldest.len() / 2;
+            for (id, _) in oldest.into_iter().take(remove_count) {
+                if let Some((entry_url, _, _)) = self.pass.remove(&id) {
+                    self.pass_by_url.remove(&entry_url);
+                }
+            }
+        }
+        self.next_id += 1;
+        let id = self.next_id;
+        self.pass.insert(id, (Arc::clone(&url), ua, self.touch_seq));
+        self.pass_by_url.insert(url, id);
+        id
+    }
+
+    fn register_pass_batch(&mut self, items: &[(String, &'static str)]) -> Vec<u64> {
+        items
+            .iter()
+            .map(|(url, ua)| self.insert_pass(Arc::from(url.as_str()), ua))
+            .collect()
+    }
+
     fn insert(&mut self, entry: StreamEntry) -> u64 {
         match entry {
-            StreamEntry::Pass { url, ua } => {
-                self.touch_seq = self.touch_seq.wrapping_add(1);
-                if let Some(&existing_id) = self.pass_by_url.get(&url)
-                    && let Some(slot) = self.pass.get_mut(&existing_id)
-                {
-                    slot.1 = ua;
-                    slot.2 = self.touch_seq;
-                    return existing_id;
-                }
-                if self.pass.len() >= MAX_REGISTRY_ENTRIES {
-                    let min_keep = self.touch_seq.saturating_sub(KEEP_WINDOW);
-                    let pass_by_url = &mut self.pass_by_url;
-                    self.pass.retain(|_, (entry_url, _, last_used)| {
-                        if *last_used >= min_keep {
-                            true
-                        } else {
-                            pass_by_url.remove(entry_url);
-                            false
-                        }
-                    });
-                }
-                if self.pass.len() >= MAX_REGISTRY_ENTRIES {
-                    let mut oldest: Vec<(u64, u64)> = self
-                        .pass
-                        .iter()
-                        .map(|(&id, (_, _, last_used))| (id, *last_used))
-                        .collect();
-                    oldest.sort_unstable_by_key(|&(_, last_used)| last_used);
-                    let remove_count = oldest.len() / 2;
-                    for (id, _) in oldest.into_iter().take(remove_count) {
-                        if let Some((entry_url, _, _)) = self.pass.remove(&id) {
-                            self.pass_by_url.remove(&entry_url);
-                        }
-                    }
-                }
-                self.next_id += 1;
-                let id = self.next_id;
-                self.pass.insert(id, (url.clone(), ua, self.touch_seq));
-                self.pass_by_url.insert(url, id);
-                id
-            }
+            StreamEntry::Pass { url, ua } => self.insert_pass(url, ua),
             StreamEntry::Hls { url, ua } => {
                 self.touch_seq = self.touch_seq.wrapping_add(1);
                 if let Some(&existing_id) = self.hls_by_url.get(&url)
@@ -180,10 +226,31 @@ impl Registry {
                 self.hls_by_url.insert(url, id);
                 id
             }
-            local @ (StreamEntry::LocalFile { .. } | StreamEntry::LocalDir { .. }) => {
+            StreamEntry::LocalFile { path, mime } => {
+                let key = (path.clone(), mime.clone());
+                if let Some(&existing_id) = self.local_file_by_key.get(&key)
+                    && self.long_lived.contains_key(&existing_id)
+                {
+                    return existing_id;
+                }
                 self.next_id += 1;
                 let id = self.next_id;
-                self.long_lived.insert(id, local);
+                self.long_lived
+                    .insert(id, StreamEntry::LocalFile { path, mime });
+                self.local_file_by_key.insert(key, id);
+                id
+            }
+            StreamEntry::LocalDir { dir } => {
+                if let Some(&existing_id) = self.local_dir_by_path.get(&dir)
+                    && self.long_lived.contains_key(&existing_id)
+                {
+                    return existing_id;
+                }
+                self.next_id += 1;
+                let id = self.next_id;
+                self.long_lived
+                    .insert(id, StreamEntry::LocalDir { dir: dir.clone() });
+                self.local_dir_by_path.insert(dir, id);
                 id
             }
             other => {
@@ -201,7 +268,7 @@ impl Registry {
     fn get(&self, id: u64) -> Option<StreamEntry> {
         self.long_lived.get(&id).cloned().or_else(|| {
             self.pass.get(&id).map(|(url, ua, _)| StreamEntry::Pass {
-                url: url.clone(),
+                url: Arc::clone(url),
                 ua,
             })
         })
@@ -212,6 +279,7 @@ pub struct StreamProxy {
     port: u16,
     http: RwLock<StreamHttpClients>,
     hls_js_bytes: &'static [u8],
+    style_css_bytes: &'static [u8],
     registry: Mutex<Registry>,
 }
 
@@ -227,12 +295,21 @@ impl StreamProxy {
         clients: StreamHttpClients,
         hls_js_bytes: &'static [u8],
     ) -> Result<Arc<Self>, ProxyError> {
+        Self::start_with_assets(clients, hls_js_bytes, b"").await
+    }
+
+    pub async fn start_with_assets(
+        clients: StreamHttpClients,
+        hls_js: &'static [u8],
+        style_css: &'static [u8],
+    ) -> Result<Arc<Self>, ProxyError> {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let port = listener.local_addr()?.port();
         let proxy = Arc::new(Self {
             port,
             http: RwLock::new(clients),
-            hls_js_bytes,
+            hls_js_bytes: hls_js,
+            style_css_bytes: style_css,
             registry: Mutex::new(Registry::new()),
         });
 
@@ -277,6 +354,7 @@ impl StreamProxy {
         });
         reg.long_lived_seq.clear();
         reg.hls_by_url.clear();
+        reg.hls_manifest_cache.clear();
         reg.pass.clear();
         reg.pass_by_url.clear();
     }
@@ -291,6 +369,10 @@ impl StreamProxy {
 
     pub fn hls_js_url(&self) -> String {
         format!("http://127.0.0.1:{}/assets/hls.min.js", self.port)
+    }
+
+    pub fn style_css_url(&self) -> String {
+        format!("http://127.0.0.1:{}/assets/style.css", self.port)
     }
 
     pub fn register_hls(
@@ -323,10 +405,39 @@ impl StreamProxy {
         audio_only: bool,
         ua: &'static str,
     ) -> String {
-        let id = self.insert_entry(StreamEntry::Hls {
-            url: url.to_string(),
+        self.register_hls_with_options_and_manifest(
+            url,
+            max_height,
+            audio,
+            codec_pref,
+            audio_only,
             ua,
-        });
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn register_hls_with_options_and_manifest(
+        &self,
+        url: &str,
+        max_height: u32,
+        audio: Option<&str>,
+        codec_pref: &str,
+        audio_only: bool,
+        ua: &'static str,
+        manifest: Option<(String, String)>,
+    ) -> String {
+        let id = {
+            let mut reg = self.registry.lock();
+            let id = reg.insert(StreamEntry::Hls {
+                url: url.to_string(),
+                ua,
+            });
+            if let Some((resolved_url, text)) = manifest {
+                reg.set_hls_manifest(id, resolved_url, text);
+            }
+            id
+        };
         let mut local = Url::parse(&format!("http://127.0.0.1:{}/h/{id}", self.port))
             .expect("valid loopback proxy URL");
         {
@@ -341,6 +452,10 @@ impl StreamProxy {
             }
         }
         local.into()
+    }
+
+    fn take_cached_hls_manifest(&self, id: u64) -> Option<(Url, String)> {
+        self.registry.lock().take_hls_manifest(id)
     }
 
     pub fn register_stream(&self, url: &str, len: Option<u64>, mime: &str) -> String {
@@ -379,7 +494,7 @@ impl StreamProxy {
 
     pub fn register_pass_with_ua(&self, url: &str, ua: &'static str) -> String {
         let id = self.insert_entry(StreamEntry::Pass {
-            url: url.to_string(),
+            url: Arc::from(url),
             ua,
         });
         format!("http://127.0.0.1:{}/p/{id}", self.port)
@@ -622,6 +737,14 @@ impl StreamProxy {
         base_url: Option<&Url>,
         ua: &'static str,
     ) -> String {
+        enum LineOp<'a> {
+            Raw(&'a str),
+            PassLine(usize),
+            HlsLine(usize),
+            PassAttr(&'a str, usize),
+            HlsAttr(&'a str, usize),
+        }
+
         let lines: Vec<&str> = text.lines().collect();
         let height_of = |l: &str| -> Option<u32> {
             let r = hls_attr(l, "RESOLUTION")?;
@@ -635,7 +758,9 @@ impl StreamProxy {
                     && height_of(t).map(|h| h <= max_height).unwrap_or(true)
             });
 
-        let mut out = String::with_capacity(text.len());
+        let mut ops: Vec<LineOp<'_>> = Vec::with_capacity(lines.len());
+        let mut pass_reqs: Vec<(String, &'static str)> = Vec::new();
+        let mut hls_reqs: Vec<(String, &'static str)> = Vec::new();
         let mut skip_next_uri = false;
         let mut next_is_playlist = false;
         for line in lines {
@@ -652,8 +777,7 @@ impl StreamProxy {
                     continue;
                 }
                 next_is_playlist = true;
-                out.push_str(t);
-                out.push('\n');
+                ops.push(LineOp::Raw(t));
                 continue;
             }
             if !t.starts_with('#') {
@@ -662,30 +786,78 @@ impl StreamProxy {
                     continue;
                 }
                 let resolved = resolve_uri(base_url, t);
-                let rewritten = if next_is_playlist {
+                if next_is_playlist {
                     next_is_playlist = false;
-                    self.register_sub_playlist_with_ua(&resolved, ua)
+                    let idx = hls_reqs.len();
+                    hls_reqs.push((resolved, ua));
+                    ops.push(LineOp::HlsLine(idx));
                 } else {
-                    self.register_pass_with_ua(&resolved, ua)
-                };
-                out.push_str(&rewritten);
-                out.push('\n');
+                    let idx = pass_reqs.len();
+                    pass_reqs.push((resolved, ua));
+                    ops.push(LineOp::PassLine(idx));
+                }
                 continue;
             }
             let is_playlist_tag = t.starts_with("#EXT-X-MEDIA")
                 || t.starts_with("#EXT-X-I-FRAME-STREAM-INF")
                 || t.starts_with("#EXT-X-RENDITION-REPORT");
-            if let Some(rewritten) = rewrite_uri_attr(t, |u| {
-                let resolved = resolve_uri(base_url, u);
+            if let Some(raw_uri) = find_uri_attr(t) {
+                let resolved = resolve_uri(base_url, raw_uri);
                 if is_playlist_tag {
-                    self.register_sub_playlist_with_ua(&resolved, ua)
+                    let idx = hls_reqs.len();
+                    hls_reqs.push((resolved, ua));
+                    ops.push(LineOp::HlsAttr(t, idx));
                 } else {
-                    self.register_pass_with_ua(&resolved, ua)
+                    let idx = pass_reqs.len();
+                    pass_reqs.push((resolved, ua));
+                    ops.push(LineOp::PassAttr(t, idx));
                 }
-            }) {
-                out.push_str(&rewritten);
             } else {
-                out.push_str(t);
+                ops.push(LineOp::Raw(t));
+            }
+        }
+
+        let (pass_ids, hls_ids) = if pass_reqs.is_empty() && hls_reqs.is_empty() {
+            (Vec::new(), Vec::new())
+        } else {
+            let mut reg = self.registry.lock();
+            let pass_ids = reg.register_pass_batch(&pass_reqs);
+            let hls_ids = hls_reqs
+                .into_iter()
+                .map(|(url, entry_ua)| reg.insert(StreamEntry::Hls { url, ua: entry_ua }))
+                .collect::<Vec<_>>();
+            (pass_ids, hls_ids)
+        };
+
+        let mut out = String::with_capacity(text.len());
+        for op in ops {
+            match op {
+                LineOp::Raw(t) => out.push_str(t),
+                LineOp::PassLine(idx) => {
+                    let _ = write!(out, "http://127.0.0.1:{}/p/{}", self.port, pass_ids[idx]);
+                }
+                LineOp::HlsLine(idx) => {
+                    let _ = write!(
+                        out,
+                        "http://127.0.0.1:{}/h/{}?max=0",
+                        self.port, hls_ids[idx]
+                    );
+                }
+                LineOp::PassAttr(t, idx) => {
+                    let replacement = format!("http://127.0.0.1:{}/p/{}", self.port, pass_ids[idx]);
+                    let rewritten = rewrite_uri_attr(t, |_| replacement)
+                        .unwrap_or_else(|| t.to_string());
+                    out.push_str(&rewritten);
+                }
+                LineOp::HlsAttr(t, idx) => {
+                    let replacement = format!(
+                        "http://127.0.0.1:{}/h/{}?max=0",
+                        self.port, hls_ids[idx]
+                    );
+                    let rewritten = rewrite_uri_attr(t, |_| replacement)
+                        .unwrap_or_else(|| t.to_string());
+                    out.push_str(&rewritten);
+                }
             }
             out.push('\n');
         }
@@ -807,6 +979,22 @@ fn hls_attr(line: &str, key: &str) -> Option<String> {
     }
 }
 
+fn find_uri_attr(line: &str) -> Option<&str> {
+    let mut offset = 0;
+    while let Some(pos) = line[offset..].find("URI=\"") {
+        let abs = offset + pos;
+        let before = line[..abs].chars().next_back();
+        if matches!(before, Some(':' | ',') | None) || before.is_some_and(char::is_whitespace) {
+            let val_start = abs + 5;
+            let rest = &line[val_start..];
+            let val_end = rest.find('"')?;
+            return Some(&rest[..val_end]);
+        }
+        offset = abs + 5;
+    }
+    None
+}
+
 fn rewrite_uri_attr(line: &str, rewrite: impl FnOnce(&str) -> String) -> Option<String> {
     let mut offset = 0;
     while let Some(pos) = line[offset..].find("URI=\"") {
@@ -841,12 +1029,46 @@ async fn send_empty<W: AsyncWriteExt + Unpin>(
     writer: &mut W,
     status: u16,
     reason: &str,
-) -> std::io::Result<()> {
+    keep_alive: bool,
+) -> std::io::Result<bool> {
     let mut head = String::new();
     append_status_and_cors(&mut head, status, reason);
-    head.push_str("Content-Length: 0\r\nConnection: close\r\n\r\n");
+    let conn = if keep_alive { "keep-alive" } else { "close" };
+    let _ = write!(head, "Content-Length: 0\r\nConnection: {conn}\r\n\r\n");
     writer.write_all(head.as_bytes()).await?;
-    writer.flush().await
+    writer.flush().await?;
+    Ok(keep_alive)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn send_bytes<W: AsyncWriteExt + Unpin>(
+    writer: &mut W,
+    status: u16,
+    reason: &str,
+    content_type: &str,
+    cache_control: Option<&str>,
+    body: &[u8],
+    head_only: bool,
+    keep_alive: bool,
+) -> std::io::Result<bool> {
+    let mut head = String::new();
+    append_status_and_cors(&mut head, status, reason);
+    let _ = write!(head, "Content-Type: {content_type}\r\n");
+    if let Some(cc) = cache_control {
+        let _ = write!(head, "Cache-Control: {cc}\r\n");
+    }
+    let conn = if keep_alive { "keep-alive" } else { "close" };
+    let _ = write!(
+        head,
+        "Content-Length: {}\r\nConnection: {conn}\r\n\r\n",
+        body.len()
+    );
+    writer.write_all(head.as_bytes()).await?;
+    if !head_only && !body.is_empty() {
+        writer.write_all(body).await?;
+    }
+    writer.flush().await?;
+    Ok(keep_alive)
 }
 
 fn header_str(headers: &HeaderMap, name: HeaderName) -> Option<&str> {
@@ -938,231 +1160,317 @@ fn extract_path_and_query(target: &str) -> String {
     target.to_string()
 }
 
+async fn serve_hls_js<W: AsyncWriteExt + Unpin>(
+    writer: &mut W,
+    bytes: &[u8],
+    head_only: bool,
+    keep_alive: bool,
+) -> std::io::Result<bool> {
+    send_bytes(
+        writer,
+        200,
+        "OK",
+        "application/javascript; charset=utf-8",
+        Some("public, max-age=86400"),
+        bytes,
+        head_only,
+        keep_alive,
+    )
+    .await
+}
+
+async fn serve_style_css<W: AsyncWriteExt + Unpin>(
+    writer: &mut W,
+    bytes: &[u8],
+    head_only: bool,
+    keep_alive: bool,
+) -> std::io::Result<bool> {
+    send_bytes(
+        writer,
+        200,
+        "OK",
+        "text/css; charset=utf-8",
+        Some("public, max-age=86400"),
+        bytes,
+        head_only,
+        keep_alive,
+    )
+    .await
+}
+
 async fn serve_connection(stream: TcpStream, proxy: Arc<StreamProxy>) -> std::io::Result<()> {
     let _ = stream.set_nodelay(true);
     let (reader, mut writer) = stream.into_split();
     let mut buf_reader = BufReader::new(reader);
-
     let mut request_line = String::new();
-    let read_res = tokio::time::timeout(
-        REQUEST_HEADER_TIMEOUT,
-        buf_reader.read_line(&mut request_line),
-    )
-    .await;
-    match read_res {
-        Ok(Ok(0)) | Err(_) => return Ok(()),
-        Ok(Ok(_)) => {}
-        Ok(Err(err)) => return Err(err),
-    }
+    let mut header_line = String::new();
 
-    let mut parts = request_line.split_whitespace();
-    let Some(method) = parts.next() else {
-        return send_empty(&mut writer, 400, "Bad Request").await;
-    };
-    let Some(target) = parts.next() else {
-        return send_empty(&mut writer, 400, "Bad Request").await;
-    };
-
-    let mut raw_range: Option<String> = None;
-    for _ in 0..MAX_HEADER_LINES {
-        let mut line = String::new();
-        let line_res =
-            tokio::time::timeout(REQUEST_HEADER_TIMEOUT, buf_reader.read_line(&mut line)).await;
-        match line_res {
-            Ok(Ok(0)) | Err(_) => break,
-            Ok(Ok(_)) => {
-                if line == "\r\n" || line == "\n" {
-                    break;
-                }
-                if let Some((name, value)) = line.split_once(':')
-                    && name.trim().eq_ignore_ascii_case("range")
-                {
-                    let val = value.trim();
-                    if !val.is_empty() {
-                        raw_range = Some(val.to_string());
-                    }
-                }
-            }
+    for req_idx in 0..MAX_KEEP_ALIVE_REQUESTS {
+        request_line.clear();
+        let line_timeout = if req_idx == 0 {
+            REQUEST_HEADER_TIMEOUT
+        } else {
+            KEEP_ALIVE_IDLE_TIMEOUT
+        };
+        let read_res = tokio::time::timeout(
+            line_timeout,
+            buf_reader.read_line(&mut request_line),
+        )
+        .await;
+        match read_res {
+            Ok(Ok(0)) | Err(_) => return Ok(()),
+            Ok(Ok(_)) => {}
             Ok(Err(err)) => return Err(err),
         }
-    }
 
-    if method.eq_ignore_ascii_case("OPTIONS") {
-        let mut head = String::new();
-        append_status_and_cors(&mut head, 204, "No Content");
-        head.push_str(
-            "Access-Control-Allow-Methods: GET, HEAD, OPTIONS\r\n\
-             Access-Control-Allow-Headers: Range\r\n\
-             Content-Length: 0\r\n\
-             Connection: close\r\n\r\n",
-        );
-        writer.write_all(head.as_bytes()).await?;
-        return writer.flush().await;
-    }
-
-    let head_only = method.eq_ignore_ascii_case("HEAD");
-    if !method.eq_ignore_ascii_case("GET") && !head_only {
-        return send_empty(&mut writer, 405, "Method Not Allowed").await;
-    }
-
-    let normalized = extract_path_and_query(target);
-    let (path, query) = normalized.split_once('?').unwrap_or((&normalized, ""));
-
-    if path == "/assets/hls.min.js" {
-        let mut head = String::new();
-        append_status_and_cors(&mut head, 200, "OK");
-        let _ = write!(
-            head,
-            "Content-Type: application/javascript; charset=utf-8\r\n\
-             Cache-Control: public, max-age=86400\r\n\
-             Content-Length: {}\r\n\
-             Connection: close\r\n\r\n",
-            proxy.hls_js_bytes.len()
-        );
-        writer.write_all(head.as_bytes()).await?;
-        if !head_only {
-            writer.write_all(proxy.hls_js_bytes).await?;
-        }
-        return writer.flush().await;
-    }
-
-    if let Some(id_str) = path.strip_prefix("/h/") {
-        let Ok(id) = id_str.parse::<u64>() else {
-            return send_empty(&mut writer, 404, "Not Found").await;
+        let mut parts = request_line.split_whitespace();
+        let Some(method) = parts.next() else {
+            let _ = send_empty(&mut writer, 400, "Bad Request", false).await;
+            return Ok(());
         };
-        let Some(StreamEntry::Hls { url, ua }) = proxy.get_entry(id) else {
-            return send_empty(&mut writer, 404, "Not Found").await;
+        let Some(target) = parts.next() else {
+            let _ = send_empty(&mut writer, 400, "Bad Request", false).await;
+            return Ok(());
         };
-        let mut max_height = 0u32;
-        let mut audio: Option<String> = None;
-        let mut codec_pref = String::new();
-        let mut audio_only = false;
-        for (k, v) in url::form_urlencoded::parse(query.as_bytes()) {
-            match k.as_ref() {
-                "max" => {
-                    if let Ok(m) = v.parse::<u32>() {
-                        max_height = m;
+        let http_version = parts.next().unwrap_or("HTTP/1.0");
+        let is_http_1_1 = http_version.eq_ignore_ascii_case("HTTP/1.1");
+
+        let mut raw_range: Option<String> = None;
+        let mut client_wants_close = false;
+        let mut headers_complete = false;
+        for _ in 0..MAX_HEADER_LINES {
+            header_line.clear();
+            let line_res = tokio::time::timeout(
+                REQUEST_HEADER_TIMEOUT,
+                buf_reader.read_line(&mut header_line),
+            )
+            .await;
+            match line_res {
+                Ok(Ok(0)) | Err(_) => break,
+                Ok(Ok(_)) => {
+                    if header_line == "\r\n" || header_line == "\n" {
+                        headers_complete = true;
+                        break;
+                    }
+                    if let Some((name, value)) = header_line.split_once(':') {
+                        let name = name.trim();
+                        let val = value.trim();
+                        if name.eq_ignore_ascii_case("range") {
+                            if !val.is_empty() {
+                                raw_range = Some(val.to_string());
+                            }
+                        } else if name.eq_ignore_ascii_case("connection")
+                            && val
+                                .split(',')
+                                .any(|tok| tok.trim().eq_ignore_ascii_case("close"))
+                        {
+                            client_wants_close = true;
+                        }
                     }
                 }
-                "audio" if !v.is_empty() => audio = Some(v.into_owned()),
-                "codec" => codec_pref = v.into_owned(),
-                "audio_only" => audio_only = matches!(v.as_ref(), "1" | "true"),
-                _ => {}
+                Ok(Err(err)) => return Err(err),
             }
         }
-        return serve_playlist(
-            &mut writer,
-            &proxy,
-            &url,
-            ua,
-            max_height,
-            audio.as_deref(),
-            &codec_pref,
-            audio_only,
-            head_only,
-        )
-        .await;
-    }
-
-    if let Some(id_str) = path.strip_prefix("/p/") {
-        let Ok(id) = id_str.parse::<u64>() else {
-            return send_empty(&mut writer, 404, "Not Found").await;
-        };
-        let Some(StreamEntry::Pass { url, ua }) = proxy.get_entry(id) else {
-            return send_empty(&mut writer, 404, "Not Found").await;
-        };
-        return serve_pass(
-            &mut writer,
-            &proxy,
-            &url,
-            ua,
-            raw_range.as_deref(),
-            head_only,
-        )
-        .await;
-    }
-
-    if let Some(id_str) = path.strip_prefix("/s/") {
-        let Ok(id) = id_str.parse::<u64>() else {
-            return send_empty(&mut writer, 404, "Not Found").await;
-        };
-        let Some(StreamEntry::Stream { url, len, mime, ua }) = proxy.get_entry(id) else {
-            return send_empty(&mut writer, 404, "Not Found").await;
-        };
-        return serve_stream(
-            &mut writer,
-            &proxy,
-            id,
-            &url,
-            ua,
-            len,
-            &mime,
-            raw_range.as_deref(),
-            head_only,
-        )
-        .await;
-    }
-
-    if let Some(id_str) = path.strip_prefix("/c/") {
-        let Ok(id) = id_str.parse::<u64>() else {
-            return send_empty(&mut writer, 404, "Not Found").await;
-        };
-        let Some(StreamEntry::Caption { url }) = proxy.get_entry(id) else {
-            return send_empty(&mut writer, 404, "Not Found").await;
-        };
-        return serve_caption(&mut writer, &proxy, &url, head_only).await;
-    }
-
-    if let Some(id_str) = path
-        .strip_prefix("/local/")
-        .or_else(|| path.strip_prefix("/file/"))
-    {
-        let Ok(id) = id_str.parse::<u64>() else {
-            return send_empty(&mut writer, 404, "Not Found").await;
-        };
-        let Some(StreamEntry::LocalFile {
-            path: file_path,
-            mime,
-        }) = proxy.get_entry(id)
-        else {
-            return send_empty(&mut writer, 404, "Not Found").await;
-        };
-        return serve_local_file(
-            &mut writer,
-            &file_path,
-            &mime,
-            raw_range.as_deref(),
-            head_only,
-        )
-        .await;
-    }
-
-    if let Some(rest) = path.strip_prefix("/offline/") {
-        let Some((id_str, rel_path)) = rest.split_once('/') else {
-            return send_empty(&mut writer, 404, "Not Found").await;
-        };
-        let Ok(id) = id_str.parse::<u64>() else {
-            return send_empty(&mut writer, 404, "Not Found").await;
-        };
-        let Some(StreamEntry::LocalDir { dir }) = proxy.get_entry(id) else {
-            return send_empty(&mut writer, 404, "Not Found").await;
-        };
-        if !is_safe_single_filename(rel_path) {
-            return send_empty(&mut writer, 404, "Not Found").await;
+        if !headers_complete {
+            let _ = send_empty(&mut writer, 400, "Bad Request", false).await;
+            return Ok(());
         }
-        let file_path = dir.join(rel_path);
-        let mime = offline_mime(&file_path);
-        return serve_local_file(
-            &mut writer,
-            &file_path,
-            mime,
-            raw_range.as_deref(),
-            head_only,
-        )
-        .await;
-    }
 
-    send_empty(&mut writer, 404, "Not Found").await
+        let keep_alive = is_http_1_1 && !client_wants_close && req_idx + 1 < MAX_KEEP_ALIVE_REQUESTS;
+
+        if method.eq_ignore_ascii_case("OPTIONS") {
+            let mut head = String::new();
+            append_status_and_cors(&mut head, 204, "No Content");
+            head.push_str(
+                "Access-Control-Allow-Methods: GET, HEAD, OPTIONS\r\n\
+                 Access-Control-Allow-Headers: Range\r\n\
+                 Content-Length: 0\r\n\
+                 Connection: close\r\n\r\n",
+            );
+            writer.write_all(head.as_bytes()).await?;
+            writer.flush().await?;
+            return Ok(());
+        }
+
+        let head_only = method.eq_ignore_ascii_case("HEAD");
+        if !method.eq_ignore_ascii_case("GET") && !head_only {
+            let _ = send_empty(&mut writer, 405, "Method Not Allowed", false).await;
+            return Ok(());
+        }
+
+        let normalized = extract_path_and_query(target);
+        let (path, query) = normalized.split_once('?').unwrap_or((&normalized, ""));
+
+        let stay_open = if path == "/assets/hls.min.js" {
+            serve_hls_js(&mut writer, proxy.hls_js_bytes, head_only, keep_alive).await?
+        } else if path == "/assets/style.css" {
+            serve_style_css(&mut writer, proxy.style_css_bytes, head_only, keep_alive).await?
+        } else if let Some(id_str) = path.strip_prefix("/h/") {
+            let Ok(id) = id_str.parse::<u64>() else {
+                return send_empty(&mut writer, 404, "Not Found", false)
+                    .await
+                    .map(|_| ());
+            };
+            let Some(StreamEntry::Hls { url, ua }) = proxy.get_entry(id) else {
+                return send_empty(&mut writer, 404, "Not Found", false)
+                    .await
+                    .map(|_| ());
+            };
+            let mut max_height = 0u32;
+            let mut audio: Option<String> = None;
+            let mut codec_pref = String::new();
+            let mut audio_only = false;
+            for (k, v) in url::form_urlencoded::parse(query.as_bytes()) {
+                match k.as_ref() {
+                    "max" => {
+                        if let Ok(m) = v.parse::<u32>() {
+                            max_height = m;
+                        }
+                    }
+                    "audio" if !v.is_empty() => audio = Some(v.into_owned()),
+                    "codec" => codec_pref = v.into_owned(),
+                    "audio_only" => audio_only = matches!(v.as_ref(), "1" | "true"),
+                    _ => {}
+                }
+            }
+            serve_playlist(
+                &mut writer,
+                &proxy,
+                id,
+                &url,
+                ua,
+                max_height,
+                audio.as_deref(),
+                &codec_pref,
+                audio_only,
+                head_only,
+                keep_alive,
+            )
+            .await?
+        } else if let Some(id_str) = path.strip_prefix("/p/") {
+            let Ok(id) = id_str.parse::<u64>() else {
+                return send_empty(&mut writer, 404, "Not Found", false)
+                    .await
+                    .map(|_| ());
+            };
+            let Some(StreamEntry::Pass { url, ua }) = proxy.get_entry(id) else {
+                return send_empty(&mut writer, 404, "Not Found", false)
+                    .await
+                    .map(|_| ());
+            };
+            serve_pass(
+                &mut writer,
+                &proxy,
+                &url,
+                ua,
+                raw_range.as_deref(),
+                head_only,
+                keep_alive,
+            )
+            .await?
+        } else if let Some(id_str) = path.strip_prefix("/s/") {
+            let Ok(id) = id_str.parse::<u64>() else {
+                return send_empty(&mut writer, 404, "Not Found", false)
+                    .await
+                    .map(|_| ());
+            };
+            let Some(StreamEntry::Stream { url, len, mime, ua }) = proxy.get_entry(id) else {
+                return send_empty(&mut writer, 404, "Not Found", false)
+                    .await
+                    .map(|_| ());
+            };
+            serve_stream(
+                &mut writer,
+                &proxy,
+                id,
+                &url,
+                ua,
+                len,
+                &mime,
+                raw_range.as_deref(),
+                head_only,
+            )
+            .await?
+        } else if let Some(id_str) = path.strip_prefix("/c/") {
+            let Ok(id) = id_str.parse::<u64>() else {
+                return send_empty(&mut writer, 404, "Not Found", false)
+                    .await
+                    .map(|_| ());
+            };
+            let Some(StreamEntry::Caption { url }) = proxy.get_entry(id) else {
+                return send_empty(&mut writer, 404, "Not Found", false)
+                    .await
+                    .map(|_| ());
+            };
+            serve_caption(&mut writer, &proxy, &url, head_only, keep_alive).await?
+        } else if let Some(id_str) = path
+            .strip_prefix("/local/")
+            .or_else(|| path.strip_prefix("/file/"))
+        {
+            let Ok(id) = id_str.parse::<u64>() else {
+                return send_empty(&mut writer, 404, "Not Found", false)
+                    .await
+                    .map(|_| ());
+            };
+            let Some(StreamEntry::LocalFile {
+                path: file_path,
+                mime,
+            }) = proxy.get_entry(id)
+            else {
+                return send_empty(&mut writer, 404, "Not Found", false)
+                    .await
+                    .map(|_| ());
+            };
+            serve_local_file(
+                &mut writer,
+                &file_path,
+                &mime,
+                raw_range.as_deref(),
+                head_only,
+                keep_alive,
+            )
+            .await?
+        } else if let Some(rest) = path.strip_prefix("/offline/") {
+            let Some((id_str, rel_path)) = rest.split_once('/') else {
+                return send_empty(&mut writer, 404, "Not Found", false)
+                    .await
+                    .map(|_| ());
+            };
+            let Ok(id) = id_str.parse::<u64>() else {
+                return send_empty(&mut writer, 404, "Not Found", false)
+                    .await
+                    .map(|_| ());
+            };
+            let Some(StreamEntry::LocalDir { dir }) = proxy.get_entry(id) else {
+                return send_empty(&mut writer, 404, "Not Found", false)
+                    .await
+                    .map(|_| ());
+            };
+            if !is_safe_single_filename(rel_path) {
+                return send_empty(&mut writer, 404, "Not Found", false)
+                    .await
+                    .map(|_| ());
+            }
+            let file_path = dir.join(rel_path);
+            let mime = offline_mime(&file_path);
+            serve_local_file(
+                &mut writer,
+                &file_path,
+                mime,
+                raw_range.as_deref(),
+                head_only,
+                keep_alive,
+            )
+            .await?
+        } else {
+            send_empty(&mut writer, 404, "Not Found", false).await?
+        };
+
+        if !stay_open {
+            return Ok(());
+        }
+    }
+    Ok(())
 }
 
 fn is_retryable_status(status: StatusCode) -> bool {
@@ -1200,13 +1508,20 @@ async fn send_upstream_get(
 async fn send_upstream_error<W: AsyncWriteExt + Unpin>(
     writer: &mut W,
     status: Option<StatusCode>,
-) -> std::io::Result<()> {
+    keep_alive: bool,
+) -> std::io::Result<bool> {
     if let Some(s) = status
         && s.is_client_error()
     {
-        return send_empty(writer, s.as_u16(), s.canonical_reason().unwrap_or("Error")).await;
+        return send_empty(
+            writer,
+            s.as_u16(),
+            s.canonical_reason().unwrap_or("Error"),
+            keep_alive,
+        )
+        .await;
     }
-    send_empty(writer, 502, "Bad Gateway").await
+    send_empty(writer, 502, "Bad Gateway", keep_alive).await
 }
 
 async fn fetch_bytes_with_retries(
@@ -1256,6 +1571,7 @@ async fn fetch_bytes_with_retries(
 async fn serve_playlist<W: AsyncWriteExt + Unpin>(
     writer: &mut W,
     proxy: &StreamProxy,
+    id: u64,
     url: &str,
     ua: &'static str,
     max_height: u32,
@@ -1263,18 +1579,23 @@ async fn serve_playlist<W: AsyncWriteExt + Unpin>(
     codec_pref: &str,
     audio_only: bool,
     head_only: bool,
-) -> std::io::Result<()> {
-    let (resolved_url, body_bytes) = match fetch_bytes_with_retries(proxy, url, ua).await {
-        Ok(res) => res,
-        Err(status) => return send_upstream_error(writer, status).await,
+    keep_alive: bool,
+) -> std::io::Result<bool> {
+    let (resolved_url, text) = if let Some(cached) = proxy.take_cached_hls_manifest(id) {
+        cached
+    } else {
+        let (resolved, body_bytes) = match fetch_bytes_with_retries(proxy, url, ua).await {
+            Ok(res) => res,
+            Err(status) => return send_upstream_error(writer, status, false).await,
+        };
+        (resolved, String::from_utf8_lossy(&body_bytes).into_owned())
     };
-    let text = String::from_utf8_lossy(&body_bytes);
     if !text
         .trim_start_matches('\u{feff}')
         .trim_start()
         .starts_with("#EXTM3U")
     {
-        return send_empty(writer, 502, "Bad Gateway").await;
+        return send_empty(writer, 502, "Bad Gateway", false).await;
     }
     let body = if text.contains("#EXT-X-STREAM-INF") {
         if audio_only {
@@ -1332,21 +1653,17 @@ async fn serve_playlist<W: AsyncWriteExt + Unpin>(
         proxy.rewrite_playlist(&text, max_height, Some(&resolved_url), ua)
     };
 
-    let mut head = String::new();
-    append_status_and_cors(&mut head, 200, "OK");
-    let _ = write!(
-        head,
-        "Content-Type: application/vnd.apple.mpegurl\r\n\
-         Cache-Control: no-cache, no-store\r\n\
-         Content-Length: {}\r\n\
-         Connection: close\r\n\r\n",
-        body.len()
-    );
-    writer.write_all(head.as_bytes()).await?;
-    if !head_only {
-        writer.write_all(body.as_bytes()).await?;
-    }
-    writer.flush().await
+    send_bytes(
+        writer,
+        200,
+        "OK",
+        "application/vnd.apple.mpegurl",
+        Some("no-cache, no-store"),
+        body.as_bytes(),
+        head_only,
+        keep_alive,
+    )
+    .await
 }
 
 async fn serve_caption<W: AsyncWriteExt + Unpin>(
@@ -1354,26 +1671,24 @@ async fn serve_caption<W: AsyncWriteExt + Unpin>(
     proxy: &StreamProxy,
     url: &str,
     head_only: bool,
-) -> std::io::Result<()> {
+    keep_alive: bool,
+) -> std::io::Result<bool> {
     let (_, body_bytes) = match fetch_bytes_with_retries(proxy, url, stream_user_agent(url)).await {
         Ok(res) => res,
-        Err(status) => return send_upstream_error(writer, status).await,
+        Err(status) => return send_upstream_error(writer, status, false).await,
     };
 
-    let mut head = String::new();
-    append_status_and_cors(&mut head, 200, "OK");
-    let _ = write!(
-        head,
-        "Content-Type: text/vtt; charset=utf-8\r\n\
-         Content-Length: {}\r\n\
-         Connection: close\r\n\r\n",
-        body_bytes.len()
-    );
-    writer.write_all(head.as_bytes()).await?;
-    if !head_only {
-        writer.write_all(&body_bytes).await?;
-    }
-    writer.flush().await
+    send_bytes(
+        writer,
+        200,
+        "OK",
+        "text/vtt; charset=utf-8",
+        None,
+        &body_bytes,
+        head_only,
+        keep_alive,
+    )
+    .await
 }
 
 async fn serve_pass<W: AsyncWriteExt + Unpin>(
@@ -1383,7 +1698,8 @@ async fn serve_pass<W: AsyncWriteExt + Unpin>(
     ua: &str,
     range_header: Option<&str>,
     head_only: bool,
-) -> std::io::Result<()> {
+    keep_alive: bool,
+) -> std::io::Result<bool> {
     let mut upstream = None;
     let mut last_status = None;
     let started = Instant::now();
@@ -1438,7 +1754,7 @@ async fn serve_pass<W: AsyncWriteExt + Unpin>(
                         status = %status,
                         "pass-through upstream failed with non-retryable status"
                     );
-                    return send_upstream_error(writer, Some(status)).await;
+                    return send_upstream_error(writer, Some(status), false).await;
                 }
                 tracing::debug!(
                     url,
@@ -1466,7 +1782,7 @@ async fn serve_pass<W: AsyncWriteExt + Unpin>(
 
     let Some((status, headers, first_chunk, stream_opt)) = upstream else {
         tracing::warn!(url, status = ?last_status, "pass-through upstream exhausted retries");
-        return send_upstream_error(writer, last_status).await;
+        return send_upstream_error(writer, last_status, false).await;
     };
 
     let code = status.as_u16();
@@ -1482,11 +1798,15 @@ async fn serve_pass<W: AsyncWriteExt + Unpin>(
         if let Some(cr) = header_str(&headers, CONTENT_RANGE) {
             let _ = write!(head, "Content-Range: {cr}\r\n");
         }
-        head.push_str("Content-Length: 0\r\nConnection: close\r\n\r\n");
+        let conn = if keep_alive { "keep-alive" } else { "close" };
+        let _ = write!(head, "Content-Length: 0\r\nConnection: {conn}\r\n\r\n");
         writer.write_all(head.as_bytes()).await?;
-        return writer.flush().await;
+        writer.flush().await?;
+        return Ok(keep_alive);
     }
 
+    let expected_len = header_str(&headers, CONTENT_LENGTH).and_then(|s| s.parse::<u64>().ok());
+    let can_keep_alive = keep_alive && (head_only || expected_len.is_some());
     let content_type = header_str(&headers, CONTENT_TYPE).unwrap_or("application/octet-stream");
     let _ = write!(head, "Content-Type: {content_type}\r\n");
     if let Some(cl) = header_str(&headers, CONTENT_LENGTH) {
@@ -1498,18 +1818,22 @@ async fn serve_pass<W: AsyncWriteExt + Unpin>(
     if let Some(ar) = header_str(&headers, ACCEPT_RANGES) {
         let _ = write!(head, "Accept-Ranges: {ar}\r\n");
     }
-    head.push_str("Connection: close\r\n\r\n");
+    let conn = if can_keep_alive { "keep-alive" } else { "close" };
+    let _ = write!(head, "Connection: {conn}\r\n\r\n");
 
     writer.write_all(head.as_bytes()).await?;
     if head_only {
-        return writer.flush().await;
+        writer.flush().await?;
+        return Ok(can_keep_alive);
     }
 
-    if let Some(chunk) = first_chunk
-        && let Err(err) = writer.write_all(&chunk).await
-    {
-        tracing::debug!(url, error = %err, "pass-through client write aborted");
-        return Ok(());
+    let mut written = 0u64;
+    if let Some(chunk) = first_chunk {
+        if let Err(err) = writer.write_all(&chunk).await {
+            tracing::debug!(url, error = %err, "pass-through client write aborted");
+            return Ok(false);
+        }
+        written += chunk.len() as u64;
     }
     if let Some(mut stream) = stream_opt {
         while let Some(item) = stream.next().await {
@@ -1520,15 +1844,17 @@ async fn serve_pass<W: AsyncWriteExt + Unpin>(
                     return Err(std::io::Error::other(err));
                 }
             };
-            if !chunk.is_empty()
-                && let Err(err) = writer.write_all(&chunk).await
-            {
-                tracing::debug!(url, error = %err, "pass-through client write aborted");
-                return Ok(());
+            if !chunk.is_empty() {
+                if let Err(err) = writer.write_all(&chunk).await {
+                    tracing::debug!(url, error = %err, "pass-through client write aborted");
+                    return Ok(false);
+                }
+                written += chunk.len() as u64;
             }
         }
     }
-    writer.flush().await
+    writer.flush().await?;
+    Ok(can_keep_alive && expected_len == Some(written))
 }
 
 async fn probe_content_length(
@@ -1633,7 +1959,9 @@ async fn write_ranged_head<W: AsyncWriteExt + Unpin>(
     mime: &str,
     range_header: Option<&str>,
     head_only: bool,
+    keep_alive: bool,
 ) -> std::io::Result<RangeResponse> {
+    let conn = if keep_alive { "keep-alive" } else { "close" };
     let parsed_range = range_header.and_then(parse_byte_range);
     let (is_partial, start, end) = match resolve_range(parsed_range, total) {
         ResolvedRange::Full(s, e) => (false, s, e),
@@ -1646,7 +1974,7 @@ async fn write_ranged_head<W: AsyncWriteExt + Unpin>(
                 "Content-Type: {mime}\r\n\
                  Accept-Ranges: bytes\r\n\
                  Content-Length: 0\r\n\
-                 Connection: close\r\n\r\n"
+                 Connection: {conn}\r\n\r\n"
             );
             writer.write_all(head.as_bytes()).await?;
             writer.flush().await?;
@@ -1659,7 +1987,7 @@ async fn write_ranged_head<W: AsyncWriteExt + Unpin>(
                 head,
                 "Content-Range: bytes */{total}\r\n\
                  Content-Length: 0\r\n\
-                 Connection: close\r\n\r\n"
+                 Connection: {conn}\r\n\r\n"
             );
             writer.write_all(head.as_bytes()).await?;
             writer.flush().await?;
@@ -1677,7 +2005,7 @@ async fn write_ranged_head<W: AsyncWriteExt + Unpin>(
              Accept-Ranges: bytes\r\n\
              Content-Range: bytes {start}-{end}/{total}\r\n\
              Content-Length: {body_len}\r\n\
-             Connection: close\r\n\r\n"
+             Connection: {conn}\r\n\r\n"
         );
     } else {
         append_status_and_cors(&mut head, 200, "OK");
@@ -1686,7 +2014,7 @@ async fn write_ranged_head<W: AsyncWriteExt + Unpin>(
             "Content-Type: {mime}\r\n\
              Accept-Ranges: bytes\r\n\
              Content-Length: {body_len}\r\n\
-             Connection: close\r\n\r\n"
+             Connection: {conn}\r\n\r\n"
         );
     }
     writer.write_all(head.as_bytes()).await?;
@@ -1703,21 +2031,22 @@ async fn serve_local_file<W: AsyncWriteExt + Unpin>(
     mime: &str,
     range_header: Option<&str>,
     head_only: bool,
-) -> std::io::Result<()> {
+    keep_alive: bool,
+) -> std::io::Result<bool> {
     let Ok(mut file) = tokio::fs::File::open(path).await else {
-        return send_empty(writer, 404, "Not Found").await;
+        return send_empty(writer, 404, "Not Found", false).await;
     };
     let Ok(meta) = file.metadata().await else {
-        return send_empty(writer, 404, "Not Found").await;
+        return send_empty(writer, 404, "Not Found", false).await;
     };
     if !meta.is_file() {
-        return send_empty(writer, 404, "Not Found").await;
+        return send_empty(writer, 404, "Not Found", false).await;
     }
 
     let RangeResponse::Body { start, end } =
-        write_ranged_head(writer, meta.len(), mime, range_header, head_only).await?
+        write_ranged_head(writer, meta.len(), mime, range_header, head_only, keep_alive).await?
     else {
-        return Ok(());
+        return Ok(keep_alive);
     };
 
     file.seek(SeekFrom::Start(start)).await?;
@@ -1734,15 +2063,15 @@ async fn serve_local_file<W: AsyncWriteExt + Unpin>(
         if let Err(err) = writer.write_all(&buf[..n]).await {
             if is_benign_disconnect(&err) {
                 tracing::debug!(path = %path.display(), error = %err, "local file client disconnected");
-                return Ok(());
+                return Ok(false);
             }
             return Err(err);
         }
         remaining -= n as u64;
     }
     match writer.flush().await {
-        Ok(()) => Ok(()),
-        Err(err) if is_benign_disconnect(&err) => Ok(()),
+        Ok(()) => Ok(keep_alive && remaining == 0),
+        Err(err) if is_benign_disconnect(&err) => Ok(false),
         Err(err) => Err(err),
     }
 }
@@ -1758,28 +2087,129 @@ async fn serve_stream<W: AsyncWriteExt + Unpin>(
     mime: &str,
     range_header: Option<&str>,
     head_only: bool,
-) -> std::io::Result<()> {
+) -> std::io::Result<bool> {
+    let parsed_range = range_header.and_then(parse_byte_range);
+    let mut prefetched_resp: Option<reqwest::Response> = None;
     let total = match len {
         Some(total) => total,
+        None if !head_only && matches!(parsed_range, None | Some(ByteRange::FromTo(0, _))) => {
+            let probe_end = match parsed_range {
+                Some(ByteRange::FromTo(0, Some(req_end))) => req_end.min(FIRST_CHUNK - 1),
+                _ => FIRST_CHUNK - 1,
+            };
+            let range_val = format!("bytes=0-{probe_end}");
+            let mut combined: Option<(reqwest::Response, u64)> = None;
+            let mut last_status = None;
+            let mut fallback_probe = false;
+            let started = Instant::now();
+            for attempt in 0..=MAX_RETRIES {
+                match send_upstream_get(proxy, url, ua, Some(&range_val)).await {
+                    Ok(resp) => {
+                        let status = resp.status();
+                        let cr_total = header_str(resp.headers(), CONTENT_RANGE)
+                            .and_then(|cr| cr.rsplit('/').next())
+                            .and_then(|s| s.trim().parse::<u64>().ok());
+                        if status == StatusCode::PARTIAL_CONTENT
+                            && let Some(total) = cr_total
+                        {
+                            combined = Some((resp, total));
+                            break;
+                        }
+                        if status == StatusCode::OK
+                            && let Some(total) = header_str(resp.headers(), CONTENT_LENGTH)
+                                .and_then(|cl| cl.parse::<u64>().ok())
+                        {
+                            combined = Some((resp, total));
+                            break;
+                        }
+                        if status == StatusCode::RANGE_NOT_SATISFIABLE {
+                            if let Some(total) = cr_total {
+                                proxy.set_stream_len(id, total);
+                                let _ = write_ranged_head(
+                                    writer,
+                                    total,
+                                    mime,
+                                    range_header,
+                                    false,
+                                    false,
+                                )
+                                .await?;
+                                return Ok(false);
+                            }
+                            fallback_probe = true;
+                            break;
+                        }
+                        if status.as_u16() >= 400 {
+                            last_status = Some(status);
+                            if !is_retryable_status(status) {
+                                tracing::warn!(
+                                    url,
+                                    status = %status,
+                                    "combined stream probe failed with non-retryable status"
+                                );
+                                return send_upstream_error(writer, Some(status), false).await;
+                            }
+                            tracing::debug!(
+                                url,
+                                status = %status,
+                                attempt,
+                                "combined stream probe error status"
+                            );
+                        } else {
+                            fallback_probe = true;
+                            break;
+                        }
+                    }
+                    Err(err) => {
+                        last_status = None;
+                        tracing::debug!(
+                            url,
+                            error = %err,
+                            attempt,
+                            "combined stream probe request failed"
+                        );
+                    }
+                }
+                if attempt < MAX_RETRIES && started.elapsed() < MAX_RETRY_ELAPSED {
+                    tokio::time::sleep(retry_backoff(attempt)).await;
+                } else {
+                    break;
+                }
+            }
+            if let Some((resp, total)) = combined {
+                proxy.set_stream_len(id, total);
+                prefetched_resp = Some(resp);
+                total
+            } else if fallback_probe {
+                match probe_content_length(proxy, url, ua).await {
+                    Ok(total) => {
+                        proxy.set_stream_len(id, total);
+                        total
+                    }
+                    Err(status) => return send_upstream_error(writer, status, false).await,
+                }
+            } else {
+                return send_upstream_error(writer, last_status, false).await;
+            }
+        }
         None => match probe_content_length(proxy, url, ua).await {
             Ok(total) => {
                 proxy.set_stream_len(id, total);
                 total
             }
-            Err(status) => return send_upstream_error(writer, status).await,
+            Err(status) => return send_upstream_error(writer, status, false).await,
         },
     };
 
-    let parsed_range = range_header.and_then(parse_byte_range);
     let (start, end) = match resolve_range(parsed_range, total) {
         ResolvedRange::EmptyFull | ResolvedRange::Unsatisfiable => {
-            let _ = write_ranged_head(writer, total, mime, range_header, head_only).await?;
-            return Ok(());
+            let _ = write_ranged_head(writer, total, mime, range_header, head_only, false).await?;
+            return Ok(false);
         }
         ResolvedRange::Full(s, e) | ResolvedRange::Partial(s, e) => {
             if head_only {
-                let _ = write_ranged_head(writer, total, mime, range_header, true).await?;
-                return Ok(());
+                let _ = write_ranged_head(writer, total, mime, range_header, true, false).await?;
+                return Ok(false);
             }
             (s, e)
         }
@@ -1794,81 +2224,86 @@ async fn serve_stream<W: AsyncWriteExt + Unpin>(
         first = false;
         let chunk_start = pos;
         let chunk_end = pos.saturating_add(size - 1).min(end);
-        let range_val = format!("bytes={pos}-{chunk_end}");
-        let mut chunk_resp = None;
-        let mut last_status = None;
-        let chunk_started = Instant::now();
+        let r = if let Some(resp) = prefetched_resp.take() {
+            resp
+        } else {
+            let range_val = format!("bytes={pos}-{chunk_end}");
+            let mut chunk_resp = None;
+            let mut last_status = None;
+            let chunk_started = Instant::now();
 
-        for attempt in 0..=MAX_RETRIES {
-            match send_upstream_get(proxy, url, ua, Some(&range_val)).await {
-                Ok(r)
-                    if r.status() == StatusCode::PARTIAL_CONTENT
-                        || (r.status() == StatusCode::OK && pos == 0) =>
-                {
-                    chunk_resp = Some(r);
-                    break;
-                }
-                Ok(r) => {
-                    let status = r.status();
-                    last_status = Some(status);
-                    if !is_retryable_status(status) {
-                        tracing::warn!(
-                            url,
+            for attempt in 0..=MAX_RETRIES {
+                match send_upstream_get(proxy, url, ua, Some(&range_val)).await {
+                    Ok(r)
+                        if r.status() == StatusCode::PARTIAL_CONTENT
+                            || (r.status() == StatusCode::OK && pos == 0) =>
+                    {
+                        chunk_resp = Some(r);
+                        break;
+                    }
+                    Ok(r) => {
+                        let status = r.status();
+                        last_status = Some(status);
+                        if !is_retryable_status(status) {
+                            tracing::warn!(
+                                url,
+                                pos,
+                                chunk_end,
+                                status = %status,
+                                "ranged upstream failed with non-retryable status"
+                            );
+                            if !headers_sent {
+                                return send_upstream_error(writer, Some(status), false).await;
+                            }
+                            return Ok(false);
+                        }
+                        tracing::debug!(
                             pos,
                             chunk_end,
                             status = %status,
-                            "ranged upstream failed with non-retryable status"
+                            attempt,
+                            "ranged upstream status"
                         );
-                        if !headers_sent {
-                            return send_upstream_error(writer, Some(status)).await;
-                        }
-                        return Ok(());
                     }
-                    tracing::debug!(
-                        pos,
-                        chunk_end,
-                        status = %status,
-                        attempt,
-                        "ranged upstream status"
-                    );
+                    Err(err) => {
+                        last_status = None;
+                        tracing::debug!(
+                            pos,
+                            chunk_end,
+                            error = %err,
+                            attempt,
+                            "ranged upstream request failed"
+                        );
+                    }
                 }
-                Err(err) => {
-                    last_status = None;
-                    tracing::debug!(
-                        pos,
-                        chunk_end,
-                        error = %err,
-                        attempt,
-                        "ranged upstream request failed"
-                    );
+                if attempt < MAX_RETRIES && chunk_started.elapsed() < MAX_RETRY_ELAPSED {
+                    tokio::time::sleep(retry_backoff(attempt)).await;
+                } else {
+                    break;
                 }
             }
-            if attempt < MAX_RETRIES && chunk_started.elapsed() < MAX_RETRY_ELAPSED {
-                tokio::time::sleep(retry_backoff(attempt)).await;
-            } else {
-                break;
-            }
-        }
 
-        let Some(r) = chunk_resp else {
-            tracing::warn!(
-                url,
-                pos,
-                chunk_end,
-                status = ?last_status,
-                "ranged upstream exhausted retries"
-            );
-            if !headers_sent {
-                return send_upstream_error(writer, last_status).await;
-            }
-            return Ok(());
+            let Some(r) = chunk_resp else {
+                tracing::warn!(
+                    url,
+                    pos,
+                    chunk_end,
+                    status = ?last_status,
+                    "ranged upstream exhausted retries"
+                );
+                if !headers_sent {
+                    return send_upstream_error(writer, last_status, false).await;
+                }
+                return Ok(false);
+            };
+            r
         };
 
         if !headers_sent {
             let RangeResponse::Body { .. } =
-                write_ranged_head(writer, total, mime, range_header, false).await?
+                write_ranged_head(writer, total, mime, range_header, false, false).await?
             else {
-                return Ok(());
+                return Ok(false);
             };
             headers_sent = true;
         }
@@ -1889,7 +2324,7 @@ async fn serve_stream<W: AsyncWriteExt + Unpin>(
             let slice = &bytes[..bytes.len().min(remaining)];
             if let Err(err) = writer.write_all(slice).await {
                 tracing::debug!(pos, error = %err, "ranged client disconnected");
-                return Ok(());
+                return Ok(false);
             }
             pos += slice.len() as u64;
             if pos > end {
@@ -1901,14 +2336,15 @@ async fn serve_stream<W: AsyncWriteExt + Unpin>(
             stalls += 1;
             if stalls > MAX_STALLS {
                 tracing::warn!(pos, chunk_end, "ranged stream exceeded stall limit");
-                return Ok(());
+                return Ok(false);
             }
         } else {
             stalls = 0;
         }
     }
 
-    writer.flush().await
+    writer.flush().await?;
+    Ok(false)
 }
 
 #[cfg(test)]
@@ -2112,7 +2548,7 @@ https://cdn.example.com/abs/seg2.m4s
         let map_id: u64 = map_uri.strip_prefix(&prefix).unwrap().parse().unwrap();
         match proxy.get_entry(map_id) {
             Some(StreamEntry::Pass { url, .. }) => {
-                assert_eq!(url, "https://cdn.example.com/hls/variant/init.mp4")
+                assert_eq!(url.as_ref(), "https://cdn.example.com/hls/variant/init.mp4")
             }
             _ => panic!("expected Pass entry for init map"),
         }
@@ -2134,7 +2570,7 @@ https://cdn.example.com/abs/seg2.m4s
         let seg1_id: u64 = segments[0].strip_prefix(&prefix).unwrap().parse().unwrap();
         match proxy.get_entry(seg1_id) {
             Some(StreamEntry::Pass { url, .. }) => {
-                assert_eq!(url, "https://cdn.example.com/hls/variant/seg1.m4s")
+                assert_eq!(url.as_ref(), "https://cdn.example.com/hls/variant/seg1.m4s")
             }
             _ => panic!("expected Pass entry for seg1"),
         }
@@ -2622,7 +3058,7 @@ https://cdn.example.com/seg/103.ts
 
         assert_eq!(proxy.register_pass(init_url), initial_proxy_url);
         match proxy.get_entry(initial_id) {
-            Some(StreamEntry::Pass { url, .. }) => assert_eq!(url, init_url),
+            Some(StreamEntry::Pass { url, .. }) => assert_eq!(url.as_ref(), init_url),
             _ => panic!("expected touched init entry to remain active"),
         }
 
@@ -3122,5 +3558,98 @@ https://cdn.example.com/seg/103.ts
         assert!(!reg.hls_by_url.contains_key(&first_hls_url));
         assert!(reg.get(newest_id).is_some());
         assert!(reg.long_lived_seq.len() <= MAX_LONG_LIVED_REMOTE);
+    }
+
+    #[tokio::test]
+    async fn keep_alive_serves_two_requests_and_style_css_asset() {
+        let js = b"/* js */";
+        let css = b"body { color: #fff; }";
+        let proxy = StreamProxy::start_with_assets(
+            StreamHttpClients::single(reqwest::Client::new()),
+            js,
+            css,
+        )
+        .await
+        .unwrap();
+
+        let mut sock = TcpStream::connect(("127.0.0.1", proxy.port()))
+            .await
+            .unwrap();
+        sock.write_all(
+            b"GET /assets/hls.min.js HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n\
+              GET /assets/style.css HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+        )
+        .await
+        .unwrap();
+        let mut raw = Vec::new();
+        sock.read_to_end(&mut raw).await.unwrap();
+        let text = String::from_utf8(raw).unwrap();
+        assert!(text.contains("application/javascript; charset=utf-8"), "{text}");
+        assert!(text.contains("Connection: keep-alive\r\n"), "{text}");
+        assert!(text.contains("text/css; charset=utf-8"), "{text}");
+        assert!(text.contains("Cache-Control: public, max-age=86400\r\n"), "{text}");
+        assert!(text.ends_with("body { color: #fff; }"), "{text}");
+
+        let resp = reqwest::Client::new()
+            .get(proxy.style_css_url())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers().get(CONTENT_TYPE).and_then(|v| v.to_str().ok()),
+            Some("text/css; charset=utf-8")
+        );
+        assert_eq!(resp.bytes().await.unwrap().as_ref(), css);
+    }
+
+    #[tokio::test]
+    async fn register_hls_with_options_and_manifest_skips_upstream_fetch() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_port = upstream.local_addr().unwrap().port();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = Arc::clone(&hits);
+        let server_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = upstream.accept().await else {
+                    break;
+                };
+                hits_srv.fetch_add(1, Ordering::SeqCst);
+                let _ = read_http_request_head(&mut sock).await;
+                let _ = sock
+                    .write_all(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    .await;
+            }
+        });
+
+        let proxy = StreamProxy::start(reqwest::Client::new(), b"")
+            .await
+            .unwrap();
+        let url = format!("http://127.0.0.1:{upstream_port}/master.m3u8");
+        let master = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=2000000,CODECS=\"avc1.640028\",RESOLUTION=1280x720\nvideo/720.m3u8\n";
+        let local_url = proxy.register_hls_with_options_and_manifest(
+            &url,
+            720,
+            None,
+            "h264",
+            false,
+            yt_core::StreamSource::VisionOs.user_agent(),
+            Some((url.clone(), master.to_string())),
+        );
+
+        let body = reqwest::Client::new()
+            .get(&local_url)
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(body.starts_with("#EXTM3U"), "{body}");
+        assert!(body.contains(&format!("{}/h/", proxy.base_url())), "{body}");
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+        server_task.abort();
     }
 }

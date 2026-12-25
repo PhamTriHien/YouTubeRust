@@ -120,9 +120,10 @@ pub(crate) fn observe_infinite_sentinel(sentinel_id: &str) -> document::Eval {
                         }}
                     }}, {{ root, rootMargin: '360px 0px' }});
                     io.observe(sentinel);
+                }} else {{
+                    root.addEventListener('scroll', check, {{ passive: true }});
+                    window.addEventListener('resize', check, {{ passive: true }});
                 }}
-                root.addEventListener('scroll', check, {{ passive: true }});
-                window.addEventListener('resize', check, {{ passive: true }});
                 rafId = requestAnimationFrame(check);
             }};
             window[key] = cleanup;
@@ -211,6 +212,43 @@ fn cloud_recent_suggestions(auth: AuthState, filter: &str, limit: usize) -> Vec<
             is_history: true,
         })
         .collect()
+}
+
+#[component]
+fn QueueNavButton(ui_lang: String, on_open: EventHandler<()>) -> Element {
+    let player = use_context::<PlayerState>();
+    let queue_len = player.queue.read().len();
+    rsx! {
+        button {
+            class: "icon-btn",
+            r#type: "button",
+            title: crate::i18n::tr(&ui_lang, "Playback queue"),
+            onclick: move |_| on_open.call(()),
+            IconQueue {}
+            if queue_len > 0 {
+                span { class: "badge-count", "{queue_len}" }
+            }
+        }
+    }
+}
+
+#[component]
+fn NotifNavButton(ui_lang: String, on_toggle: EventHandler<()>) -> Element {
+    let auth = use_context::<AuthState>();
+    let unseen_count = (auth.unseen_notifs)();
+    rsx! {
+        button {
+            class: "icon-btn",
+            r#type: "button",
+            title: crate::i18n::tr(&ui_lang, "Notifications"),
+            aria_label: crate::i18n::tr(&ui_lang, "Notifications"),
+            onclick: move |_| on_toggle.call(()),
+            IconBell {}
+            if unseen_count > 0 {
+                span { class: "badge-count", "{unseen_count}" }
+            }
+        }
+    }
 }
 
 #[component]
@@ -332,9 +370,7 @@ pub fn TopBar() -> Element {
 
     let suggest_items = suggests.read().clone();
     let active_suggest_idx = highlighted_idx();
-    let queue_len = player.queue.read().len();
     let active_uploads = (auth.active_uploads)();
-    let unseen_count = (auth.unseen_notifs)();
     let signed_in = (auth.signed_in)();
     let has_web = (auth.has_web)();
     let has_tv = (auth.has_tv)();
@@ -627,6 +663,7 @@ pub fn TopBar() -> Element {
                                         class: "suggest-item",
                                         style: "{bg_style}",
                                         onmousedown: move |e: MouseEvent| e.prevent_default(),
+                                        onpointerdown: move |e: PointerEvent| e.prevent_default(),
                                         onclick: move |_| {
                                             query.set(picked.clone());
                                             submit_pick(picked.clone());
@@ -679,11 +716,9 @@ pub fn TopBar() -> Element {
                     }
                 }
 
-                button {
-                    class: "icon-btn",
-                    r#type: "button",
-                    title: crate::i18n::tr(&ui_lang, "Playback queue"),
-                    onclick: move |_| {
+                QueueNavButton {
+                    ui_lang: ui_lang.clone(),
+                    on_open: move |_| {
                         let next_seq = *seq.peek() + 1;
                         seq.set(next_seq);
                         highlighted_idx.set(None);
@@ -693,19 +728,12 @@ pub fn TopBar() -> Element {
                         let cur = *player.show_queue.peek();
                         player.show_queue.set(!cur);
                     },
-                    IconQueue {}
-                    if queue_len > 0 {
-                        span { class: "badge-count", "{queue_len}" }
-                    }
                 }
 
                 if has_web {
-                    button {
-                        class: "icon-btn",
-                        r#type: "button",
-                        title: crate::i18n::tr(&ui_lang, "Notifications"),
-                        aria_label: crate::i18n::tr(&ui_lang, "Notifications"),
-                        onclick: {
+                    NotifNavButton {
+                        ui_lang: ui_lang.clone(),
+                        on_toggle: {
                             let yt = ctx.yt.clone();
                             move |_| {
                                 let next_seq = *seq.peek() + 1;
@@ -746,10 +774,6 @@ pub fn TopBar() -> Element {
                                 }
                             }
                         },
-                        IconBell {}
-                        if unseen_count > 0 {
-                            span { class: "badge-count", "{unseen_count}" }
-                        }
                     }
                 }
 
@@ -893,7 +917,7 @@ pub fn TopBar() -> Element {
                                                 }
                                             },
                                             if let Some(av) = &item.channel_avatar {
-                                                img { class: "avatar-xs", src: "{av}", loading: "lazy" }
+                                                img { class: "avatar-xs", src: "{av}", loading: "lazy", decoding: "async" }
                                             }
                                             div { style: "flex: 1; min-width: 0;",
                                                 div { style: "font-size: 13px; font-weight: 500;", "{item.title}" }
@@ -902,7 +926,7 @@ pub fn TopBar() -> Element {
                                                 }
                                             }
                                             if let Some(th) = &item.thumbnail {
-                                                img { class: "notif-thumb", src: "{th}", loading: "lazy" }
+                                                img { class: "notif-thumb", src: "{th}", loading: "lazy", decoding: "async" }
                                             }
                                             if !was_read {
                                                 button {
@@ -1045,7 +1069,7 @@ pub fn TopBar() -> Element {
                             show_account_menu.set(next_open);
                         },
                         if let Some(av) = account.as_ref().and_then(|a| a.avatar.as_ref()).filter(|s| !s.is_empty()) {
-                            img { src: "{av}", alt: "Account" }
+                            img { src: "{av}", alt: "Account", decoding: "async" }
                         } else {
                             "{account_initial}"
                         }
@@ -1060,7 +1084,7 @@ pub fn TopBar() -> Element {
                                     div {
                                         style: "display: flex; align-items: center; gap: 10px; padding: 6px 6px 10px; border-bottom: 1px solid var(--border); margin-bottom: 8px;",
                                         if let Some(av) = account.as_ref().and_then(|a| a.avatar.as_ref()).filter(|s| !s.is_empty()) {
-                                            img { class: "avatar-sm", src: "{av}", alt: "Account" }
+                                            img { class: "avatar-sm", src: "{av}", alt: "Account", decoding: "async" }
                                         } else {
                                             div {
                                                 class: "avatar-btn",
@@ -1113,6 +1137,7 @@ pub fn TopBar() -> Element {
                                                     let ctx_sw = ctx.clone();
                                                     rsx! {
                                                         button {
+                                                            key: "acc-{acc_id}",
                                                             class: "popover-item",
                                                             r#type: "button",
                                                             disabled: account_busy(),
@@ -1149,7 +1174,7 @@ pub fn TopBar() -> Element {
                                                             },
                                                             div { style: "display: flex; align-items: center; gap: 8px; min-width: 0;",
                                                                 if let Some(av) = &disp_av {
-                                                                    img { class: "avatar-xs", src: "{av}", loading: "lazy" }
+                                                                    img { class: "avatar-xs", src: "{av}", loading: "lazy", decoding: "async" }
                                                                 } else {
                                                                     div {
                                                                         class: "avatar-xs",
@@ -1190,10 +1215,17 @@ pub fn TopBar() -> Element {
                                         {
                                             let page_id = ch.page_id.clone();
                                             let session_index = ch.session_index;
+                                            let ch_key = format!(
+                                                "{}-{}-{}",
+                                                page_id.as_deref().unwrap_or(""),
+                                                session_index,
+                                                ch.name
+                                            );
                                             let yt = ctx.yt.clone();
                                             let store = ctx.store.clone();
                                             rsx! {
                                                 button {
+                                                    key: "ch-{ch_key}",
                                                     class: "popover-item",
                                                     r#type: "button",
                                                     disabled: account_busy() || !has_web,
@@ -1247,7 +1279,7 @@ pub fn TopBar() -> Element {
                                                     },
                                                     div { style: "display: flex; align-items: center; gap: 8px; min-width: 0;",
                                                         if let Some(av) = &ch.avatar {
-                                                            img { class: "avatar-xs", src: "{av}", loading: "lazy" }
+                                                            img { class: "avatar-xs", src: "{av}", loading: "lazy", decoding: "async" }
                                                         }
                                                         div { style: "min-width: 0; text-align: left;",
                                                             div { style: "font-size: 13px; font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;", "{ch.name}" }
@@ -1689,7 +1721,7 @@ pub fn Sidebar() -> Element {
                                 title: "{sub.name}",
                                 onclick: move |_| nav.navigate(Route::Channel { channel_id: cid_click.clone() }),
                                 if let Some(av) = &sub.avatar {
-                                    img { class: "avatar-xs", src: "{av}", loading: "lazy" }
+                                    img { class: "avatar-xs", src: "{av}", loading: "lazy", decoding: "async" }
                                 } else {
                                     span {
                                         class: "avatar-xs",

@@ -6,11 +6,67 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::sync::Semaphore;
 use url::Url;
 use yt_core::VideoItem;
 use yt_core::json::{compact_number, relative_from_ts, s};
 
 const MAX_BRANDING_CACHE: usize = 4_000;
+const MAX_SPONSOR_CACHE: usize = 256;
+const MAX_RYD_CACHE: usize = 256;
+const SERVICE_CACHE_TTL: Duration = Duration::from_secs(15 * 60);
+const DEARROW_CONCURRENCY: usize = 8;
+
+fn cache_get_ttl<V: Clone>(
+    cache: &HashMap<String, (Instant, V)>,
+    key: &str,
+    ttl: Duration,
+) -> Option<V> {
+    let (ts, val) = cache.get(key)?;
+    (ts.elapsed() < ttl).then(|| val.clone())
+}
+
+fn cache_put_ttl<V>(
+    cache: &mut HashMap<String, (Instant, V)>,
+    key: String,
+    val: V,
+    max_entries: usize,
+    ttl: Duration,
+) {
+    cache.retain(|_, (ts, _)| ts.elapsed() < ttl);
+    if cache.len() >= max_entries && !cache.contains_key(&key) {
+        let mut oldest: Vec<(String, Instant)> = cache
+            .iter()
+            .map(|(k, (ts, _))| (k.clone(), *ts))
+            .collect();
+        oldest.sort_unstable_by_key(|(_, ts)| *ts);
+        let remove_count = (oldest.len() / 2).max(1);
+        for (k, _) in oldest.into_iter().take(remove_count) {
+            cache.remove(&k);
+        }
+    }
+    cache.insert(key, (Instant::now(), val));
+}
+
+fn branding_cache_insert(
+    cache: &mut HashMap<String, (Option<DeArrowBranding>, Instant)>,
+    key: String,
+    val: Option<DeArrowBranding>,
+) {
+    if cache.len() >= MAX_BRANDING_CACHE && !cache.contains_key(&key) {
+        let mut oldest: Vec<(String, Instant)> = cache
+            .iter()
+            .map(|(k, (_, ts))| (k.clone(), *ts))
+            .collect();
+        oldest.sort_unstable_by_key(|(_, ts)| *ts);
+        let remove_count = (oldest.len() / 2).max(1);
+        for (k, _) in oldest.into_iter().take(remove_count) {
+            cache.remove(&k);
+        }
+    }
+    cache.insert(key, (val, Instant::now()));
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum ServiceError {
@@ -124,10 +180,16 @@ pub struct RydVotes {
     pub rating: f64,
 }
 
+type BrandingCache = HashMap<String, (Option<DeArrowBranding>, Instant)>;
+type SponsorCache = HashMap<String, (Instant, Vec<SponsorSegment>)>;
+
 #[derive(Clone)]
 pub struct ServicesClient {
     http: Arc<RwLock<reqwest::Client>>,
-    branding_cache: Arc<Mutex<HashMap<String, Option<DeArrowBranding>>>>,
+    branding_cache: Arc<Mutex<BrandingCache>>,
+    dearrow_sem: Arc<Semaphore>,
+    sponsor_cache: Arc<Mutex<SponsorCache>>,
+    ryd_cache: Arc<Mutex<HashMap<String, (Instant, RydVotes)>>>,
 }
 
 impl ServicesClient {
@@ -135,6 +197,9 @@ impl ServicesClient {
         Self {
             http: Arc::new(RwLock::new(http)),
             branding_cache: Arc::new(Mutex::new(HashMap::new())),
+            dearrow_sem: Arc::new(Semaphore::new(DEARROW_CONCURRENCY)),
+            sponsor_cache: Arc::new(Mutex::new(HashMap::new())),
+            ryd_cache: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -156,9 +221,13 @@ impl ServicesClient {
             return Ok(Vec::new());
         }
         let cats_json = serde_json::to_string(categories)?;
+        let trimmed_server = server.trim_end_matches('/');
+        let cache_key = format!("{trimmed_server}|{cats_json}|{video_id}");
+        if let Some(cached) = cache_get_ttl(&self.sponsor_cache.lock(), &cache_key, SERVICE_CACHE_TTL) {
+            return Ok(cached);
+        }
         let base = format!(
-            "{}/api/skipSegments/{}",
-            server.trim_end_matches('/'),
+            "{trimmed_server}/api/skipSegments/{}",
             sha_prefix(video_id)
         );
         let mut url = Url::parse(&base)?;
@@ -175,6 +244,13 @@ impl ServicesClient {
             .await?;
         let status = resp.status();
         if status == reqwest::StatusCode::NOT_FOUND {
+            cache_put_ttl(
+                &mut self.sponsor_cache.lock(),
+                cache_key,
+                Vec::new(),
+                MAX_SPONSOR_CACHE,
+                SERVICE_CACHE_TTL,
+            );
             return Ok(Vec::new());
         }
         let body = resp.text().await?;
@@ -215,6 +291,13 @@ impl ServicesClient {
             }
         }
         out.sort_by(|a, b| a.start.total_cmp(&b.start));
+        cache_put_ttl(
+            &mut self.sponsor_cache.lock(),
+            cache_key,
+            out.clone(),
+            MAX_SPONSOR_CACHE,
+            SERVICE_CACHE_TTL,
+        );
         Ok(out)
     }
 
@@ -286,13 +369,21 @@ impl ServicesClient {
     }
 
     pub fn branding_cached(&self, video_id: &str) -> Option<Option<DeArrowBranding>> {
-        self.branding_cache.lock().get(video_id).cloned()
+        self.branding_cache
+            .lock()
+            .get(video_id)
+            .map(|(val, _)| val.clone())
     }
 
     pub async fn dearrow_branding(&self, video_id: &str) -> Option<DeArrowBranding> {
         if video_id.is_empty() {
             return None;
         }
+        if let Some(cached) = self.branding_cached(video_id) {
+            return cached;
+        }
+
+        let _permit = self.dearrow_sem.acquire().await.ok()?;
         if let Some(cached) = self.branding_cached(video_id) {
             return cached;
         }
@@ -306,24 +397,32 @@ impl ServicesClient {
             .await
             .ok()?;
         let status = resp.status();
-        let res = if status == reqwest::StatusCode::NOT_FOUND {
-            None
-        } else if status.is_success() {
-            let v: Value = resp.json().await.ok()?;
-            parse_dearrow_entry(&v, video_id)
-        } else {
+        if status == reqwest::StatusCode::NOT_FOUND {
+            branding_cache_insert(&mut self.branding_cache.lock(), video_id.to_string(), None);
             return None;
-        };
-
-        let mut cache = self.branding_cache.lock();
-        if cache.len() >= MAX_BRANDING_CACHE && !cache.contains_key(video_id) {
-            cache.clear();
         }
-        cache.insert(video_id.to_string(), res.clone());
+        if !status.is_success() {
+            return None;
+        }
+        let v: Value = resp.json().await.ok()?;
+        let res = parse_dearrow_entry(&v, video_id);
+        let mut cache = self.branding_cache.lock();
+        if let Some(obj) = v.as_object() {
+            for (sib_id, entry_val) in obj {
+                let parsed = parse_dearrow_value(entry_val);
+                branding_cache_insert(&mut cache, sib_id.clone(), parsed);
+            }
+        }
+        if !cache.contains_key(video_id) {
+            branding_cache_insert(&mut cache, video_id.to_string(), res.clone());
+        }
         res
     }
 
     pub async fn ryd_votes(&self, video_id: &str) -> Result<RydVotes> {
+        if let Some(cached) = cache_get_ttl(&self.ryd_cache.lock(), video_id, SERVICE_CACHE_TTL) {
+            return Ok(cached);
+        }
         let mut url = Url::parse("https://returnyoutubedislikeapi.com/votes")?;
         url.query_pairs_mut().append_pair("videoId", video_id);
         let url_str = url.to_string();
@@ -344,12 +443,20 @@ impl ServicesClient {
         }
 
         let v: Value = serde_json::from_str(&body)?;
-        Ok(RydVotes {
+        let votes = RydVotes {
             likes: v.get("likes").and_then(Value::as_u64).unwrap_or(0),
             dislikes: v.get("dislikes").and_then(Value::as_u64).unwrap_or(0),
             views: v.get("viewCount").and_then(Value::as_u64).unwrap_or(0),
             rating: v.get("rating").and_then(Value::as_f64).unwrap_or(0.0),
-        })
+        };
+        cache_put_ttl(
+            &mut self.ryd_cache.lock(),
+            video_id.to_string(),
+            votes.clone(),
+            MAX_RYD_CACHE,
+            SERVICE_CACHE_TTL,
+        );
+        Ok(votes)
     }
 
     pub async fn channel_rss(&self, channel_id: &str) -> Result<(String, Vec<VideoItem>)> {
@@ -455,8 +562,7 @@ fn pick_top_dearrow_entry(arr: &[Value]) -> Option<&Value> {
     Some(top)
 }
 
-fn parse_dearrow_entry(v: &Value, video_id: &str) -> Option<DeArrowBranding> {
-    let e = v.get(video_id)?;
+fn parse_dearrow_value(e: &Value) -> Option<DeArrowBranding> {
     let title = e
         .get("titles")
         .and_then(Value::as_array)
@@ -477,6 +583,10 @@ fn parse_dearrow_entry(v: &Value, video_id: &str) -> Option<DeArrowBranding> {
         title,
         thumbnail_time,
     })
+}
+
+fn parse_dearrow_entry(v: &Value, video_id: &str) -> Option<DeArrowBranding> {
+    v.get(video_id).and_then(parse_dearrow_value)
 }
 
 fn parse_rss_xml(channel_id: &str, xml: &str) -> (String, Vec<VideoItem>) {

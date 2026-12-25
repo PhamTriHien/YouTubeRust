@@ -326,18 +326,6 @@ pub fn SubscriptionsPage() -> Element {
                     span { class: "card-sub", "{progress_text()}" }
                 }
                 button {
-                    class: if cur_source == "manage" { "btn btn-primary" } else { "btn" },
-                    onclick: move |_| {
-                        if *source_mode.peek() == "manage" {
-                            source_mode.set("youtube");
-                        } else {
-                            source_mode.set("manage");
-                        }
-                    },
-                    IconShield { size: 15 }
-                    span { {crate::i18n::tr(&ui_lang, "Manage")} }
-                }
-                button {
                     class: "btn",
                     disabled: syncing(),
                     onclick: {
@@ -443,7 +431,7 @@ pub fn SubscriptionsPage() -> Element {
                                     }
                                 },
                                 if let Some(av) = sub.avatar.as_deref().filter(|s| !s.trim().is_empty()) {
-                                    img { class: "avatar-xs", src: "{av}", loading: "lazy" }
+                                    img { class: "avatar-xs", src: "{av}", loading: "lazy", decoding: "async" }
                                 } else {
                                     span {
                                         class: "avatar-xs",
@@ -474,7 +462,7 @@ pub fn SubscriptionsPage() -> Element {
                 }
             }
         } else if yt_loading() {
-            div { class: "status-box", {crate::i18n::tr(&ui_lang, "Loading...")} }
+            crate::ui::cards::VideoSkeletonGrid { count: 8 }
         } else {
             if visible_yt.is_empty() {
                 if !raw_yt.is_empty() && (settings.hide_shorts || only_unwatched || ch_filter.is_some()) {

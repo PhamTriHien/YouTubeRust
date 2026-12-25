@@ -601,7 +601,7 @@ pub fn LibraryPage(initial_tab: String) -> Element {
                         }
                     }
                 } else if remote_hist_loading() {
-                    div { class: "status-box", {crate::i18n::tr(&ui_lang, "Loading...")} }
+                    crate::ui::cards::VideoSkeletonGrid { count: 8 }
                 } else if filtered_remote_hist.is_empty() {
                     if !q_lower.is_empty() {
                         div { class: "status-box", {crate::i18n::tr(&ui_lang, "No matching videos.")} }
@@ -796,7 +796,7 @@ pub fn LibraryPage(initial_tab: String) -> Element {
                         if let Some(err) = cloud_error {
                             {render_cloud_error_box(&ui_lang, &err, last_pl_key, remote_pl_reload)}
                         } else if cloud_loading && owned.is_empty() {
-                            div { class: "status-box", {crate::i18n::tr(&ui_lang, "Loading...")} }
+                            crate::ui::cards::VideoSkeletonGrid { count: 8 }
                         } else if owned.is_empty() {
                             div { class: "status-box", {crate::i18n::tr(&ui_lang, "No YouTube playlists found.")} }
                         } else {
@@ -822,7 +822,7 @@ pub fn LibraryPage(initial_tab: String) -> Element {
                                                     },
                                                     div { class: "thumb-wrap", style: "margin-bottom: 8px;",
                                                         if let Some(thumb) = thumb_src {
-                                                            img { class: "thumb-img", src: "{thumb}", loading: "lazy" }
+                                                            img { class: "thumb-img", src: "{thumb}", loading: "lazy", decoding: "async" }
                                                         } else {
                                                             div {
                                                                 class: "thumb-img",
@@ -1022,7 +1022,7 @@ pub fn LibraryPage(initial_tab: String) -> Element {
                         if let Some(err) = cloud_error {
                             {render_cloud_error_box(&ui_lang, &err, last_pl_key, remote_pl_reload)}
                         } else if cloud_loading && saved.is_empty() {
-                            div { class: "status-box", {crate::i18n::tr(&ui_lang, "Loading...")} }
+                            crate::ui::cards::VideoSkeletonGrid { count: 8 }
                         } else if saved.is_empty() {
                             div { class: "status-box", {crate::i18n::tr(&ui_lang, "No saved playlists yet.")} }
                         } else {

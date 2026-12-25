@@ -405,6 +405,8 @@ pub struct StreamInfo {
     pub storyboard: Option<Storyboard>,
     pub source: StreamSource,
     pub hls_only: bool,
+    #[serde(skip)]
+    pub hls_master_manifest: Option<(String, String)>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

@@ -435,6 +435,7 @@ pub struct Store {
     data_dir: PathBuf,
     db: Mutex<Connection>,
     settings: RwLock<Arc<Settings>>,
+    accounts_vault: RwLock<Option<AccountsVault>>,
     write_lock: Mutex<()>,
 }
 
@@ -458,40 +459,47 @@ impl Store {
             }
         }
         let conn = open_checked(&db_path)?;
-        conn.execute_batch(&format!("PRAGMA journal_mode=WAL; {TABLES}"))?;
-        for alter in [
-            "ALTER TABLE downloads ADD COLUMN subtitle_path TEXT",
-            "ALTER TABLE downloads ADD COLUMN subtitle_lang TEXT",
-            "ALTER TABLE downloads ADD COLUMN audio_lang TEXT",
-            "ALTER TABLE uploads ADD COLUMN thumbnail_staged INTEGER NOT NULL DEFAULT 0",
-            "ALTER TABLE uploads ADD COLUMN account_id TEXT NOT NULL DEFAULT ''",
-        ] {
-            if let Err(err) = conn.execute(alter, []) {
-                let msg = err.to_string();
-                if !msg.contains("duplicate column name") {
-                    return Err(err.into());
+        conn.execute_batch(&format!(
+            "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA temp_store=MEMORY; PRAGMA busy_timeout=5000; {TABLES}"
+        ))?;
+        let user_version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        if user_version < 1 {
+            for alter in [
+                "ALTER TABLE downloads ADD COLUMN subtitle_path TEXT",
+                "ALTER TABLE downloads ADD COLUMN subtitle_lang TEXT",
+                "ALTER TABLE downloads ADD COLUMN audio_lang TEXT",
+                "ALTER TABLE uploads ADD COLUMN thumbnail_staged INTEGER NOT NULL DEFAULT 0",
+                "ALTER TABLE uploads ADD COLUMN account_id TEXT NOT NULL DEFAULT ''",
+            ] {
+                if let Err(err) = conn.execute(alter, []) {
+                    let msg = err.to_string();
+                    if !msg.contains("duplicate column name") {
+                        return Err(err.into());
+                    }
                 }
             }
-        }
 
-        let had_legacy: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN ('playlists','playlist_items','saved_playlists','subscriptions','history','search_history','feed_cache')",
-            [],
-            |r| r.get(0),
-        )?;
-        conn.execute_batch(
-            "DROP TABLE IF EXISTS playlists;
-             DROP TABLE IF EXISTS playlist_items;
-             DROP TABLE IF EXISTS saved_playlists;
-             DROP TABLE IF EXISTS subscriptions;
-             DROP TABLE IF EXISTS history;
-             DROP TABLE IF EXISTS search_history;
-             DROP TABLE IF EXISTS feed_cache;
-             DELETE FROM kv WHERE key LIKE 'rating:%' OR key LIKE 'recommend%' OR key = 'sub_manager_whitelist';",
-        )?;
-        if had_legacy > 0 {
-            let _ = conn.execute_batch("VACUUM;");
+            let had_legacy: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN ('playlists','playlist_items','saved_playlists','subscriptions','history','search_history','feed_cache')",
+                [],
+                |r| r.get(0),
+            )?;
+            conn.execute_batch(
+                "DROP TABLE IF EXISTS playlists;
+                 DROP TABLE IF EXISTS playlist_items;
+                 DROP TABLE IF EXISTS saved_playlists;
+                 DROP TABLE IF EXISTS subscriptions;
+                 DROP TABLE IF EXISTS history;
+                 DROP TABLE IF EXISTS search_history;
+                 DROP TABLE IF EXISTS feed_cache;
+                 DELETE FROM kv WHERE key LIKE 'rating:%' OR key LIKE 'recommend%' OR key = 'sub_manager_whitelist';",
+            )?;
+            if had_legacy > 0 {
+                let _ = conn.execute_batch("VACUUM;");
+            }
+            conn.execute_batch("PRAGMA user_version = 1;")?;
         }
+        let accounts_vault = load_accounts_vault_conn(&conn);
 
         let settings_path = data_dir.join("settings.json");
         let from_file = std::fs::read_to_string(&settings_path)
@@ -518,6 +526,7 @@ impl Store {
             data_dir,
             db: Mutex::new(conn),
             settings: RwLock::new(Arc::new(settings)),
+            accounts_vault: RwLock::new(Some(accounts_vault)),
             write_lock: Mutex::new(()),
         }))
     }
@@ -627,6 +636,7 @@ impl Store {
     pub fn auth_session_save(&self, session: Option<&yt_core::AuthSession>) {
         let conn = self.db.lock();
         save_auth_session_conn(&conn, session);
+        *self.accounts_vault.write() = None;
     }
 
     pub fn studio_oauth_load(&self) -> Option<yt_core::StudioOAuthTokens> {
@@ -637,16 +647,37 @@ impl Store {
     pub fn studio_oauth_save(&self, tokens: Option<&yt_core::StudioOAuthTokens>) {
         let conn = self.db.lock();
         save_studio_oauth_conn(&conn, tokens);
+        *self.accounts_vault.write() = None;
+    }
+
+    fn load_vault_cached(&self, conn: &Connection) -> AccountsVault {
+        if let Some(vault) = self.accounts_vault.read().as_ref() {
+            return vault.clone();
+        }
+        let vault = load_accounts_vault_conn(conn);
+        *self.accounts_vault.write() = Some(vault.clone());
+        vault
     }
 
     pub fn accounts_vault_load(&self) -> AccountsVault {
+        if let Some(vault) = self.accounts_vault.read().as_ref() {
+            return vault.clone();
+        }
         let conn = self.db.lock();
-        load_accounts_vault_conn(&conn)
+        let vault = load_accounts_vault_conn(&conn);
+        *self.accounts_vault.write() = Some(vault.clone());
+        vault
     }
 
     pub fn accounts_vault_save(&self, vault: &AccountsVault) {
+        let _guard = self.write_lock.lock();
+        self.accounts_vault_save_locked(vault);
+    }
+
+    pub(crate) fn accounts_vault_save_locked(&self, vault: &AccountsVault) {
         let conn = self.db.lock();
         save_accounts_vault_conn(&conn, vault);
+        *self.accounts_vault.write() = Some(vault.clone());
     }
 
     pub fn sessions_match_same_account(
@@ -664,9 +695,10 @@ impl Store {
     ) -> (String, AccountsVault) {
         let _guard = self.write_lock.lock();
         let conn = self.db.lock();
-        let mut vault = load_accounts_vault_conn(&conn);
+        let mut vault = self.load_vault_cached(&conn);
         let res = upsert_and_activate_in_vault(&mut vault, session, studio_oauth, merge_into_active);
         save_accounts_vault_conn(&conn, &vault);
+        *self.accounts_vault.write() = Some(vault.clone());
         (res, vault)
     }
 
@@ -677,7 +709,7 @@ impl Store {
     ) -> AccountsVault {
         let _guard = self.write_lock.lock();
         let conn = self.db.lock();
-        let mut vault = load_accounts_vault_conn(&conn);
+        let mut vault = self.load_vault_cached(&conn);
         match session.filter(|s| session_has_credentials(s)) {
             Some(s) => {
                 if let Some(active_id) = vault.active_id.as_deref()
@@ -702,19 +734,21 @@ impl Store {
             }
         }
         save_accounts_vault_conn(&conn, &vault);
+        *self.accounts_vault.write() = Some(vault.clone());
         vault
     }
 
     pub fn account_switch(&self, account_id: &str) -> Option<(SavedAccount, AccountsVault)> {
         let _guard = self.write_lock.lock();
         let conn = self.db.lock();
-        let mut vault = load_accounts_vault_conn(&conn);
+        let mut vault = self.load_vault_cached(&conn);
         let idx = vault.accounts.iter().position(|a| a.id == account_id)?;
         let now_ms = monotonic_now_ms(&vault.accounts);
         vault.accounts[idx].last_used_at = now_ms;
         vault.active_id = Some(account_id.to_string());
         let chosen = vault.accounts[idx].clone();
         save_accounts_vault_conn(&conn, &vault);
+        *self.accounts_vault.write() = Some(vault.clone());
         Some((chosen, vault))
     }
 
@@ -724,7 +758,7 @@ impl Store {
     ) -> (Option<SavedAccount>, Option<SavedAccount>, AccountsVault) {
         let _guard = self.write_lock.lock();
         let conn = self.db.lock();
-        let mut vault = load_accounts_vault_conn(&conn);
+        let mut vault = self.load_vault_cached(&conn);
         let Some(pos) = vault.accounts.iter().position(|a| a.id == account_id) else {
             let active = active_account_cloned(&vault);
             return (None, active, vault);
@@ -739,6 +773,7 @@ impl Store {
                 .map(|(_, acc)| acc.id.clone());
         }
         save_accounts_vault_conn(&conn, &vault);
+        *self.accounts_vault.write() = Some(vault.clone());
         let new_active = active_account_cloned(&vault);
         (Some(removed), new_active, vault)
     }
@@ -746,10 +781,11 @@ impl Store {
     pub fn account_clear_all(&self) -> (Vec<SavedAccount>, AccountsVault) {
         let _guard = self.write_lock.lock();
         let conn = self.db.lock();
-        let mut vault = load_accounts_vault_conn(&conn);
+        let mut vault = self.load_vault_cached(&conn);
         let removed = std::mem::take(&mut vault.accounts);
         vault.active_id = None;
         save_accounts_vault_conn(&conn, &vault);
+        *self.accounts_vault.write() = Some(vault.clone());
         (removed, vault)
     }
 
@@ -2372,6 +2408,7 @@ pub(crate) mod tests {
         store.auth_session_save(Some(&legacy_sess));
         store.studio_oauth_save(Some(&legacy_studio));
 
+        let store = Store::open(dir.path().to_path_buf()).unwrap();
         let migrated = store.accounts_vault_load();
         assert_eq!(migrated.accounts.len(), 1);
         assert_eq!(migrated.active_id.as_deref(), Some(migrated.accounts[0].id.as_str()));
@@ -2397,6 +2434,7 @@ pub(crate) mod tests {
         dirty.active_id = Some("nonexistent_id".into());
         save_kv_json(&store.db.lock(), AUTH_ACCOUNTS_KV_KEY, &dirty).unwrap();
 
+        let store = Store::open(dir.path().to_path_buf()).unwrap();
         let sanitized = store.accounts_vault_load();
         assert_eq!(sanitized.accounts.len(), 1);
         assert!(sanitized.active_id.is_none());
@@ -2570,5 +2608,34 @@ pub(crate) mod tests {
         };
         assert!(Store::sessions_match_same_account(&d, &e));
         assert!(!Store::sessions_match_same_account(&a, &d));
+    }
+
+    #[test]
+    fn store_sets_user_version_and_keeps_accounts_vault_cache_consistent() {
+        let dir = TempDir::new("user_version_vault_cache");
+        let store = Store::open(dir.path().to_path_buf()).unwrap();
+        let version: i64 = store
+            .db
+            .lock()
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, 1);
+
+        let sess = yt_core::AuthSession {
+            web: Some(yt_core::WebCookieSession {
+                user_session_id: Some("cached_uid".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let (id, vault) = store.account_upsert_and_activate(sess, None, false);
+        assert_eq!(vault.active_id.as_deref(), Some(id.as_str()));
+        assert_eq!(store.accounts_vault_load(), vault);
+
+        let (_, _) = store.account_clear_all();
+        assert!(store.accounts_vault_load().accounts.is_empty());
+
+        let reopened = Store::open(dir.path().to_path_buf()).unwrap();
+        assert!(reopened.accounts_vault_load().accounts.is_empty());
     }
 }

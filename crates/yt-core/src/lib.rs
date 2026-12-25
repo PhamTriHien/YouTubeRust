@@ -12,6 +12,7 @@ pub mod types;
 #[cfg(feature = "browser-login")]
 pub use auth::detected_browser_name;
 pub use auth::{AuthSession, TvOAuthTokens, WatchtimeSession, WebCookieSession};
+use config::build_api_http_client;
 pub use config::{
     BROWSER_UA, ClientConfig, IpFamily, REGION_ALL, StreamHttpClients, WORLD_REGIONS,
     build_api_http_clients, build_http_client, build_stream_http_clients, effective_gl,
@@ -37,17 +38,35 @@ use parking_lot::{Mutex, RwLock};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
+
+const PAGE_CACHE_MAX_ENTRIES: usize = 32;
+const PAGE_CACHE_TTL: Duration = Duration::from_secs(120);
+
+pub(crate) struct CachedStreamEntry {
+    pub(crate) info: StreamInfo,
+    pub(crate) inserted_at: Instant,
+    pub(crate) earliest_expire: Option<u64>,
+}
+
+#[derive(Clone)]
+pub(crate) enum PageCacheValue {
+    HomeFeed(HomeFeedPage),
+    Page(Page),
+    Channel(ChannelPage),
+    Playlist(PlaylistPage),
+}
 
 pub(crate) struct YtClientInner {
-    pub(crate) api_clients: RwLock<config::StreamHttpClients>,
+    pub(crate) api_client: RwLock<reqwest::Client>,
     pub(crate) stream_clients: RwLock<config::StreamHttpClients>,
     pub(crate) system_proxy: RwLock<Option<String>>,
     pub(crate) network_epoch: AtomicU64,
     pub(crate) config: RwLock<ClientConfig>,
     pub(crate) visitor_cache: tokio::sync::Mutex<Option<(String, Instant, u64)>>,
     pub(crate) ios_visitor: Mutex<String>,
-    pub(crate) stream_cache: Mutex<HashMap<String, (StreamInfo, Instant)>>,
+    pub(crate) stream_cache: Mutex<HashMap<String, CachedStreamEntry>>,
+    pub(crate) page_cache: RwLock<HashMap<String, (Instant, PageCacheValue)>>,
     pub(crate) inflight_streams: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     pub(crate) po_provider: Arc<dyn PoTokenProvider>,
     pub(crate) auth: RwLock<auth::AuthSession>,
@@ -69,19 +88,37 @@ pub struct YtClient {
 
 impl YtClient {
     pub fn new(config: ClientConfig) -> Result<Self> {
-        Self::with_po_provider(config, Arc::new(ColdStartPoTokenProvider))
+        Self::new_with_system_proxy(config, None)
+    }
+
+    pub fn new_with_system_proxy(
+        config: ClientConfig,
+        system_proxy: Option<String>,
+    ) -> Result<Self> {
+        let normalized = system_proxy
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let api_client = build_api_http_client(&config, normalized.as_deref())?;
+        let stream_clients = build_stream_http_clients(&config, normalized.as_deref())?;
+        Ok(Self::from_parts(
+            config,
+            api_client,
+            stream_clients,
+            normalized,
+            Arc::new(ColdStartPoTokenProvider),
+        ))
     }
 
     fn from_parts(
         config: ClientConfig,
-        api_clients: StreamHttpClients,
+        api_client: reqwest::Client,
         stream_clients: StreamHttpClients,
         system_proxy: Option<String>,
         po_provider: Arc<dyn PoTokenProvider>,
     ) -> Self {
         Self {
             inner: Arc::new(YtClientInner {
-                api_clients: RwLock::new(api_clients),
+                api_client: RwLock::new(api_client),
                 stream_clients: RwLock::new(stream_clients),
                 system_proxy: RwLock::new(system_proxy),
                 network_epoch: AtomicU64::new(1),
@@ -89,6 +126,7 @@ impl YtClient {
                 visitor_cache: tokio::sync::Mutex::new(None),
                 ios_visitor: Mutex::new(String::new()),
                 stream_cache: Mutex::new(HashMap::new()),
+                page_cache: RwLock::new(HashMap::new()),
                 inflight_streams: Mutex::new(HashMap::new()),
                 po_provider,
                 auth: RwLock::new(auth::AuthSession::default()),
@@ -109,11 +147,11 @@ impl YtClient {
         config: ClientConfig,
         po_provider: Arc<dyn PoTokenProvider>,
     ) -> Result<Self> {
-        let api_clients = build_api_http_clients(&config, None)?;
+        let api_client = build_api_http_client(&config, None)?;
         let stream_clients = build_stream_http_clients(&config, None)?;
         Ok(Self::from_parts(
             config,
-            api_clients,
+            api_client,
             stream_clients,
             None,
             po_provider,
@@ -131,17 +169,56 @@ impl YtClient {
     pub fn detached_client(&self) -> Self {
         let config = self.config();
         let system_proxy = self.inner.system_proxy.read().clone();
-        let api_clients = build_api_http_clients(&config, system_proxy.as_deref())
-            .unwrap_or_else(|_| self.api_http_clients());
+        let api_client = build_api_http_client(&config, system_proxy.as_deref())
+            .unwrap_or_else(|_| self.http_client());
         let stream_clients = build_stream_http_clients(&config, system_proxy.as_deref())
             .unwrap_or_else(|_| self.stream_http_clients());
         Self::from_parts(
             config,
-            api_clients,
+            api_client,
             stream_clients,
             system_proxy,
             Arc::clone(&self.inner.po_provider),
         )
+    }
+
+    pub fn clear_page_cache(&self) {
+        self.inner.page_cache.write().clear();
+    }
+
+    pub(crate) fn page_cache_get(&self, key: &str) -> Option<PageCacheValue> {
+        let cache = self.inner.page_cache.read();
+        let (ts, val) = cache.get(key)?;
+        (ts.elapsed() < PAGE_CACHE_TTL).then(|| val.clone())
+    }
+
+    pub(crate) fn page_cache_put(&self, key: String, val: PageCacheValue) {
+        let mut cache = self.inner.page_cache.write();
+        cache.retain(|_, (ts, _)| ts.elapsed() < PAGE_CACHE_TTL);
+        if cache.len() >= PAGE_CACHE_MAX_ENTRIES
+            && !cache.contains_key(&key)
+            && let Some(oldest_key) = cache
+                .iter()
+                .min_by_key(|(_, (ts, _))| *ts)
+                .map(|(k, _)| k.clone())
+        {
+            cache.remove(&oldest_key);
+        }
+        cache.insert(key, (Instant::now(), val));
+    }
+
+    pub(crate) fn maybe_capture_visitor(&self, response: &serde_json::Value) {
+        if let Some(v) = response
+            .pointer("/responseContext/visitorData")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let mut slot = self.inner.ios_visitor.lock();
+            if slot.is_empty() {
+                *slot = v.to_string();
+            }
+        }
     }
 
     pub fn swap_account_session(
@@ -153,6 +230,7 @@ impl YtClient {
         *self.inner.auth.write() = session.unwrap_or_default();
         *self.inner.studio_oauth.write() = studio_oauth;
         self.clear_stream_cache();
+        self.clear_page_cache();
         self.inner.history_removal_tokens.lock().clear();
         *self.inner.studio_bootstrap.write() = None;
         self.inner.auth_dirty.store(false, Ordering::SeqCst);
@@ -178,15 +256,11 @@ impl YtClient {
     }
 
     pub fn http_client(&self) -> reqwest::Client {
-        self.inner.api_clients.read().default_client()
+        self.inner.api_client.read().clone()
     }
 
     pub fn stream_http_clients(&self) -> StreamHttpClients {
         self.inner.stream_clients.read().clone()
-    }
-
-    pub(crate) fn api_http_clients(&self) -> StreamHttpClients {
-        self.inner.api_clients.read().clone()
     }
 
     pub(crate) fn network_epoch(&self) -> u64 {
@@ -198,9 +272,9 @@ impl YtClient {
     }
 
     fn rebuild_clients(&self, cfg: &ClientConfig, sys_proxy: Option<&str>) -> Result<()> {
-        let api_clients = build_api_http_clients(cfg, sys_proxy)?;
+        let api_client = build_api_http_client(cfg, sys_proxy)?;
         let stream_clients = build_stream_http_clients(cfg, sys_proxy)?;
-        *self.inner.api_clients.write() = api_clients;
+        *self.inner.api_client.write() = api_client;
         *self.inner.stream_clients.write() = stream_clients;
         Ok(())
     }
@@ -217,6 +291,7 @@ impl YtClient {
         *self.inner.system_proxy.write() = normalized;
         self.bump_network_epoch();
         self.clear_stream_cache();
+        self.clear_page_cache();
         self.inner.ios_visitor.lock().clear();
         Ok(true)
     }
@@ -227,6 +302,7 @@ impl YtClient {
         self.rebuild_clients(&cfg, sys_proxy.as_deref())?;
         self.bump_network_epoch();
         self.clear_stream_cache();
+        self.clear_page_cache();
         self.inner.ios_visitor.lock().clear();
         Ok(())
     }
@@ -252,6 +328,7 @@ impl YtClient {
             self.clear_stream_cache();
             self.inner.ios_visitor.lock().clear();
         }
+        self.clear_page_cache();
         *self.inner.config.write() = new_config;
         Ok(())
     }
@@ -352,7 +429,11 @@ mod tests {
 
         client.inner.stream_cache.lock().insert(
             "dQw4w9WgXcQ".into(),
-            (StreamInfo::default(), Instant::now()),
+            CachedStreamEntry {
+                info: StreamInfo::default(),
+                inserted_at: Instant::now(),
+                earliest_expire: None,
+            },
         );
         client
             .inner
@@ -409,5 +490,39 @@ mod tests {
         assert!(client.studio_oauth().is_none());
         assert!(!client.take_auth_dirty());
         assert!(!client.take_studio_oauth_dirty());
+    }
+
+    #[test]
+    fn page_cache_invalidates_on_clear_account_config_and_reset() {
+        let client = YtClient::new_with_system_proxy(
+            ClientConfig::default(),
+            Some("http://127.0.0.1:9".into()),
+        )
+        .unwrap();
+        assert!(!client
+            .set_system_proxy(Some("http://127.0.0.1:9".into()))
+            .unwrap());
+
+        client.page_cache_put("k1".into(), PageCacheValue::Page(Page::default()));
+        assert!(client.page_cache_get("k1").is_some());
+        client.clear_page_cache();
+        assert!(client.page_cache_get("k1").is_none());
+
+        client.page_cache_put("k2".into(), PageCacheValue::Page(Page::default()));
+        client.swap_account_session(None, None);
+        assert!(client.page_cache_get("k2").is_none());
+
+        client.page_cache_put("k3".into(), PageCacheValue::Page(Page::default()));
+        client
+            .update_config(ClientConfig {
+                language: "vi".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(client.page_cache_get("k3").is_none());
+
+        client.page_cache_put("k4".into(), PageCacheValue::Page(Page::default()));
+        client.reset_network_state().unwrap();
+        assert!(client.page_cache_get("k4").is_none());
     }
 }

@@ -10,7 +10,7 @@ use std::collections::HashSet;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use yt_core::innertube::default_thumb;
 use yt_core::json::{compact_number, format_duration};
 use yt_core::{
@@ -46,13 +46,22 @@ fn ActiveChaptersPanel(chapters: Vec<Chapter>) -> Element {
     let mut expanded = use_signal(|| false);
     let ui_lang = nav.settings.read().ui_language.clone();
 
-    let now_secs = *player.current_time.read();
-    let active_idx = chapters
-        .iter()
-        .enumerate()
-        .filter(|(_, c)| c.start <= now_secs + 0.5)
-        .max_by(|(_, a), (_, b)| a.start.total_cmp(&b.start))
-        .map(|(i, _)| i);
+    let starts: Vec<f64> = chapters.iter().map(|c| c.start).collect();
+    let mut starts_sig = use_signal(|| starts.clone());
+    if *starts_sig.peek() != starts {
+        starts_sig.set(starts);
+    }
+    let active_idx = use_memo(move || {
+        let now_secs = *player.current_time.read();
+        starts_sig
+            .read()
+            .iter()
+            .enumerate()
+            .filter(|(_, start)| **start <= now_secs + 0.5)
+            .max_by(|(_, a), (_, b)| a.total_cmp(b))
+            .map(|(i, _)| i)
+    });
+    let cur_active_idx = active_idx();
 
     let total = chapters.len();
     let show_all = expanded() || total <= 8;
@@ -77,7 +86,7 @@ fn ActiveChaptersPanel(chapters: Vec<Chapter>) -> Element {
                     let start = ch.start;
                     let ctitle = ch.title.clone();
                     let ts = format_duration(start as u64);
-                    let is_active = active_idx == Some(idx);
+                    let is_active = cur_active_idx == Some(idx);
                     rsx! {
                         button {
                             class: if is_active { "chapter-row active" } else { "chapter-row" },
@@ -90,6 +99,7 @@ fn ActiveChaptersPanel(chapters: Vec<Chapter>) -> Element {
                                     src: "{thumb}",
                                     alt: "{ctitle}",
                                     loading: "lazy",
+                                    decoding: "async",
                                     style: "width: 64px; height: 36px; object-fit: cover; border-radius: 4px; flex-shrink: 0; background: var(--bg-card);",
                                 }
                             }
@@ -183,13 +193,25 @@ fn TranscriptSidebarPanel(
         });
     });
 
-    let now_ms = (*player.current_time.read() * 1000.0).max(0.0) as u64;
-    let tr_opt = transcript_data.read().clone();
-    let q = transcript_filter().trim().to_lowercase();
-
-    let (total_cues, filtered, active_cue_idx) = if let Some(tr) = &tr_opt {
-        let mut active_idx = None;
+    let filtered_cues = use_memo(move || {
+        let q = transcript_filter.read().trim().to_lowercase();
+        let tr_guard = transcript_data.read();
+        let Some(tr) = tr_guard.as_ref() else {
+            return (0usize, std::rc::Rc::new(Vec::<(usize, u64, String)>::new()));
+        };
         let mut items = Vec::new();
+        for (i, c) in tr.cues.iter().enumerate() {
+            if q.is_empty() || c.text.to_lowercase().contains(&q) {
+                items.push((i, c.start_ms, c.text.clone()));
+            }
+        }
+        (tr.cues.len(), std::rc::Rc::new(items))
+    });
+
+    let active_cue_idx = use_memo(move || {
+        let now_ms = (*player.current_time.read() * 1000.0).max(0.0) as u64;
+        let tr_guard = transcript_data.read();
+        let tr = tr_guard.as_ref()?;
         for (i, c) in tr.cues.iter().enumerate() {
             let next_start = tr.cues.get(i + 1).map(|nx| nx.start_ms);
             let is_active = now_ms >= c.start_ms
@@ -199,25 +221,28 @@ fn TranscriptSidebarPanel(
                     next_start.is_none_or(|ns| now_ms < ns)
                 };
             if is_active {
-                active_idx = Some(i);
-            }
-            if q.is_empty() || c.text.to_lowercase().contains(&q) {
-                items.push((i, c.start_ms, is_active, c.text.clone()));
+                return Some(i);
             }
         }
-        (tr.cues.len(), items, active_idx)
-    } else {
-        (0, Vec::new(), None)
-    };
+        None
+    });
 
-    if auto_scroll() && active_cue_idx != *last_scrolled_cue.peek() {
-        last_scrolled_cue.set(active_cue_idx);
-        if active_cue_idx.is_some() {
-            let _ = document::eval(
-                "requestAnimationFrame(() => { const box = document.querySelector('.transcript-cues'); const el = box && box.querySelector('.transcript-cue.active'); if (box && el) { const br = box.getBoundingClientRect(); const er = el.getBoundingClientRect(); const top = box.scrollTop + (er.top - br.top) - (box.clientHeight - el.offsetHeight) / 2; const behavior = (window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches) ? 'auto' : 'smooth'; box.scrollTo({ top: Math.max(0, top), behavior }); } });",
-            );
+    use_effect(move || {
+        let cur_active = active_cue_idx();
+        if *auto_scroll.read() && cur_active != *last_scrolled_cue.peek() {
+            last_scrolled_cue.set(cur_active);
+            if cur_active.is_some() {
+                let _ = document::eval(
+                    "requestAnimationFrame(() => { const box = document.querySelector('.transcript-cues'); const el = box && box.querySelector('.transcript-cue.active'); if (box && el) { const br = box.getBoundingClientRect(); const er = el.getBoundingClientRect(); const top = box.scrollTop + (er.top - br.top) - (box.clientHeight - el.offsetHeight) / 2; const behavior = (window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches) ? 'auto' : 'smooth'; box.scrollTo({ top: Math.max(0, top), behavior }); } });",
+                );
+            }
         }
-    }
+    });
+
+    let has_transcript_data = transcript_data.read().is_some();
+    let q_empty = transcript_filter.read().trim().is_empty();
+    let (total_cues, filtered) = filtered_cues();
+    let cur_active_cue = active_cue_idx();
 
     let match_count = filtered.len();
     let ui_lang = nav.settings.read().ui_language.clone();
@@ -288,24 +313,30 @@ fn TranscriptSidebarPanel(
                     class: "card-sub",
                     style: "display: inline-flex; align-items: center; gap: 4px; cursor: pointer; font-size: 12px;",
                     input {
+                        class: "toggle-switch",
                         r#type: "checkbox",
                         checked: auto_scroll(),
                         onchange: move |e| auto_scroll.set(e.checked()),
                     }
                     {tr(&ui_lang, "Auto-scroll")}
                 }
-                if let Some(tr_data) = &tr_opt {
+                if has_transcript_data {
                     div { class: "row-gap", style: "gap: 4px;",
                         button {
                             class: "btn",
                             style: "padding: 4px 8px; font-size: 12px;",
                             r#type: "button",
                             onclick: {
-                                let plain = tr_data.to_plain_text();
                                 let lang = ui_lang.clone();
                                 move |_| {
-                                    super::copy_to_clipboard(&plain);
-                                    action_status.set(Some((false, tr(&lang, "Copied transcript").into())));
+                                    let plain = transcript_data
+                                        .peek()
+                                        .as_ref()
+                                        .map(|tr_data| tr_data.to_plain_text());
+                                    if let Some(plain) = plain {
+                                        super::copy_to_clipboard(&plain);
+                                        action_status.set(Some((false, tr(&lang, "Copied transcript").into())));
+                                    }
                                 }
                             },
                             {tr(&ui_lang, "Copy All")}
@@ -316,15 +347,23 @@ fn TranscriptSidebarPanel(
                             r#type: "button",
                             onclick: {
                                 let store = ctx.store.clone();
-                                let vtt = tr_data.to_vtt();
-                                let lang = if tr_data.lang.is_empty() { "sub".to_string() } else { tr_data.lang.clone() };
                                 let vid = video_id.clone();
                                 let u_lang = ui_lang.clone();
                                 move |_| {
-                                    let fname = format!("{vid}_{lang}.vtt");
-                                    match store.export_to_file(&fname, vtt.as_bytes()) {
-                                        Ok(path) => action_status.set(Some((false, format!("{} {}", tr(&u_lang, "Saved to"), path.display())))),
-                                        Err(e) => action_status.set(Some((true, e))),
+                                    let payload = transcript_data.peek().as_ref().map(|tr_data| {
+                                        let lang = if tr_data.lang.is_empty() {
+                                            "sub".to_string()
+                                        } else {
+                                            tr_data.lang.clone()
+                                        };
+                                        (lang, tr_data.to_vtt())
+                                    });
+                                    if let Some((lang, vtt)) = payload {
+                                        let fname = format!("{vid}_{lang}.vtt");
+                                        match store.export_to_file(&fname, vtt.as_bytes()) {
+                                            Ok(path) => action_status.set(Some((false, format!("{} {}", tr(&u_lang, "Saved to"), path.display())))),
+                                            Err(e) => action_status.set(Some((true, e))),
+                                        }
                                     }
                                 }
                             },
@@ -336,15 +375,23 @@ fn TranscriptSidebarPanel(
                             r#type: "button",
                             onclick: {
                                 let store = ctx.store.clone();
-                                let srt = tr_data.to_srt();
-                                let lang = if tr_data.lang.is_empty() { "sub".to_string() } else { tr_data.lang.clone() };
                                 let vid = video_id.clone();
                                 let u_lang = ui_lang.clone();
                                 move |_| {
-                                    let fname = format!("{vid}_{lang}.srt");
-                                    match store.export_to_file(&fname, srt.as_bytes()) {
-                                        Ok(path) => action_status.set(Some((false, format!("{} {}", tr(&u_lang, "Saved to"), path.display())))),
-                                        Err(e) => action_status.set(Some((true, e))),
+                                    let payload = transcript_data.peek().as_ref().map(|tr_data| {
+                                        let lang = if tr_data.lang.is_empty() {
+                                            "sub".to_string()
+                                        } else {
+                                            tr_data.lang.clone()
+                                        };
+                                        (lang, tr_data.to_srt())
+                                    });
+                                    if let Some((lang, srt)) = payload {
+                                        let fname = format!("{vid}_{lang}.srt");
+                                        match store.export_to_file(&fname, srt.as_bytes()) {
+                                            Ok(path) => action_status.set(Some((false, format!("{} {}", tr(&u_lang, "Saved to"), path.display())))),
+                                            Err(e) => action_status.set(Some((true, e))),
+                                        }
                                     }
                                 }
                             },
@@ -361,7 +408,7 @@ fn TranscriptSidebarPanel(
                     value: "{transcript_filter()}",
                     oninput: move |e| transcript_filter.set(e.value()),
                 }
-                if !q.is_empty() {
+                if !q_empty {
                     span { class: "card-sub", style: "font-size: 12px; white-space: nowrap;",
                         if match_count == 1 {
                             {format!("1 {}", tr(&ui_lang, "match"))}
@@ -394,14 +441,17 @@ fn TranscriptSidebarPanel(
                         },
                         {tr(&ui_lang, "Retry")}
                     }
-                } else if tr_opt.is_some() {
+                } else if has_transcript_data {
                     if total_cues == 0 {
                         div { class: "card-sub", {tr(&ui_lang, "No transcript cues available.")} }
                     } else if filtered.is_empty() {
                         div { class: "card-sub", {tr(&ui_lang, "No matching cues.")} }
                     } else {
-                        for (i, start_ms, active, cue_text) in filtered {
+                        for (i, start_ms, cue_text) in filtered.iter() {
                             {
+                                let i = *i;
+                                let start_ms = *start_ms;
+                                let active = cur_active_cue == Some(i);
                                 let ts = format_duration(start_ms / 1000);
                                 let seek_secs = start_ms as f64 / 1000.0;
                                 rsx! {
@@ -503,8 +553,7 @@ pub fn WatchPage(
     let mut last_escape_tick = use_signal(|| *nav.escape_tick.peek());
 
     let mut dl_snapshot = use_signal(|| ctx.downloads.snapshot());
-    let mut dl_poll_seq = use_signal(|| 0u64);
-    let mut dl_poll_tick = use_signal(|| 0u64);
+    let mut last_chat_scroll_check = use_signal(|| None::<Instant>);
 
     let mut prop_start = use_signal(|| start_secs);
     if *prop_start.peek() != start_secs {
@@ -532,68 +581,38 @@ pub fn WatchPage(
         }
     });
 
-    // Lightweight periodic download status polling when Download popover is open or a job for this video is active.
-    let vid_dl = video_id.clone();
     let mgr_dl = Arc::clone(&ctx.downloads);
     let alive_dl = Arc::clone(&alive);
-    use_effect(move || {
-        let menu_open = show_download_menu();
-        let _tick = dl_poll_tick();
-        let snap = mgr_dl.snapshot();
-        let has_active_for_vid = snap.iter().any(|j| {
-            j.video.id == vid_dl
-                && matches!(
-                    j.status,
-                    DownloadStatus::Queued
-                        | DownloadStatus::Downloading
-                        | DownloadStatus::Finalizing
-                )
-        });
-        dl_snapshot.set(snap);
-
-        let next_seq = *dl_poll_seq.peek() + 1;
-        dl_poll_seq.set(next_seq);
-        if !menu_open && !has_active_for_vid {
-            return;
-        }
-        let mgr_bg = Arc::clone(&mgr_dl);
-        let vid_bg = vid_dl.clone();
-        let alive_bg = Arc::clone(&alive_dl);
+    use_hook(move || {
         spawn(async move {
+            let mut rx = mgr_dl.subscribe();
             loop {
-                tokio::time::sleep(Duration::from_millis(800)).await;
-                if !alive_bg.load(Ordering::SeqCst) || *dl_poll_seq.peek() != next_seq {
+                if !alive_dl.load(Ordering::SeqCst) {
                     break;
                 }
-                let next_snap = mgr_bg.snapshot();
-                let still_active = next_snap.iter().any(|j| {
-                    j.video.id == vid_bg
-                        && matches!(
-                            j.status,
-                            DownloadStatus::Queued
-                                | DownloadStatus::Downloading
-                                | DownloadStatus::Finalizing
-                        )
-                });
-                dl_snapshot.set(next_snap);
-                if !*show_download_menu.peek() && !still_active {
+                let next_snap = mgr_dl.snapshot();
+                if *dl_snapshot.peek() != next_snap {
+                    dl_snapshot.set(next_snap);
+                }
+                if rx.changed().await.is_err() {
                     break;
                 }
             }
         });
     });
 
-    // Fetch YouTube playlist memberships for the current video on mount / auth change.
     let vid_mem = video_id.clone();
     let ctx_mem = ctx.clone();
     let alive_mem = Arc::clone(&alive);
     use_effect(move || {
         let has_web_now = *auth.has_web.read();
         let auth_ver = *auth.version.read();
+        let menu_open = show_playlist_menu();
         if *remote_pl_auth_ver.peek() != auth_ver {
             remote_pl_auth_ver.set(auth_ver);
             remote_playlists.set(None);
             remote_pl_loading.set(false);
+            membership_loaded_for.set(None);
             membership_playlists.write().clear();
             wl_remote_saved.set(None);
             remote_added_ids.write().clear();
@@ -603,6 +622,9 @@ pub fn WatchPage(
             wl_remote_saved.set(None);
             membership_playlists.write().clear();
             remote_added_ids.write().clear();
+            return;
+        }
+        if !menu_open {
             return;
         }
         let key = (vid_mem.clone(), auth_ver);
@@ -1238,6 +1260,7 @@ pub fn WatchPage(
                     img {
                         class: "avatar-sm",
                         src: "{av}",
+                        decoding: "async",
                         style: "width: 40px; height: 40px; cursor: pointer;",
                         onclick: {
                             let cid = channel_id.clone();
@@ -1359,6 +1382,7 @@ pub fn WatchPage(
                                                         let is_cur = notif_pref() == Some(kind);
                                                         rsx! {
                                                             button {
+                                                                key: "notif-{label_key}",
                                                                 class: "popover-item",
                                                                 r#type: "button",
                                                                 disabled: notif_busy(),
@@ -1785,9 +1809,10 @@ pub fn WatchPage(
                                                                         } else {
                                                                             downloads.pause(&jid);
                                                                         }
-                                                                        dl_snapshot.set(downloads.snapshot());
-                                                                        let next_t = *dl_poll_tick.peek() + 1;
-                                                                        dl_poll_tick.set(next_t);
+                                                                        let next_snap = downloads.snapshot();
+                                                                        if *dl_snapshot.peek() != next_snap {
+                                                                            dl_snapshot.set(next_snap);
+                                                                        }
                                                                     }
                                                                 },
                                                                 if is_paused {
@@ -1807,7 +1832,10 @@ pub fn WatchPage(
                                                                 let jid = jid.clone();
                                                                 move |_| {
                                                                     downloads.cancel(&jid);
-                                                                    dl_snapshot.set(downloads.snapshot());
+                                                                    let next_snap = downloads.snapshot();
+                                                                    if *dl_snapshot.peek() != next_snap {
+                                                                        dl_snapshot.set(next_snap);
+                                                                    }
                                                                     show_download_menu.set(false);
                                                                 }
                                                             },
@@ -1849,9 +1877,10 @@ pub fn WatchPage(
                                                                 audio_lang,
                                                                 codec_pref: st.codec_pref.clone(),
                                                             });
-                                                            dl_snapshot.set(downloads.snapshot());
-                                                            let next_t = *dl_poll_tick.peek() + 1;
-                                                            dl_poll_tick.set(next_t);
+                                                            let next_snap = downloads.snapshot();
+                                                            if *dl_snapshot.peek() != next_snap {
+                                                                dl_snapshot.set(next_snap);
+                                                            }
                                                             show_dl_formats.set(false);
                                                             show_download_menu.set(false);
                                                             action_status.set(Some((
@@ -2253,6 +2282,14 @@ pub fn WatchPage(
                     div {
                         class: "chat-messages",
                         onscroll: move |_| {
+                            let now = Instant::now();
+                            if last_chat_scroll_check
+                                .peek()
+                                .is_some_and(|prev| now.duration_since(prev) < Duration::from_millis(150))
+                            {
+                                return;
+                            }
+                            last_chat_scroll_check.set(Some(now));
                             spawn(async move {
                                 let mut eval = document::eval(
                                     "const el = document.querySelector('.chat-messages'); dioxus.send(el ? (el.scrollHeight - el.scrollTop - el.clientHeight <= 60) : true);",
@@ -2310,6 +2347,7 @@ pub fn WatchPage(
                                                 class: "avatar-xs",
                                                 src: "{photo}",
                                                 loading: "lazy",
+                                                decoding: "async",
                                                 style: "vertical-align: middle; margin-right: 6px;",
                                             }
                                         }
@@ -2334,6 +2372,7 @@ pub fn WatchPage(
                                                                 src: "{url}",
                                                                 alt: "{alt_txt}",
                                                                 title: "{alt_txt}",
+                                                                decoding: "async",
                                                             }
                                                         }
                                                     }
@@ -2436,6 +2475,7 @@ pub fn WatchPage(
                         class: "card-sub",
                         style: "display: inline-flex; align-items: center; gap: 6px; cursor: pointer;",
                         input {
+                            class: "toggle-switch",
                             r#type: "checkbox",
                             checked: settings.autoplay_next,
                             onchange: {
@@ -2466,7 +2506,8 @@ pub fn WatchPage(
                             .map(|i| i + 1)
                             .unwrap_or(0);
                         let total_pl = pl_items.len();
-                        let pl_items_all = pl_items.clone();
+                        let pl_items = std::rc::Rc::new(pl_items);
+                        let pl_items_all = std::rc::Rc::clone(&pl_items);
                         rsx! {
                             div { class: "panel-card",
                                 div { class: "row-gap", style: "justify-content: space-between; margin-bottom: 8px;",
@@ -2509,7 +2550,7 @@ pub fn WatchPage(
                                             onclick: {
                                                 let lang = ui_lang.clone();
                                                 move |_| {
-                                                    for v in &pl_items_all {
+                                                    for v in pl_items_all.iter() {
                                                         player.enqueue_end(v.clone());
                                                     }
                                                     action_status.set(Some((false, format!("{} {}", pl_items_all.len(), tr(&lang, "videos added to queue")))));
@@ -2525,7 +2566,7 @@ pub fn WatchPage(
                                             let pid_nav = pl_id.clone();
                                             let vid_id = pv.id.clone();
                                             let is_cur = pv.id == video_id;
-                                            let pl_items_click = pl_items.clone();
+                                            let pl_items_click = std::rc::Rc::clone(&pl_items);
                                             rsx! {
                                                 div {
                                                     class: "related-item",
@@ -2536,11 +2577,11 @@ pub fn WatchPage(
                                                     },
                                                     key: "pl-{pv.id}-{pidx}",
                                                     onclick: move |_| {
-                                                        player.set_queue_and_play(pl_items_click.clone(), pidx, Some(pid_nav.clone()));
+                                                        player.set_queue_and_play((*pl_items_click).clone(), pidx, Some(pid_nav.clone()));
                                                         nav.navigate(Route::watch(vid_id.clone(), Some(pid_nav.clone())));
                                                     },
                                                     div { class: "thumb-wrap",
-                                                        img { class: "thumb-img", src: "{pv.thumbnail}", loading: "lazy" }
+                                                        img { class: "thumb-img", src: "{pv.thumbnail}", loading: "lazy", decoding: "async" }
                                                         if let Some(dur) = &pv.duration_text {
                                                             span { class: "badge-duration", "{dur}" }
                                                         }
@@ -2576,7 +2617,7 @@ pub fn WatchPage(
                                         nav.navigate(Route::watch(vid_id.clone(), None));
                                     },
                                     div { class: "thumb-wrap",
-                                        img { class: "thumb-img", src: "{rv.thumbnail}", loading: "lazy" }
+                                        img { class: "thumb-img", src: "{rv.thumbnail}", loading: "lazy", decoding: "async" }
                                         if rv.is_live {
                                             span { class: "badge-duration badge-live", {tr(&ui_lang, "LIVE")} }
                                         } else if let Some(dur) = &rv.duration_text {
@@ -2627,7 +2668,7 @@ pub fn WatchPage(
                                     },
                                     div { class: "thumb-wrap",
                                         if let Some(thumb) = thumb_opt {
-                                            img { class: "thumb-img", src: "{thumb}", loading: "lazy" }
+                                            img { class: "thumb-img", src: "{thumb}", loading: "lazy", decoding: "async" }
                                         } else {
                                             div {
                                                 class: "thumb-img",

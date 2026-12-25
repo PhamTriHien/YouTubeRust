@@ -1495,11 +1495,12 @@ impl YtClient {
     pub async fn data_api_upload_chunk(
         &self,
         session_uri: &str,
-        mut chunk: Vec<u8>,
+        chunk: impl Into<bytes::Bytes>,
         start: u64,
         total: u64,
         mime_type: &str,
     ) -> Result<StudioChunkResult> {
+        let chunk: bytes::Bytes = chunk.into();
         if total > 0 && chunk.is_empty() {
             return Err(YtError::Api(
                 "upload chunk cannot be empty when total file size is positive".into(),
@@ -1532,16 +1533,11 @@ impl YtClient {
                 .bearer_auth(&token)
                 .header(reqwest::header::CONTENT_TYPE, content_type);
             req = if let Some(end_idx) = end {
-                let payload = if attempt == 0 {
-                    chunk.clone()
-                } else {
-                    std::mem::take(&mut chunk)
-                };
                 req.header(
                     reqwest::header::CONTENT_RANGE,
                     format!("bytes {start}-{end_idx}/{total}"),
                 )
-                .body(payload)
+                .body(chunk.clone())
             } else {
                 req.header(reqwest::header::CONTENT_LENGTH, "0")
             };
