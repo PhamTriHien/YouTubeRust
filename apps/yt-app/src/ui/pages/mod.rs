@@ -615,19 +615,29 @@ fn navigate_resolved_url(nav: &mut NavState, resolved: ResolvedUrl) {
     }
 }
 
-pub(super) fn render_rich_segments(
+pub(super) fn render_rich_segments_opts(
     segments: &[RichSegment],
     mut player: PlayerState,
     mut nav: NavState,
     yt: yt_core::YtClient,
+    enable_timestamps: bool,
 ) -> Element {
+    let on_watch = matches!(nav.current(), Route::Watch { .. });
+    let active_duration = if enable_timestamps && on_watch {
+        *player.duration.read()
+    } else {
+        0.0
+    };
     rsx! {
         for (idx, seg) in segments.iter().cloned().enumerate() {
             match seg {
                 RichSegment::Plain(txt) => rsx! {
                     span { key: "rp-{idx}", "{txt}" }
                 },
-                RichSegment::Timestamp { label, secs } => rsx! {
+                RichSegment::Timestamp { label, secs }
+                    if enable_timestamps
+                        && (!on_watch || active_duration <= 0.0 || secs <= active_duration) =>
+                rsx! {
                     button {
                         key: "rt-{idx}",
                         class: "rich-ts",
@@ -638,6 +648,9 @@ pub(super) fn render_rich_segments(
                         },
                         "{label}"
                     }
+                },
+                RichSegment::Timestamp { label, .. } => rsx! {
+                    span { key: "rt-{idx}", "{label}" }
                 },
                 RichSegment::Link(url) => rsx! {
                     a {
@@ -716,14 +729,33 @@ pub(super) fn render_rich_segments(
     }
 }
 
+pub(super) fn render_rich_segments(
+    segments: &[RichSegment],
+    player: PlayerState,
+    nav: NavState,
+    yt: yt_core::YtClient,
+) -> Element {
+    render_rich_segments_opts(segments, player, nav, yt, true)
+}
+
+pub fn render_rich_text_opts(
+    text: &str,
+    player: PlayerState,
+    nav: NavState,
+    yt: yt_core::YtClient,
+    enable_timestamps: bool,
+) -> Element {
+    let segments = parse_rich_segments(text);
+    render_rich_segments_opts(&segments, player, nav, yt, enable_timestamps)
+}
+
 pub fn render_rich_text(
     text: &str,
     player: PlayerState,
     nav: NavState,
     yt: yt_core::YtClient,
 ) -> Element {
-    let segments = parse_rich_segments(text);
-    render_rich_segments(&segments, player, nav, yt)
+    render_rich_text_opts(text, player, nav, yt, true)
 }
 
 #[derive(Clone, PartialEq)]
@@ -874,6 +906,7 @@ fn render_comment_body(
     player: PlayerState,
     nav: NavState,
     yt: yt_core::YtClient,
+    enable_timestamps: bool,
 ) -> Element {
     let parts = split_comment_emojis(text, emojis);
     rsx! {
@@ -881,7 +914,7 @@ fn render_comment_body(
             for (idx, part) in parts.into_iter().enumerate() {
                 match part {
                     TextPart::Plain(txt) => rsx! {
-                        span { key: "p-{idx}", {render_rich_text(&txt, player, nav, yt.clone())} }
+                        span { key: "p-{idx}", {render_rich_text_opts(&txt, player, nav, yt.clone(), enable_timestamps)} }
                     },
                     TextPart::Emoji { code, url } => rsx! {
                         img {
@@ -945,41 +978,45 @@ fn TopCommentComposer(
             spawn(async move {
                 match yt.create_comment(&vid, &txt, srv_params.as_deref()).await {
                     Ok(new_id) => {
-                        let author = acc
-                            .as_ref()
-                            .map(|a| a.name.clone())
-                            .filter(|n| !n.is_empty())
-                            .unwrap_or(you_lbl);
-                        let avatar = acc.and_then(|a| a.avatar);
-                        let created_id = new_id
-                            .clone()
-                            .unwrap_or_else(|| format!("local-{}", now_unix()));
-                        let created = Comment {
-                            id: created_id.clone(),
-                            author,
-                            author_avatar: avatar,
-                            text: txt,
-                            published: now_lbl,
-                            is_owner: true,
-                            ..Default::default()
-                        };
-                        comments.write().insert(0, created.clone());
-                        draft.set(String::new());
-                        if new_id.is_some()
-                            && let Some(rtok) = refresh_tok
-                            && let Ok(page) = yt.comments(&rtok).await
-                            && *load_seq.peek() == seq
-                        {
-                            let mut next = page.comments;
-                            if !next.iter().any(|c| c.id == created_id) {
-                                next.insert(0, created);
+                        if *load_seq.peek() == seq {
+                            let author = acc
+                                .as_ref()
+                                .map(|a| a.name.clone())
+                                .filter(|n| !n.is_empty())
+                                .unwrap_or(you_lbl);
+                            let avatar = acc.and_then(|a| a.avatar);
+                            let created_id = new_id
+                                .clone()
+                                .unwrap_or_else(|| format!("local-{}", now_unix()));
+                            let created = Comment {
+                                id: created_id.clone(),
+                                author,
+                                author_avatar: avatar,
+                                text: txt,
+                                published: now_lbl,
+                                is_owner: true,
+                                ..Default::default()
+                            };
+                            comments.write().insert(0, created.clone());
+                            draft.set(String::new());
+                            if new_id.is_some()
+                                && let Some(rtok) = refresh_tok
+                                && let Ok(page) = yt.comments(&rtok).await
+                                && *load_seq.peek() == seq
+                            {
+                                let mut next = page.comments;
+                                if !next.iter().any(|c| c.id == created_id) {
+                                    next.insert(0, created);
+                                }
+                                comments.set(next);
+                                comments_cont.set(page.continuation);
                             }
-                            comments.set(next);
-                            comments_cont.set(page.continuation);
                         }
                     }
                     Err(e) => {
-                        comment_err.set(Some(e.to_string()));
+                        if *load_seq.peek() == seq {
+                            comment_err.set(Some(e.to_string()));
+                        }
                     }
                 }
                 posting.set(false);
@@ -1082,51 +1119,83 @@ fn ReplyCommentComposer(
             spawn(async move {
                 match yt.reply_comment(&rp, &txt).await {
                     Ok(new_id) => {
-                        let author = acc
-                            .as_ref()
-                            .map(|a| a.name.clone())
-                            .filter(|n| !n.is_empty())
-                            .unwrap_or(you_lbl);
-                        let avatar = acc.and_then(|a| a.avatar);
-                        let rep_id = new_id
-                            .clone()
-                            .unwrap_or_else(|| format!("reply-{}", now_unix()));
-                        let rep = Comment {
-                            id: rep_id.clone(),
-                            author,
-                            author_avatar: avatar,
-                            text: txt,
-                            published: now_lbl,
-                            is_owner: true,
-                            ..Default::default()
-                        };
-                        replies_map
-                            .write()
-                            .entry(parent_cid.clone())
-                            .or_default()
-                            .push(rep.clone());
-                        replies_open.write().insert(parent_cid.clone());
-                        draft.set(String::new());
-                        replying_to.set(None);
-                        if new_id.is_some()
-                            && let Some(rtok) = parent_rtok
-                            && let Ok(rep_page) = yt.comments(&rtok).await
-                            && *load_seq.peek() == seq
-                        {
-                            let mut next = rep_page.comments;
-                            if !next.iter().any(|r| r.id == rep_id) {
-                                next.push(rep);
-                            }
-                            replies_map.write().insert(parent_cid.clone(), next);
-                            if let Some(nc) = rep_page.continuation {
-                                replies_cont.write().insert(parent_cid, nc);
-                            } else {
-                                replies_cont.write().remove(&parent_cid);
+                        if *load_seq.peek() == seq {
+                            let had_existing = replies_map
+                                .peek()
+                                .get(&parent_cid)
+                                .is_some_and(|v| !v.is_empty());
+                            let author = acc
+                                .as_ref()
+                                .map(|a| a.name.clone())
+                                .filter(|n| !n.is_empty())
+                                .unwrap_or(you_lbl);
+                            let avatar = acc.and_then(|a| a.avatar);
+                            let rep_id = new_id
+                                .clone()
+                                .unwrap_or_else(|| format!("reply-{}", now_unix()));
+                            let rep = Comment {
+                                id: rep_id.clone(),
+                                author,
+                                author_avatar: avatar,
+                                text: txt,
+                                published: now_lbl,
+                                is_owner: true,
+                                ..Default::default()
+                            };
+                            replies_map
+                                .write()
+                                .entry(parent_cid.clone())
+                                .or_default()
+                                .push(rep.clone());
+                            replies_open.write().insert(parent_cid.clone());
+                            draft.set(String::new());
+                            replying_to.set(None);
+                            if new_id.is_some()
+                                && let Some(rtok) = parent_rtok
+                                && let Ok(rep_page) = yt.comments(&rtok).await
+                                && *load_seq.peek() == seq
+                            {
+                                let existing = replies_map
+                                    .peek()
+                                    .get(&parent_cid)
+                                    .cloned()
+                                    .unwrap_or_default();
+                                let mut next = rep_page.comments;
+                                let mut seen: HashSet<String> = next
+                                    .iter()
+                                    .filter(|r| !r.id.is_empty())
+                                    .map(|r| r.id.clone())
+                                    .collect();
+                                for old in existing {
+                                    if !old.id.is_empty() {
+                                        if seen.insert(old.id.clone()) {
+                                            next.push(old);
+                                        }
+                                    } else if !next
+                                        .iter()
+                                        .any(|r| r.author == old.author && r.text == old.text)
+                                    {
+                                        next.push(old);
+                                    }
+                                }
+                                if !next.iter().any(|r| r.id == rep_id) {
+                                    next.push(rep);
+                                }
+                                replies_map.write().insert(parent_cid.clone(), next);
+                                if !had_existing {
+                                    if let Some(nc) = rep_page.continuation {
+                                        replies_cont.write().insert(parent_cid, nc);
+                                    } else {
+                                        replies_cont.write().remove(&parent_cid);
+                                    }
+                                }
                             }
                         }
                     }
                     Err(e) => {
-                        comment_err.set(Some(e.to_string()));
+                        if *load_seq.peek() == seq {
+                            comment_err.set(Some(e.to_string()));
+                        }
                     }
                 }
                 posting.set(false);
@@ -1298,6 +1367,8 @@ pub(super) fn CommentsSection(
     let mut editing_comment = use_signal(|| None::<(String, String)>);
     let mut confirm_delete_id = use_signal(|| None::<String>);
     let mut deleting_id = use_signal(|| None::<String>);
+    let mut voting_ids = use_signal(HashSet::<String>::new);
+    let mut retry_tick = use_signal(|| 0u64);
 
     let mut inf_epoch = use_signal(|| 0u64);
     let mut inf_triggered = use_signal(|| None::<String>);
@@ -1334,6 +1405,7 @@ pub(super) fn CommentsSection(
         let sort_val = prop_sort();
         let cnt_val = prop_count();
         let auth_ver = *auth.version.read();
+        let _retry = retry_tick();
 
         if comments_count.peek().is_none()
             && let Some(cnt) = cnt_val
@@ -1356,6 +1428,7 @@ pub(super) fn CommentsSection(
         loaded_key.set(Some(key));
         let seq = *load_seq.peek() + 1;
         load_seq.set(seq);
+        active_sort.set("top");
         comments_loading.set(true);
         comment_err.set(None);
         comments_cont.set(None);
@@ -1365,6 +1438,7 @@ pub(super) fn CommentsSection(
         replies_loading.write().clear();
         replies_open.write().clear();
         expanded_comment_ids.write().clear();
+        voting_ids.write().clear();
         replying_to.set(None);
         editing_comment.set(None);
         confirm_delete_id.set(None);
@@ -1492,11 +1566,14 @@ pub(super) fn CommentsSection(
     let cur_editing = editing_comment();
     let cur_confirm_del = confirm_delete_id();
     let cur_deleting = deleting_id();
+    let cur_voting_ids = voting_ids.read().clone();
+    let retry_new_tok = new_tok.clone();
+    let enable_comment_ts = !is_post;
 
     let refresh_tok_opt = if active_sort() == "new" {
         new_tok.clone().or_else(|| effective_token.clone())
     } else {
-        new_tok.clone()
+        top_tok.clone().or_else(|| effective_token.clone())
     };
 
     rsx! {
@@ -1528,12 +1605,17 @@ pub(super) fn CommentsSection(
                                     comments_loading.set(true);
                                     comment_err.set(None);
                                     comments_cont.set(None);
+                                    inf_triggered.set(None);
+                                    comments.set(Vec::new());
                                     replies_map.write().clear();
                                     replies_cont.write().clear();
                                     replies_loading.write().clear();
                                     replies_open.write().clear();
                                     expanded_comment_ids.write().clear();
+                                    voting_ids.write().clear();
                                     replying_to.set(None);
+                                    editing_comment.set(None);
+                                    confirm_delete_id.set(None);
                                     let tok = tok.clone();
                                     let yt = yt.clone();
                                     spawn(async move {
@@ -1576,12 +1658,17 @@ pub(super) fn CommentsSection(
                                     comments_loading.set(true);
                                     comment_err.set(None);
                                     comments_cont.set(None);
+                                    inf_triggered.set(None);
+                                    comments.set(Vec::new());
                                     replies_map.write().clear();
                                     replies_cont.write().clear();
                                     replies_loading.write().clear();
                                     replies_open.write().clear();
                                     expanded_comment_ids.write().clear();
+                                    voting_ids.write().clear();
                                     replying_to.set(None);
+                                    editing_comment.set(None);
+                                    confirm_delete_id.set(None);
                                     let tok = tok.clone();
                                     let yt = yt.clone();
                                     spawn(async move {
@@ -1679,16 +1766,72 @@ pub(super) fn CommentsSection(
         }
 
         if let Some(err) = comment_err() {
-            div { class: "status-box status-err status-box-compact", "{err}" }
+            div { class: "status-box status-err status-box-compact",
+                div { "{err}" }
+                if cur_comments.is_empty() && effective_token.is_some() && !comments_loading() {
+                    button {
+                        class: "btn",
+                        style: "margin-top: 0.375rem; padding: 0.1875rem 0.625rem; font-size: 0.75rem;",
+                        r#type: "button",
+                        onclick: {
+                            let yt = ctx.yt.clone();
+                            let retry_new_tok = retry_new_tok.clone();
+                            move |_| {
+                                if active_sort() == "new"
+                                    && let Some(tok) = retry_new_tok.clone()
+                                {
+                                    let seq = *load_seq.peek() + 1;
+                                    load_seq.set(seq);
+                                    comments_loading.set(true);
+                                    comment_err.set(None);
+                                    comments_cont.set(None);
+                                    inf_triggered.set(None);
+                                    voting_ids.write().clear();
+                                    let yt = yt.clone();
+                                    spawn(async move {
+                                        match yt.comments(&tok).await {
+                                            Ok(p) => {
+                                                if *load_seq.peek() == seq {
+                                                    comments.set(p.comments);
+                                                    comments_cont.set(p.continuation);
+                                                    if p.sort_top_token.is_some() || p.sort_new_token.is_some() {
+                                                        sort_pair.set((p.sort_top_token, p.sort_new_token));
+                                                    }
+                                                    if p.create_comment_params.is_some() {
+                                                        fetched_create_params.set(p.create_comment_params);
+                                                    }
+                                                    comments_loading.set(false);
+                                                }
+                                            }
+                                            Err(e) => {
+                                                if *load_seq.peek() == seq {
+                                                    comment_err.set(Some(e.to_string()));
+                                                    comments_loading.set(false);
+                                                }
+                                            }
+                                        }
+                                    });
+                                } else {
+                                    comment_err.set(None);
+                                    loaded_key.set(None);
+                                    let next = *retry_tick.peek() + 1;
+                                    retry_tick.set(next);
+                                }
+                            }
+                        },
+                        {tr(&ui_lang, "Retry")}
+                    }
+                }
+            }
         }
 
         if effective_token.is_none() && cur_comments.is_empty() && !comments_loading() {
             div { class: "card-sub", {tr(&ui_lang, "Comments are turned off.")} }
         } else if comments_loading() && cur_comments.is_empty() {
             div { class: "card-sub", {tr(&ui_lang, "Loading...")} }
-        } else if cur_comments.is_empty() {
+        } else if cur_comments.is_empty() && comment_err().is_none() {
             div { class: "card-sub", {tr(&ui_lang, "No comments.")} }
-        } else {
+        } else if !cur_comments.is_empty() {
             for c in cur_comments.into_iter() {
                 {
                     let cid = c.id.clone();
@@ -1779,7 +1922,7 @@ pub(super) fn CommentsSection(
                                         rsx! {
                                             if needs_clamp {
                                                 div { class: if is_c_expanded { "" } else { "comment-body-clamped" },
-                                                    {render_comment_body(&c.text, &c.emojis, player, nav, ctx.yt.clone())}
+                                                    {render_comment_body(&c.text, &c.emojis, player, nav, ctx.yt.clone(), enable_comment_ts)}
                                                 }
                                                 button {
                                                     class: "comment-expand-btn",
@@ -1796,7 +1939,7 @@ pub(super) fn CommentsSection(
                                                     {tr(&ui_lang, if is_c_expanded { "Show less" } else { "Read more" })}
                                                 }
                                             } else {
-                                                {render_comment_body(&c.text, &c.emojis, player, nav, ctx.yt.clone())}
+                                                {render_comment_body(&c.text, &c.emojis, player, nav, ctx.yt.clone(), enable_comment_ts)}
                                             }
                                         }
                                     }
@@ -1815,6 +1958,7 @@ pub(super) fn CommentsSection(
                                     button {
                                         class: if c.is_liked { "btn btn-active" } else { "btn" },
                                         style: "padding: 0.1875rem 0.625rem; font-size: 0.75rem;",
+                                        disabled: cur_voting_ids.contains(&cid),
                                         onclick: {
                                             let yt = ctx.yt.clone();
                                             let cid_vote = cid.clone();
@@ -1838,7 +1982,11 @@ pub(super) fn CommentsSection(
                                                     comment_err.set(Some(tr(&ui_lang_vote, "Like action is unavailable for this comment.").into()));
                                                     return;
                                                 };
+                                                if !voting_ids.write().insert(cid_vote.clone()) {
+                                                    return;
+                                                }
                                                 comment_err.set(None);
+                                                let seq = *load_seq.peek();
                                                 let next_liked = !prev_liked;
                                                 let next_disliked = if next_liked { false } else { prev_disliked };
                                                 let delta = if next_liked { 1 } else { -1 };
@@ -1855,7 +2003,11 @@ pub(super) fn CommentsSection(
                                                 let cid_err = cid_vote.clone();
                                                 let rollback_likes = prev_likes_text.clone();
                                                 spawn(async move {
-                                                    if let Err(e) = yt.comment_action(&tok).await {
+                                                    let res = yt.comment_action(&tok).await;
+                                                    voting_ids.write().remove(&cid_err);
+                                                    if let Err(e) = res
+                                                        && *load_seq.peek() == seq
+                                                    {
                                                         set_comment_vote(
                                                             &mut comments,
                                                             &mut replies_map,
@@ -1877,6 +2029,7 @@ pub(super) fn CommentsSection(
                                     button {
                                         class: if c.is_disliked { "btn btn-active" } else { "btn" },
                                         style: "padding: 0.1875rem 0.625rem; font-size: 0.75rem;",
+                                        disabled: cur_voting_ids.contains(&cid),
                                         onclick: {
                                             let yt = ctx.yt.clone();
                                             let cid_vote = cid.clone();
@@ -1900,7 +2053,11 @@ pub(super) fn CommentsSection(
                                                     comment_err.set(Some(tr(&ui_lang_vote, "Dislike action is unavailable for this comment.").into()));
                                                     return;
                                                 };
+                                                if !voting_ids.write().insert(cid_vote.clone()) {
+                                                    return;
+                                                }
                                                 comment_err.set(None);
+                                                let seq = *load_seq.peek();
                                                 let next_disliked = !prev_disliked;
                                                 let next_liked = if next_disliked { false } else { prev_liked };
                                                 let next_likes = if next_disliked && prev_liked {
@@ -1920,7 +2077,11 @@ pub(super) fn CommentsSection(
                                                 let cid_err = cid_vote.clone();
                                                 let rollback_likes = prev_likes_text.clone();
                                                 spawn(async move {
-                                                    if let Err(e) = yt.comment_action(&tok).await {
+                                                    let res = yt.comment_action(&tok).await;
+                                                    voting_ids.write().remove(&cid_err);
+                                                    if let Err(e) = res
+                                                        && *load_seq.peek() == seq
+                                                    {
                                                         set_comment_vote(
                                                             &mut comments,
                                                             &mut replies_map,
@@ -2213,7 +2374,7 @@ pub(super) fn CommentsSection(
                                                                         editing_comment,
                                                                     }
                                                                 } else {
-                                                                    {render_comment_body(&rep.text, &rep.emojis, player, nav, ctx.yt.clone())}
+                                                                    {render_comment_body(&rep.text, &rep.emojis, player, nav, ctx.yt.clone(), enable_comment_ts)}
                                                                 }
                                                                 if let Some((img_url, _)) = &rep.image {
                                                                     img {
@@ -2227,6 +2388,7 @@ pub(super) fn CommentsSection(
                                                                     button {
                                                                         class: if rep.is_liked { "btn btn-active" } else { "btn" },
                                                                         style: "padding: 0.125rem 0.5rem; font-size: 0.6875rem;",
+                                                                        disabled: cur_voting_ids.contains(&rep_id),
                                                                         onclick: {
                                                                             let yt = ctx.yt.clone();
                                                                             let cid_vote = rep_id.clone();
@@ -2250,7 +2412,11 @@ pub(super) fn CommentsSection(
                                                                                     comment_err.set(Some(tr(&ui_lang_vote, "Like action is unavailable for this reply.").into()));
                                                                                     return;
                                                                                 };
+                                                                                if !voting_ids.write().insert(cid_vote.clone()) {
+                                                                                    return;
+                                                                                }
                                                                                 comment_err.set(None);
+                                                                                let seq = *load_seq.peek();
                                                                                 let next_liked = !prev_liked;
                                                                                 let next_disliked = if next_liked { false } else { prev_disliked };
                                                                                 let delta = if next_liked { 1 } else { -1 };
@@ -2267,7 +2433,11 @@ pub(super) fn CommentsSection(
                                                                                 let cid_err = cid_vote.clone();
                                                                                 let rollback_likes = prev_likes_text.clone();
                                                                                 spawn(async move {
-                                                                                    if let Err(e) = yt.comment_action(&tok).await {
+                                                                                    let res = yt.comment_action(&tok).await;
+                                                                                    voting_ids.write().remove(&cid_err);
+                                                                                    if let Err(e) = res
+                                                                                        && *load_seq.peek() == seq
+                                                                                    {
                                                                                         set_comment_vote(
                                                                                             &mut comments,
                                                                                             &mut replies_map,
@@ -2289,6 +2459,7 @@ pub(super) fn CommentsSection(
                                                                     button {
                                                                         class: if rep.is_disliked { "btn btn-active" } else { "btn" },
                                                                         style: "padding: 0.125rem 0.5rem; font-size: 0.6875rem;",
+                                                                        disabled: cur_voting_ids.contains(&rep_id),
                                                                         onclick: {
                                                                             let yt = ctx.yt.clone();
                                                                             let cid_vote = rep_id.clone();
@@ -2312,7 +2483,11 @@ pub(super) fn CommentsSection(
                                                                                     comment_err.set(Some(tr(&ui_lang_vote, "Dislike action is unavailable for this reply.").into()));
                                                                                     return;
                                                                                 };
+                                                                                if !voting_ids.write().insert(cid_vote.clone()) {
+                                                                                    return;
+                                                                                }
                                                                                 comment_err.set(None);
+                                                                                let seq = *load_seq.peek();
                                                                                 let next_disliked = !prev_disliked;
                                                                                 let next_liked = if next_disliked { false } else { prev_liked };
                                                                                 let next_likes = if next_disliked && prev_liked {
@@ -2332,7 +2507,11 @@ pub(super) fn CommentsSection(
                                                                                 let cid_err = cid_vote.clone();
                                                                                 let rollback_likes = prev_likes_text.clone();
                                                                                 spawn(async move {
-                                                                                    if let Err(e) = yt.comment_action(&tok).await {
+                                                                                    let res = yt.comment_action(&tok).await;
+                                                                                    voting_ids.write().remove(&cid_err);
+                                                                                    if let Err(e) = res
+                                                                                        && *load_seq.peek() == seq
+                                                                                    {
                                                                                         set_comment_vote(
                                                                                             &mut comments,
                                                                                             &mut replies_map,
@@ -2479,11 +2658,19 @@ pub(super) fn CommentsSection(
                                                                 match yt.comments(&tok).await {
                                                                     Ok(rep) => {
                                                                         if *load_seq.peek() == seq {
-                                                                            replies_map
-                                                                                .write()
-                                                                                .entry(cid_fetch.clone())
-                                                                                .or_default()
-                                                                                .extend(rep.comments);
+                                                                            let mut map = replies_map.write();
+                                                                            let entry = map.entry(cid_fetch.clone()).or_default();
+                                                                            let mut seen: HashSet<String> = entry
+                                                                                .iter()
+                                                                                .filter(|c| !c.id.is_empty())
+                                                                                .map(|c| c.id.clone())
+                                                                                .collect();
+                                                                            for r in rep.comments {
+                                                                                if r.id.is_empty() || seen.insert(r.id.clone()) {
+                                                                                    entry.push(r);
+                                                                                }
+                                                                            }
+                                                                            drop(map);
                                                                             if let Some(next_c) = rep.continuation {
                                                                                 replies_cont.write().insert(cid_fetch.clone(), next_c);
                                                                             } else {

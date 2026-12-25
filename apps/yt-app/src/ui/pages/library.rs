@@ -116,6 +116,7 @@ pub fn LibraryPage(initial_tab: String) -> Element {
     let mut remote_hist_more_err = use_signal(|| None::<String>);
     let mut remote_hist_reload = use_signal(|| 0u64);
     let mut remote_hist_seq = use_signal(|| 0u64);
+    let mut removing_ids = use_signal(HashSet::<String>::new);
     let mut last_hist_key = use_signal(|| None::<(u64, u64)>);
     let mut remote_hist_search_q = use_signal(|| None::<String>);
     let mut confirm_clear_remote = use_signal(|| false);
@@ -147,6 +148,7 @@ pub fn LibraryPage(initial_tab: String) -> Element {
                 remote_hist_err.set(None);
                 remote_hist_more_err.set(None);
                 inf_triggered.set(None);
+                removing_ids.write().clear();
             }
             return;
         }
@@ -226,6 +228,47 @@ pub fn LibraryPage(initial_tab: String) -> Element {
             }
         });
     });
+
+    let run_remote_hist_search = {
+        let yt = ctx.yt.clone();
+        move |q: String| {
+            let seq = *remote_hist_seq.peek() + 1;
+            remote_hist_seq.set(seq);
+            remote_hist_search_q.set(Some(q.clone()));
+            remote_hist_loading.set(true);
+            remote_hist_loading_more.set(false);
+            remote_hist_err.set(None);
+            remote_hist_more_err.set(None);
+            inf_triggered.set(None);
+            let yt = yt.clone();
+            spawn(async move {
+                match yt.remote_history_search(&q).await {
+                    Ok(page) => {
+                        if *remote_hist_seq.peek() == seq {
+                            let vids: Vec<VideoItem> = page
+                                .items
+                                .into_iter()
+                                .filter_map(|it| match it {
+                                    Item::Video(v) => Some(v),
+                                    _ => None,
+                                })
+                                .collect();
+                            remote_hist_items.set(vids);
+                            remote_hist_cont.set(page.continuation);
+                        }
+                    }
+                    Err(e) => {
+                        if *remote_hist_seq.peek() == seq {
+                            remote_hist_err.set(Some(e.to_string()));
+                        }
+                    }
+                }
+                if *remote_hist_seq.peek() == seq {
+                    remote_hist_loading.set(false);
+                }
+            });
+        }
+    };
 
     let run_remote_hist_load_more = {
         let yt = ctx.yt.clone();
@@ -422,51 +465,19 @@ pub fn LibraryPage(initial_tab: String) -> Element {
                         class: "row-gap",
                         style: "gap: 4px;",
                         onsubmit: {
-                            let yt = ctx.yt.clone();
+                            let mut do_search = run_remote_hist_search.clone();
                             move |e| {
                                 e.prevent_default();
                                 let q = filter_q().trim().to_string();
                                 if q.is_empty() {
                                     remote_hist_search_q.set(None);
+                                    inf_triggered.set(None);
                                     last_hist_key.set(None);
                                     let n = *remote_hist_reload.peek() + 1;
                                     remote_hist_reload.set(n);
                                     return;
                                 }
-                                let seq = *remote_hist_seq.peek() + 1;
-                                remote_hist_seq.set(seq);
-                                remote_hist_search_q.set(Some(q.clone()));
-                                remote_hist_loading.set(true);
-                                remote_hist_loading_more.set(false);
-                                remote_hist_err.set(None);
-                                remote_hist_more_err.set(None);
-                                let yt = yt.clone();
-                                spawn(async move {
-                                    match yt.remote_history_search(&q).await {
-                                        Ok(page) => {
-                                            if *remote_hist_seq.peek() == seq {
-                                                let vids: Vec<VideoItem> = page
-                                                    .items
-                                                    .into_iter()
-                                                    .filter_map(|it| match it {
-                                                        Item::Video(v) => Some(v),
-                                                        _ => None,
-                                                    })
-                                                    .collect();
-                                                remote_hist_items.set(vids);
-                                                remote_hist_cont.set(page.continuation);
-                                            }
-                                        }
-                                        Err(e) => {
-                                            if *remote_hist_seq.peek() == seq {
-                                                remote_hist_err.set(Some(e.to_string()));
-                                            }
-                                        }
-                                    }
-                                    if *remote_hist_seq.peek() == seq {
-                                        remote_hist_loading.set(false);
-                                    }
-                                });
+                                do_search(q);
                             }
                         },
                         input {
@@ -592,10 +603,21 @@ pub fn LibraryPage(initial_tab: String) -> Element {
                         button {
                             class: "btn",
                             style: "margin-top: 10px;",
-                            onclick: move |_| {
-                                last_hist_key.set(None);
-                                let n = *remote_hist_reload.peek() + 1;
-                                remote_hist_reload.set(n);
+                            onclick: {
+                                let mut retry_search = run_remote_hist_search.clone();
+                                move |_| {
+                                    if let Some(active_q) = remote_hist_search_q
+                                        .peek()
+                                        .clone()
+                                        .filter(|q| !q.trim().is_empty())
+                                    {
+                                        retry_search(active_q);
+                                    } else {
+                                        last_hist_key.set(None);
+                                        let n = *remote_hist_reload.peek() + 1;
+                                        remote_hist_reload.set(n);
+                                    }
+                                }
                             },
                             {crate::i18n::tr(&ui_lang, "Retry")}
                         }
@@ -629,19 +651,40 @@ pub fn LibraryPage(initial_tab: String) -> Element {
                                         button {
                                             class: "btn",
                                             style: "margin-top: 6px; padding: 4px 10px; font-size: 12px;",
+                                            disabled: removing_ids.read().contains(&vid_id),
                                             onclick: {
                                                 let yt = ctx.yt.clone();
                                                 let rm = vid_id.clone();
+                                                let removed_lbl = if ui_lang == "vi" {
+                                                    "Đã xóa khỏi lịch sử xem".to_string()
+                                                } else {
+                                                    "Removed from watch history".to_string()
+                                                };
                                                 move |_| {
+                                                    if removing_ids.peek().contains(&rm) {
+                                                        return;
+                                                    }
+                                                    removing_ids.write().insert(rm.clone());
+                                                    let seq = *remote_hist_seq.peek();
                                                     let yt = yt.clone();
                                                     let rm = rm.clone();
+                                                    let removed_lbl = removed_lbl.clone();
+                                                    let mut nav_toast = nav;
                                                     spawn(async move {
-                                                        match yt.remove_from_remote_history(&rm).await {
+                                                        let res = yt.remove_from_remote_history(&rm).await;
+                                                        removing_ids.write().remove(&rm);
+                                                        if *remote_hist_seq.peek() != seq {
+                                                            return;
+                                                        }
+                                                        match res {
                                                             Ok(()) => {
                                                                 remote_hist_items.write().retain(|x| x.id != rm);
+                                                                nav_toast.show_toast(removed_lbl, false);
                                                             }
                                                             Err(e) => {
-                                                                status_msg.set(Some((true, e.to_string())));
+                                                                let msg = e.to_string();
+                                                                status_msg.set(Some((true, msg.clone())));
+                                                                nav_toast.show_toast(msg, true);
                                                             }
                                                         }
                                                     });

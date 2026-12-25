@@ -1528,8 +1528,10 @@ impl YtClient {
         let mut token = self.studio_oauth_access_token().await?;
         for attempt in 0..2 {
             let mut req = self
-                .http_client()
+                .stream_http_clients()
+                .default_client()
                 .put(session_uri)
+                .timeout(Duration::from_secs(240))
                 .bearer_auth(&token)
                 .header(reqwest::header::CONTENT_TYPE, content_type);
             req = if let Some(end_idx) = end {

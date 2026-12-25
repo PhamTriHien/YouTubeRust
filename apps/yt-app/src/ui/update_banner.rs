@@ -56,42 +56,60 @@ fn open_path_with_os(path: &std::path::Path) -> Result<(), String> {
 }
 
 pub fn check_updates_now(ctx: AppContext, mut update: UpdateState, force_show_banner: bool) {
+    if *update.downloading.peek() {
+        return;
+    }
     if *update.checking.peek() {
+        if force_show_banner {
+            update.pending_force_banner.set(true);
+        }
         return;
     }
     update.checking.set(true);
+    update.pending_force_banner.set(force_show_banner);
     update.error.set(None);
     spawn(async move {
-        let checked_at = chrono::Local::now().format("%H:%M").to_string();
-        match ctx.services.check_for_update().await {
+        let res = ctx.services.check_for_update().await;
+        let should_force_banner = force_show_banner || *update.pending_force_banner.peek();
+        update.pending_force_banner.set(false);
+        match res {
             Ok(UpdateCheckOutcome::UpdateAvailable(rel)) => {
-                if force_show_banner {
-                    let _ = ctx.apply_settings(|st| st.skipped_update_version = None);
-                    update.banner_dismissed.set(false);
-                } else {
-                    let skipped = ctx
-                        .store
-                        .settings_snapshot()
-                        .skipped_update_version
-                        .as_deref()
-                        == Some(rel.version.as_str());
-                    update.banner_dismissed.set(skipped);
+                let checked_at = chrono::Local::now().format("%H:%M").to_string();
+                update.last_checked.set(Some(checked_at));
+                if !*update.downloading.peek() {
+                    if should_force_banner {
+                        let _ = ctx.apply_settings(|st| st.skipped_update_version = None);
+                        update.banner_dismissed.set(false);
+                    } else {
+                        let skipped = ctx
+                            .store
+                            .settings_snapshot()
+                            .skipped_update_version
+                            .as_deref()
+                            == Some(rel.version.as_str());
+                        update.banner_dismissed.set(skipped);
+                    }
+                    update.available.set(Some(rel));
+                    update.status_message.set(None);
+                    update.error.set(None);
                 }
-                update.available.set(Some(rel));
-                update.status_message.set(None);
-                update.error.set(None);
             }
             Ok(UpdateCheckOutcome::UpToDate { .. }) => {
-                update.available.set(None);
-                update.banner_dismissed.set(false);
-                update.status_message.set(None);
-                update.error.set(None);
+                let checked_at = chrono::Local::now().format("%H:%M").to_string();
+                update.last_checked.set(Some(checked_at));
+                if !*update.downloading.peek() {
+                    update.available.set(None);
+                    update.banner_dismissed.set(false);
+                    update.status_message.set(None);
+                    update.error.set(None);
+                }
             }
             Err(err) => {
-                update.error.set(Some(err.to_string()));
+                if !*update.downloading.peek() {
+                    update.error.set(Some(err.to_string()));
+                }
             }
         }
-        update.last_checked.set(Some(checked_at));
         update.checking.set(false);
     });
 }

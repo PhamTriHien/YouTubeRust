@@ -152,6 +152,23 @@ pub extern "C" fn main() {
     run();
 }
 
+fn session_caption_cookie(yt: &YtClient) -> Option<String> {
+    if !yt.has_web_auth() {
+        return None;
+    }
+    let web = yt.auth_session().web?;
+    if web.cookies.is_empty() {
+        return None;
+    }
+    Some(
+        web.cookies
+            .iter()
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect::<Vec<_>>()
+            .join("; "),
+    )
+}
+
 pub fn run() {
     #[cfg(target_os = "android")]
     android::install_panic_hook();
@@ -211,6 +228,8 @@ pub fn run() {
         .and_then(|id| initial_vault.accounts.iter().find(|a| a.id == id))
     {
         yt.swap_account_session(Some(active.session.clone()), active.studio_oauth.clone());
+    } else if let Some(studio_oauth) = store.studio_oauth_load() {
+        yt.swap_account_session(None, Some(studio_oauth));
     }
     if let Some(cached_sts) = store.kv_get("sts_cache_v1")
         && let Some((sts_s, ts_s)) = cached_sts.split_once(':')
@@ -238,6 +257,7 @@ pub fn run() {
             STYLE_CSS.as_bytes(),
         ))
         .expect("start local stream proxy");
+    proxy.set_caption_cookie(session_caption_cookie(&yt));
     let css_url = proxy.style_css_url();
     let hls_js_url = proxy.hls_js_url();
     let hls_script_tag = format!(
@@ -375,6 +395,7 @@ pub fn App() -> Element {
     let escape_tick = use_signal(|| 0u64);
     let toast = use_signal(|| None);
     let toast_seq = use_signal(|| 0u64);
+    let nav_retrigger_tick = use_signal(|| 0u64);
     let nav = NavState {
         history,
         index,
@@ -387,6 +408,7 @@ pub fn App() -> Element {
         escape_tick,
         toast,
         toast_seq,
+        nav_retrigger_tick,
     };
     use_context_provider(|| nav);
 
@@ -427,6 +449,7 @@ pub fn App() -> Element {
         status_message: use_signal(|| None::<String>),
         error: use_signal(|| None::<String>),
         last_checked: use_signal(|| None::<String>),
+        pending_force_banner: use_signal(|| false),
     };
     use_context_provider(|| update);
 
@@ -465,8 +488,18 @@ pub fn App() -> Element {
         volume: use_signal(|| initial_vol),
         playback_rate: use_signal(|| initial_speed),
         queue_detached: use_signal(|| false),
+        queue_source_playlist_id: use_signal(|| None::<String>),
+        queue_user_modified: use_signal(|| false),
     };
     use_context_provider(|| player);
+
+    let ctx_cap_cookie = ctx.clone();
+    use_effect(move || {
+        let _auth_ver = *auth.version.read();
+        ctx_cap_cookie
+            .proxy
+            .set_caption_cookie(session_caption_cookie(&ctx_cap_cookie.yt));
+    });
 
     #[cfg(all(feature = "desktop", target_os = "windows"))]
     let native_glass = use_signal(|| {
@@ -573,33 +606,56 @@ pub fn App() -> Element {
                 let auto_chk = ctx_upd.store.settings_snapshot().auto_check_updates;
                 if auto_chk && !*update.downloading.peek() && !*update.checking.peek() {
                     update.checking.set(true);
-                    let checked_at = chrono::Local::now().format("%H:%M").to_string();
-                    if let Ok(outcome) = ctx_upd.services.check_for_update().await {
-                        match outcome {
-                            UpdateCheckOutcome::UpdateAvailable(rel) => {
-                                let skipped = ctx_upd
-                                    .store
-                                    .settings_snapshot()
-                                    .skipped_update_version
-                                    .as_deref()
-                                    == Some(rel.version.as_str());
-                                update.banner_dismissed.set(skipped);
-                                update.available.set(Some(rel));
-                                update.error.set(None);
+                    let check_res = ctx_upd.services.check_for_update().await;
+                    let force_banner = *update.pending_force_banner.peek();
+                    update.pending_force_banner.set(false);
+                    match check_res {
+                        Ok(outcome) => {
+                            let checked_at = chrono::Local::now().format("%H:%M").to_string();
+                            update.last_checked.set(Some(checked_at));
+                            if !*update.downloading.peek() {
+                                match outcome {
+                                    UpdateCheckOutcome::UpdateAvailable(rel) => {
+                                        if force_banner {
+                                            let _ = ctx_upd.apply_settings(|st| {
+                                                st.skipped_update_version = None;
+                                            });
+                                            update.banner_dismissed.set(false);
+                                        } else {
+                                            let skipped = ctx_upd
+                                                .store
+                                                .settings_snapshot()
+                                                .skipped_update_version
+                                                .as_deref()
+                                                == Some(rel.version.as_str());
+                                            update.banner_dismissed.set(skipped);
+                                        }
+                                        update.available.set(Some(rel));
+                                        update.status_message.set(None);
+                                        update.error.set(None);
+                                    }
+                                    UpdateCheckOutcome::UpToDate { .. } => {
+                                        update.available.set(None);
+                                        update.banner_dismissed.set(false);
+                                        update.status_message.set(None);
+                                        update.error.set(None);
+                                    }
+                                }
                             }
-                            UpdateCheckOutcome::UpToDate { .. } => {
-                                update.available.set(None);
-                                update.banner_dismissed.set(false);
+                        }
+                        Err(err) => {
+                            if force_banner && !*update.downloading.peek() {
+                                update.error.set(Some(err.to_string()));
                             }
                         }
                     }
-                    update.last_checked.set(Some(checked_at));
                     update.checking.set(false);
                 }
                 tokio::time::sleep(std::time::Duration::from_secs(6 * 3600)).await;
             }
         });
         let ctx_auth_sync = ctx_boot.clone();
+        let mut nav_auth_sync = nav;
         spawn(async move {
             let mut ticks = 0u32;
             let mut last_saved_sts: Option<(u64, u64)> =
@@ -607,8 +663,19 @@ pub fn App() -> Element {
             loop {
                 tokio::time::sleep(std::time::Duration::from_secs(10)).await;
                 ticks = ticks.wrapping_add(1);
-                if ctx_auth_sync.yt.take_auth_dirty() || ctx_auth_sync.yt.take_studio_oauth_dirty() {
+                let _ = ctx_auth_sync.yt.refresh_tv_token_if_expiring(300).await;
+                let session_expired = ctx_auth_sync.yt.take_session_expired_notice();
+                let auth_dirty = ctx_auth_sync.yt.take_auth_dirty();
+                let studio_dirty = ctx_auth_sync.yt.take_studio_oauth_dirty();
+                if session_expired || auth_dirty || studio_dirty {
                     auth.refresh_from_client(&ctx_auth_sync.yt, &ctx_auth_sync.store);
+                }
+                if session_expired {
+                    let lang = nav_auth_sync.settings.peek().ui_language.clone();
+                    nav_auth_sync.show_toast(
+                        crate::i18n::tr(&lang, "YouTube session expired — please sign in again"),
+                        true,
+                    );
                 }
                 let cur_sts = ctx_auth_sync.yt.cached_signature_timestamp();
                 if cur_sts != last_saved_sts

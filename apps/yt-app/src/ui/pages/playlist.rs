@@ -13,6 +13,32 @@ fn format_video_count(n: usize) -> String {
     }
 }
 
+fn decrement_video_count_text(
+    existing: Option<&str>,
+    remaining_loaded: usize,
+    has_more: bool,
+) -> Option<String> {
+    if !has_more {
+        return None;
+    }
+    let raw = existing?.trim();
+    let mut digits = String::new();
+    let mut started = false;
+    for ch in raw.chars() {
+        if ch.is_ascii_digit() {
+            digits.push(ch);
+            started = true;
+        } else if started && matches!(ch, ',' | '.' | ' ' | '\u{00a0}') {
+            continue;
+        } else if started {
+            break;
+        }
+    }
+    let parsed = digits.parse::<usize>().ok()?;
+    let next = parsed.saturating_sub(1).max(remaining_loaded);
+    Some(format_video_count(next))
+}
+
 fn clean_playlist_id(raw: &str) -> &str {
     let trimmed = raw.trim();
     trimmed
@@ -29,6 +55,10 @@ pub fn PlaylistPage(playlist_id: String) -> Element {
     let mut player = use_context::<PlayerState>();
 
     let clean_pid = clean_playlist_id(&playlist_id).to_string();
+    let mut prop_pid = use_signal(|| clean_pid.clone());
+    if *prop_pid.peek() != clean_pid {
+        prop_pid.set(clean_pid.clone());
+    }
 
     let mut title = use_signal(String::new);
     let mut subtitle = use_signal(|| None::<String>);
@@ -63,16 +93,24 @@ pub fn PlaylistPage(playlist_id: String) -> Element {
     let mut deleting = use_signal(|| false);
 
     let ctx_effect = ctx.clone();
-    let pid_effect = clean_pid.clone();
     use_effect(move || {
+        let pid = prop_pid();
         let _tick = *reload_tick.read();
         let _auth_ver = *auth.version.read();
         let has_web_now = *auth.has_web.read();
         let signed_in_now = *auth.signed_in.read();
-        let pid = pid_effect.clone();
         let seq = *load_seq.peek() + 1;
         load_seq.set(seq);
         loading_more.set(false);
+        reordering_remote.set(false);
+        removing_svid.set(None);
+        saving_rename.set(false);
+        saving_meta.set(false);
+        saving_library.set(false);
+        deleting.set(false);
+        confirm_delete.set(false);
+        renaming.set(false);
+        action_msg.set(None);
         error.set(None);
         load_more_error.set(None);
         inf_triggered.set(None);
@@ -177,12 +215,17 @@ pub fn PlaylistPage(playlist_id: String) -> Element {
             if *reordering_remote.peek() {
                 return;
             }
+            let seq = *load_seq.peek();
             reordering_remote.set(true);
             action_msg.set(None);
             let yt = yt.clone();
             let pid = pid.clone();
             spawn(async move {
-                match yt.playlist_move_video(&pid, &svid, pred.as_deref()).await {
+                let res = yt.playlist_move_video(&pid, &svid, pred.as_deref()).await;
+                if *load_seq.peek() != seq {
+                    return;
+                }
+                match res {
                     Ok(()) => {
                         let mut vec = videos.write();
                         if let Some(pos) = vec
@@ -204,8 +247,8 @@ pub fn PlaylistPage(playlist_id: String) -> Element {
     };
 
     let inf_load_more = run_load_more.clone();
-    let pid_inf = clean_pid.clone();
     use_effect(move || {
+        let pid_inf = prop_pid();
         let enabled = nav.settings.read().infinite_scroll;
         let is_loading = loading();
         let is_loading_more = loading_more();
@@ -536,13 +579,18 @@ pub fn PlaylistPage(playlist_id: String) -> Element {
                             if new_name.is_empty() {
                                 return;
                             }
+                            let seq = *load_seq.peek();
                             saving_rename.set(true);
                             action_msg.set(None);
                             let yt = yt.clone();
                             let pid = pid.clone();
                             let msg = renamed_msg.clone();
                             spawn(async move {
-                                match yt.playlist_rename(&pid, &new_name).await {
+                                let res = yt.playlist_rename(&pid, &new_name).await;
+                                if *load_seq.peek() != seq {
+                                    return;
+                                }
+                                match res {
                                     Ok(()) => {
                                         title.set(new_name.clone());
                                         rename_draft.set(new_name);
@@ -609,6 +657,7 @@ pub fn PlaylistPage(playlist_id: String) -> Element {
                         if *saving_meta.peek() {
                             return;
                         }
+                        let seq = *load_seq.peek();
                         saving_meta.set(true);
                         action_msg.set(None);
                         let yt = yt.clone();
@@ -617,7 +666,11 @@ pub fn PlaylistPage(playlist_id: String) -> Element {
                         let priv_val = *privacy_draft.peek();
                         let meta_msg = meta_msg.clone();
                         spawn(async move {
-                            match yt.playlist_update_meta(&pid, Some(&desc), priv_val).await {
+                            let res = yt.playlist_update_meta(&pid, Some(&desc), priv_val).await;
+                            if *load_seq.peek() != seq {
+                                return;
+                            }
+                            match res {
                                 Ok(()) => {
                                     let next_sub = if desc.trim().is_empty() {
                                         playlist_info.peek().as_ref().and_then(|i| i.channel_name.clone())
@@ -781,6 +834,7 @@ pub fn PlaylistPage(playlist_id: String) -> Element {
                                                     if removing_svid.peek().as_deref() == Some(svid.as_str()) {
                                                         return;
                                                     }
+                                                    let seq = *load_seq.peek();
                                                     let yt = yt.clone();
                                                     let pid = pid.clone();
                                                     let svid = svid.clone();
@@ -788,11 +842,27 @@ pub fn PlaylistPage(playlist_id: String) -> Element {
                                                     removing_svid.set(Some(svid.clone()));
                                                     action_msg.set(None);
                                                     spawn(async move {
-                                                        match yt.playlist_remove_videos(&pid, &[&svid]).await {
+                                                        let res = yt.playlist_remove_videos(&pid, &[&svid]).await;
+                                                        if *load_seq.peek() != seq {
+                                                            return;
+                                                        }
+                                                        match res {
                                                             Ok(()) => {
-                                                                videos.write().retain(|x| {
-                                                                    x.set_video_id.as_deref() != Some(svid.as_str())
-                                                                });
+                                                                let remaining = {
+                                                                    let mut vec = videos.write();
+                                                                    vec.retain(|x| {
+                                                                        x.set_video_id.as_deref() != Some(svid.as_str())
+                                                                    });
+                                                                    vec.len()
+                                                                };
+                                                                let has_more = continuation.peek().is_some();
+                                                                if let Some(info) = playlist_info.write().as_mut() {
+                                                                    info.video_count_text = decrement_video_count_text(
+                                                                        info.video_count_text.as_deref(),
+                                                                        remaining,
+                                                                        has_more,
+                                                                    );
+                                                                }
                                                                 let mut nav = nav;
                                                                 nav.show_toast(rm_msg, false);
                                                             }

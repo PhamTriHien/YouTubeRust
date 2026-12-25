@@ -2,7 +2,7 @@ use crate::state::{AppContext, AuthState, FeedSnapshot, NavState, Route};
 use crate::ui::cards::VideoCard;
 use crate::ui::icons::*;
 use dioxus::prelude::*;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use yt_core::{Item, VideoItem};
 use yt_store::is_filtered;
 
@@ -86,6 +86,82 @@ pub fn SubscriptionsPage() -> Element {
 
     let mut last_subs_auth_ver = use_signal(|| None::<u64>);
     let mut last_yt_key = use_signal(|| initial_snap.as_ref().map(|_| (initial_ver, 0u64)));
+    let mut prev_subs = use_signal(|| None::<(u64, HashMap<String, String>)>);
+
+    let ctx_purge = ctx.clone();
+    use_effect(move || {
+        let signed = *auth.signed_in.read();
+        let ver = *auth.version.read();
+        let cur_map: HashMap<String, String> = auth
+            .cloud_subscriptions
+            .read()
+            .iter()
+            .filter(|c| !c.id.is_empty())
+            .map(|c| (c.id.clone(), c.name.clone()))
+            .collect();
+
+        if !signed {
+            prev_subs.set(None);
+            if selected_channel.peek().is_some() {
+                selected_channel.set(None);
+            }
+            return;
+        }
+
+        let prev_snap = prev_subs.peek().clone();
+        let dropped: Vec<(String, String)> = match prev_snap {
+            Some((prev_ver, ref prev_map)) if prev_ver == ver => prev_map
+                .iter()
+                .filter(|(id, _)| !cur_map.contains_key(*id))
+                .map(|(id, name)| (id.clone(), name.clone()))
+                .collect(),
+            Some(_) => {
+                if selected_channel.peek().is_some() {
+                    selected_channel.set(None);
+                }
+                Vec::new()
+            }
+            None => Vec::new(),
+        };
+
+        if !cur_map.is_empty() || matches!(prev_snap, Some((prev_ver, _)) if prev_ver == ver) {
+            prev_subs.set(Some((ver, cur_map)));
+        } else {
+            prev_subs.set(None);
+        }
+
+        if !dropped.is_empty() {
+            let dropped_ids: HashSet<&str> = dropped.iter().map(|(id, _)| id.as_str()).collect();
+            let dropped_names: Vec<&str> = dropped
+                .iter()
+                .map(|(_, name)| name.as_str())
+                .filter(|n| !n.is_empty())
+                .collect();
+            yt_items.write().retain(|v| {
+                if let Some(cid) = v.channel_id.as_deref().filter(|s| !s.is_empty()) {
+                    !dropped_ids.contains(cid)
+                } else {
+                    !dropped_names
+                        .iter()
+                        .any(|dn| v.channel_name.eq_ignore_ascii_case(dn))
+                }
+            });
+            let sel_dropped = selected_channel
+                .peek()
+                .as_ref()
+                .is_some_and(|(sel_id, sel_name)| {
+                    (!sel_id.is_empty() && dropped_ids.contains(sel_id.as_str()))
+                        || (!sel_name.is_empty()
+                            && dropped_names
+                                .iter()
+                                .any(|dn| sel_name.eq_ignore_ascii_case(dn)))
+                });
+            if sel_dropped {
+                selected_channel.set(None);
+            }
+            ctx_purge.feed_snapshots.lock().remove("subscriptions");
+        }
+    });
 
     let ctx_subs = ctx.clone();
     let mut nav_subs = nav;

@@ -29,6 +29,49 @@ pub const GOOGLE_SIGNIN_URL: &str = "https://accounts.google.com/AccountChooser?
 
 const STS_CACHE_TTL_SECS: u64 = 24 * 3600;
 const STS_CACHE_TTL: Duration = Duration::from_secs(STS_CACHE_TTL_SECS);
+const TV_OAUTH_TOKEN_URL: &str = "https://www.youtube.com/o/oauth2/token";
+
+fn is_tv_oauth_revocation_error(v: &Value) -> bool {
+    v.get("error")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .is_some_and(|code| {
+            code.eq_ignore_ascii_case("invalid_grant")
+                || code.eq_ignore_ascii_case("unauthorized_client")
+                || code.eq_ignore_ascii_case("deleted_client")
+                || code.eq_ignore_ascii_case("invalid_client")
+        })
+}
+
+fn json_auth_error_code(v: &Value) -> Option<u64> {
+    let code = v.pointer("/error/code").and_then(Value::as_u64)?;
+    matches!(code, 401 | 403).then_some(code)
+}
+
+fn response_indicates_logged_out(v: &Value) -> bool {
+    let Some(services) = v
+        .pointer("/responseContext/serviceTrackingParams")
+        .and_then(Value::as_array)
+    else {
+        return false;
+    };
+    let mut saw_logged_out = false;
+    for svc in services {
+        let Some(params) = svc.get("params").and_then(Value::as_array) else {
+            continue;
+        };
+        for p in params {
+            if p.get("key").and_then(Value::as_str) == Some("logged_in") {
+                match p.get("value").and_then(Value::as_str).map(str::trim) {
+                    Some("1") => return false,
+                    Some("0") => saw_logged_out = true,
+                    _ => {}
+                }
+            }
+        }
+    }
+    saw_logged_out
+}
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct TvOAuthTokens {
@@ -419,6 +462,7 @@ impl YtClient {
         self.clear_stream_cache();
         self.inner.history_removal_tokens.lock().clear();
         *self.inner.studio_bootstrap.write() = None;
+        self.set_session_expired_notice(false);
     }
 
     pub fn auth_session(&self) -> AuthSession {
@@ -661,8 +705,63 @@ impl YtClient {
         if cur.refresh_token.is_empty() {
             return Err(YtError::AuthFailed("missing TV refresh token".into()));
         }
+        self.perform_tv_token_refresh(auth_gen, &cur.refresh_token, TV_OAUTH_TOKEN_URL)
+            .await
+    }
 
-        let url = "https://www.youtube.com/o/oauth2/token";
+    pub async fn refresh_tv_token_if_expiring(&self, margin_secs: i64) -> Result<bool> {
+        self.refresh_tv_token_if_expiring_at(margin_secs, TV_OAUTH_TOKEN_URL)
+            .await
+    }
+
+    async fn refresh_tv_token_if_expiring_at(
+        &self,
+        margin_secs: i64,
+        token_url: &str,
+    ) -> Result<bool> {
+        {
+            let auth = self.inner.auth.read();
+            let Some(cur) = auth.tv.as_ref() else {
+                return Ok(false);
+            };
+            if cur.refresh_token.is_empty() {
+                return Ok(false);
+            }
+            if !cur.access_token.is_empty()
+                && cur.expires_at.saturating_sub(now_unix()) > margin_secs
+            {
+                return Ok(false);
+            }
+        }
+
+        let _guard = self.inner.tv_refresh_lock.lock().await;
+        let (auth_gen, cur) = {
+            let auth = self.inner.auth.read();
+            let auth_gen = self.auth_generation();
+            let Some(cur) = auth.tv.clone() else {
+                return Ok(false);
+            };
+            (auth_gen, cur)
+        };
+        if cur.refresh_token.is_empty() {
+            return Ok(false);
+        }
+        if !cur.access_token.is_empty()
+            && cur.expires_at.saturating_sub(now_unix()) > margin_secs
+        {
+            return Ok(false);
+        }
+        self.perform_tv_token_refresh(auth_gen, &cur.refresh_token, token_url)
+            .await?;
+        Ok(true)
+    }
+
+    async fn perform_tv_token_refresh(
+        &self,
+        auth_gen: u64,
+        refresh_token: &str,
+        url: &str,
+    ) -> Result<String> {
         let resp = self
             .http_client()
             .post(url)
@@ -670,7 +769,7 @@ impl YtClient {
             .json(&json!({
                 "client_id": TV_CLIENT_ID,
                 "client_secret": TV_CLIENT_SECRET,
-                "refresh_token": cur.refresh_token,
+                "refresh_token": refresh_token,
                 "grant_type": "refresh_token",
             }))
             .send()
@@ -678,21 +777,33 @@ impl YtClient {
         let status = resp.status().as_u16();
         let raw = resp.text().await?;
         let v: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
-        if let Some(tok) = v.get("access_token").and_then(Value::as_str) {
+        if let Some(tok) = v
+            .get("access_token")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
             let exp = v.get("expires_in").and_then(Value::as_i64).unwrap_or(3600);
+            let rotated_refresh = v
+                .get("refresh_token")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
             {
                 let mut auth = self.inner.auth.write();
                 if self.auth_generation() == auth_gen {
                     if let Some(tv) = auth.tv.as_mut() {
                         tv.access_token = tok.to_string();
                         tv.expires_at = now_unix() + exp - 60;
+                        if let Some(next_rt) = rotated_refresh {
+                            tv.refresh_token = next_rt.to_string();
+                        }
                     }
                     self.set_auth_dirty(true);
                 }
             }
             return Ok(tok.to_string());
         }
-        if status == 400 || status == 401 {
+        if (status == 400 || status == 401) && is_tv_oauth_revocation_error(&v) {
             let cleared_all = {
                 let mut auth = self.inner.auth.write();
                 if self.auth_generation() != auth_gen {
@@ -880,6 +991,7 @@ impl YtClient {
         }
 
         let prev = self.auth_session();
+        let prev_expired_notice = self.inner.session_expired_notice.load(Ordering::Acquire);
         {
             let mut auth = self.inner.auth.write();
             auth.active_page_id = channel_syncid.clone();
@@ -895,6 +1007,7 @@ impl YtClient {
             Ok(acc) => acc,
             Err(e) => {
                 *self.inner.auth.write() = prev;
+                self.set_session_expired_notice(prev_expired_notice);
                 return Err(e);
             }
         };
@@ -906,6 +1019,7 @@ impl YtClient {
 
         if cancel.is_some_and(|c| c.load(Ordering::SeqCst)) {
             *self.inner.auth.write() = prev;
+            self.set_session_expired_notice(prev_expired_notice);
             return Err(YtError::AuthFailed("cancelled".into()));
         }
 
@@ -917,6 +1031,7 @@ impl YtClient {
         self.clear_stream_cache();
         self.inner.history_removal_tokens.lock().clear();
         *self.inner.studio_bootstrap.write() = None;
+        self.set_session_expired_notice(false);
         self.set_auth_dirty(true);
         Ok(account)
     }
@@ -1129,7 +1244,7 @@ impl YtClient {
         let new_gen = {
             let mut auth = self.inner.auth.write();
             if let Some(auth_gen) = expected_gen
-                && self.auth_generation() != auth_gen
+                && (self.auth_generation() != auth_gen || auth.web.is_none())
             {
                 return None;
             }
@@ -1154,6 +1269,15 @@ impl YtClient {
 
     fn clear_stale_web_session(&self) -> Option<u64> {
         self.clear_stale_web_session_if_gen(None)
+    }
+
+    async fn expire_web_session_if_gen(&self, auth_gen: u64) -> bool {
+        if let Some(new_gen) = self.clear_stale_web_session_if_gen(Some(auth_gen)) {
+            self.set_session_expired_notice(true);
+            self.refresh_account_from_tv_if_present(Some(new_gen)).await;
+            return true;
+        }
+        false
     }
 
     async fn refresh_account_from_tv_if_present(&self, expected_gen: Option<u64>) {
@@ -1228,9 +1352,7 @@ impl YtClient {
                 Ok(true)
             }
             Err(YtError::AuthFailed(_) | YtError::AuthRequired(_)) => {
-                if let Some(new_gen) = self.clear_stale_web_session_if_gen(Some(auth_gen)) {
-                    self.refresh_account_from_tv_if_present(Some(new_gen)).await;
-                }
+                self.expire_web_session_if_gen(auth_gen).await;
                 Ok(false)
             }
             Err(e) => Err(e),
@@ -1239,6 +1361,7 @@ impl YtClient {
 
     pub async fn disconnect_web(&self) -> Result<()> {
         self.inner.studio_bootstrap.write().take();
+        self.set_session_expired_notice(false);
         let new_gen = self.clear_stale_web_session();
         self.refresh_account_from_tv_if_present(new_gen).await;
         Ok(())
@@ -1271,6 +1394,7 @@ impl YtClient {
         self.inner.history_removal_tokens.lock().clear();
         self.inner.studio_bootstrap.write().take();
         self.clear_stream_cache();
+        self.set_session_expired_notice(false);
         self.set_auth_dirty(true);
 
         if let Some(tokens) = tv {
@@ -1376,7 +1500,14 @@ impl YtClient {
                         endpoint = clean_ep,
                         "YouTube web session rejected credentials"
                     );
-                    self.clear_stale_web_session_if_gen(Some(auth_gen));
+                    self.expire_web_session_if_gen(auth_gen).await;
+                } else if self.auth_generation() == auth_gen && self.has_web_auth() {
+                    tracing::warn!(
+                        status,
+                        endpoint = clean_ep,
+                        "YouTube web session returned HTTP 403; verifying session"
+                    );
+                    let _ = Box::pin(self.verify_web_session()).await;
                 }
                 return Err(YtError::AuthFailed(format!(
                     "YouTube refused the browser session (HTTP {status}). Connect it again."
@@ -1398,6 +1529,27 @@ impl YtClient {
                 });
             }
             let parsed: Value = serde_json::from_str(&text_body)?;
+            if let Some(code) = json_auth_error_code(&parsed) {
+                tracing::warn!(
+                    code,
+                    endpoint = clean_ep,
+                    "YouTube web API returned JSON auth error"
+                );
+                self.expire_web_session_if_gen(auth_gen).await;
+                return Err(YtError::AuthFailed(format!(
+                    "YouTube refused the browser session (code {code}). Connect it again."
+                )));
+            }
+            if response_indicates_logged_out(&parsed) {
+                tracing::warn!(
+                    endpoint = clean_ep,
+                    "YouTube web API indicated logged_in=0 on authenticated request"
+                );
+                self.expire_web_session_if_gen(auth_gen).await;
+                return Err(YtError::AuthFailed(
+                    "YouTube browser session expired. Connect it again.".into(),
+                ));
+            }
             self.maybe_capture_visitor(&parsed);
             return Ok(parsed);
         }
@@ -5919,5 +6071,125 @@ youtube.com\tFALSE\t/\tTRUE\t1800000000\tSID\tsid_val
         assert!(!client.has_web_auth());
 
         assert_eq!(client.clear_stale_web_session_if_gen(Some(gen_before)), None);
+    }
+
+    #[test]
+    fn auth_expiry_and_tv_revocation_detectors() {
+        assert_eq!(json_auth_error_code(&json!({ "error": { "code": 401 } })), Some(401));
+        assert_eq!(json_auth_error_code(&json!({ "error": { "code": 403 } })), Some(403));
+        assert_eq!(json_auth_error_code(&json!({ "error": { "code": 500 } })), None);
+        assert_eq!(json_auth_error_code(&json!({})), None);
+
+        assert!(response_indicates_logged_out(&json!({
+            "responseContext": {
+                "serviceTrackingParams": [{
+                    "service": "GFEEDBACK",
+                    "params": [{ "key": "logged_in", "value": "0" }]
+                }]
+            }
+        })));
+        assert!(!response_indicates_logged_out(&json!({
+            "responseContext": {
+                "serviceTrackingParams": [{
+                    "service": "GFEEDBACK",
+                    "params": [{ "key": "logged_in", "value": "1" }]
+                }]
+            }
+        })));
+        assert!(!response_indicates_logged_out(&json!({ "responseContext": {} })));
+
+        for err in ["invalid_grant", "unauthorized_client", "deleted_client", "invalid_client"] {
+            assert!(is_tv_oauth_revocation_error(&json!({ "error": err })));
+        }
+        assert!(!is_tv_oauth_revocation_error(&json!({ "error": "temporarily_unavailable" })));
+        assert!(!is_tv_oauth_revocation_error(&Value::Null));
+    }
+
+    #[tokio::test]
+    async fn tv_refresh_rotates_token_and_preserves_on_transient_400() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let responses = vec![
+            (
+                200u16,
+                r#"{"access_token":"tok_new","expires_in":3600,"refresh_token":"rt_rotated"}"#.to_string(),
+            ),
+            (
+                400u16,
+                r#"{"error":"rate_limit_exceeded"}"#.to_string(),
+            ),
+            (
+                400u16,
+                r#"{"error":"invalid_grant"}"#.to_string(),
+            ),
+        ];
+        let server = tokio::spawn(async move {
+            for (status, body) in responses {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 2048];
+                let _ = sock.read(&mut buf).await;
+                let resp = format!(
+                    "HTTP/1.1 {status} OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                sock.write_all(resp.as_bytes()).await.unwrap();
+            }
+        });
+
+        let client = YtClient::new(Default::default()).unwrap();
+        let url = format!("http://{addr}/o/oauth2/token");
+        assert!(!client.refresh_tv_token_if_expiring_at(300, &url).await.unwrap());
+
+        client.load_auth_session(AuthSession {
+            tv: Some(TvOAuthTokens {
+                access_token: "tok_old".into(),
+                refresh_token: "rt_old".into(),
+                expires_at: now_unix() + 1000,
+            }),
+            ..Default::default()
+        });
+        assert!(!client.refresh_tv_token_if_expiring_at(300, &url).await.unwrap());
+
+        { client.inner.auth.write().tv.as_mut().unwrap().expires_at = now_unix() + 120; }
+        assert!(client.refresh_tv_token_if_expiring_at(300, &url).await.unwrap());
+        let tv = client.auth_session().tv.unwrap();
+        assert_eq!(tv.access_token, "tok_new");
+        assert_eq!(tv.refresh_token, "rt_rotated");
+
+        { client.inner.auth.write().tv.as_mut().unwrap().expires_at = now_unix() - 10; }
+        let err = client.refresh_tv_token_if_expiring_at(300, &url).await.unwrap_err();
+        assert!(matches!(err, YtError::HttpStatus { status: 400, .. }));
+        assert!(client.auth_session().tv.is_some());
+
+        let err = client.refresh_tv_token_if_expiring_at(300, &url).await.unwrap_err();
+        assert!(matches!(err, YtError::AuthFailed(_)));
+        assert!(client.auth_session().tv.is_none());
+
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn expire_web_session_sets_notice_and_clears_web() {
+        let client = YtClient::new(Default::default()).unwrap();
+        client.load_auth_session(AuthSession {
+            web: Some(WebCookieSession {
+                cookies: BTreeMap::from([
+                    ("SAPISID".into(), "s".into()),
+                    ("SID".into(), "d".into()),
+                ]),
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        let gen_before = client.auth_generation();
+        assert!(!client.take_session_expired_notice());
+        assert!(client.expire_web_session_if_gen(gen_before).await);
+        assert!(!client.has_web_auth());
+        assert!(client.take_session_expired_notice());
+        assert!(!client.take_session_expired_notice());
+        assert!(!client.expire_web_session_if_gen(gen_before).await);
     }
 }

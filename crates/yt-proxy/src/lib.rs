@@ -3,8 +3,8 @@ use futures_util::StreamExt;
 use parking_lot::RwLock;
 use reqwest::StatusCode;
 use reqwest::header::{
-    ACCEPT_RANGES, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, HeaderMap, HeaderName, RANGE,
-    USER_AGENT,
+    ACCEPT_RANGES, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, COOKIE, HeaderMap, HeaderName,
+    RANGE, USER_AGENT,
 };
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
@@ -280,6 +280,7 @@ impl Registry {
 pub struct StreamProxy {
     port: u16,
     http: RwLock<StreamHttpClients>,
+    caption_cookie: RwLock<Option<String>>,
     pinned_v4_failures: AtomicU32,
     pinned_v6_failures: AtomicU32,
     hls_js_bytes: &'static [u8],
@@ -312,6 +313,7 @@ impl StreamProxy {
         let proxy = Arc::new(Self {
             port,
             http: RwLock::new(clients),
+            caption_cookie: RwLock::new(None),
             pinned_v4_failures: AtomicU32::new(0),
             pinned_v6_failures: AtomicU32::new(0),
             hls_js_bytes: hls_js,
@@ -349,6 +351,13 @@ impl StreamProxy {
     pub fn update_http_clients(&self, clients: StreamHttpClients) {
         *self.http.write() = clients;
         self.reset_pinned_family_health();
+    }
+
+    pub fn set_caption_cookie(&self, cookie: Option<String>) {
+        let cleaned = cookie
+            .map(|c| c.trim().to_string())
+            .filter(|c| !c.is_empty());
+        *self.caption_cookie.write() = cleaned;
     }
 
     pub fn clear_remote_entries(&self) {
@@ -1627,12 +1636,26 @@ async fn send_upstream_get_with_timeout(
     range: Option<&str>,
     pinned_timeout: Duration,
 ) -> Result<reqwest::Response, reqwest::Error> {
+    send_upstream_get_with_timeout_and_cookie(proxy, url, ua, range, None, pinned_timeout).await
+}
+
+async fn send_upstream_get_with_timeout_and_cookie(
+    proxy: &StreamProxy,
+    url: &str,
+    ua: &str,
+    range: Option<&str>,
+    cookie: Option<&str>,
+    pinned_timeout: Duration,
+) -> Result<reqwest::Response, reqwest::Error> {
     let clients = proxy.http_clients();
     let (client, pinned) = clients.client_for_url(url);
     let send = |c: reqwest::Client| {
         let mut req = c.get(url).header(USER_AGENT, ua);
         if let Some(range) = range {
             req = req.header(RANGE, range);
+        }
+        if let Some(cookie) = cookie {
+            req = req.header(COOKIE, cookie);
         }
         req.send()
     };
@@ -1695,10 +1718,28 @@ async fn fetch_bytes_with_retries(
     url: &str,
     ua: &str,
 ) -> Result<(Url, Bytes), Option<StatusCode>> {
+    fetch_bytes_with_retries_and_cookie(proxy, url, ua, None).await
+}
+
+async fn fetch_bytes_with_retries_and_cookie(
+    proxy: &StreamProxy,
+    url: &str,
+    ua: &str,
+    cookie: Option<&str>,
+) -> Result<(Url, Bytes), Option<StatusCode>> {
     let mut last_status = None;
     let started = Instant::now();
     for attempt in 0..=MAX_RETRIES {
-        match send_upstream_get(proxy, url, ua, None).await {
+        match send_upstream_get_with_timeout_and_cookie(
+            proxy,
+            url,
+            ua,
+            None,
+            cookie,
+            PINNED_CONNECT_TIMEOUT,
+        )
+        .await
+        {
             Ok(resp) if resp.status().as_u16() < 400 => {
                 let resolved = resp.url().clone();
                 match resp.bytes().await {
@@ -1831,6 +1872,30 @@ async fn serve_playlist<W: AsyncWriteExt + Unpin>(
     .await
 }
 
+fn caption_cookie_for_url(proxy: &StreamProxy, url: &str) -> Option<String> {
+    let parsed = Url::parse(url).ok()?;
+    let host = parsed.host_str()?.to_ascii_lowercase();
+    if host == "youtube.com" || host.ends_with(".youtube.com") {
+        proxy.caption_cookie.read().clone()
+    } else {
+        None
+    }
+}
+
+fn normalize_caption_to_vtt(raw_bytes: &[u8]) -> Vec<u8> {
+    let raw = String::from_utf8_lossy(raw_bytes);
+    let cues = yt_core::transcript::parse_transcript(&raw);
+    if cues.is_empty() {
+        return raw_bytes.to_vec();
+    }
+    let transcript = yt_core::types::Transcript {
+        lang: String::new(),
+        name: String::new(),
+        cues,
+    };
+    transcript.to_vtt().into_bytes()
+}
+
 async fn serve_caption<W: AsyncWriteExt + Unpin>(
     writer: &mut W,
     proxy: &StreamProxy,
@@ -1838,10 +1903,20 @@ async fn serve_caption<W: AsyncWriteExt + Unpin>(
     head_only: bool,
     keep_alive: bool,
 ) -> std::io::Result<bool> {
-    let (_, body_bytes) = match fetch_bytes_with_retries(proxy, url, stream_user_agent(url)).await {
+    let cookie = caption_cookie_for_url(proxy, url);
+    let (_, body_bytes) = match fetch_bytes_with_retries_and_cookie(
+        proxy,
+        url,
+        stream_user_agent(url),
+        cookie.as_deref(),
+    )
+    .await
+    {
         Ok(res) => res,
         Err(status) => return send_upstream_error(writer, status, false).await,
     };
+
+    let normalized = normalize_caption_to_vtt(&body_bytes);
 
     send_bytes(
         writer,
@@ -1849,7 +1924,7 @@ async fn serve_caption<W: AsyncWriteExt + Unpin>(
         "OK",
         "text/vtt; charset=utf-8",
         None,
-        &body_bytes,
+        &normalized,
         head_only,
         keep_alive,
     )
@@ -4361,6 +4436,113 @@ v144.m3u8
         let body = resp.bytes().await.unwrap();
         assert_eq!(body.len(), payload.len());
         assert_eq!(hits.load(Ordering::SeqCst), 1);
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn serve_caption_normalizes_json3_falls_back_and_scopes_cookies() {
+        let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_port = upstream.local_addr().unwrap().port();
+
+        let server_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = upstream.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    continue;
+                }
+                let req_text = String::from_utf8_lossy(&buf[..n]);
+                let path = req_text
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("/")
+                    .to_string();
+                let (status, content_type, body) = match path.as_str() {
+                    "/timedtext_json3" => (
+                        "200 OK",
+                        "application/json",
+                        r#"{"events":[{"tStartMs":1000,"dDurationMs":2000,"segs":[{"utf8":"Hello "},{"utf8":"world"}]},{"tStartMs":3500,"dDurationMs":1500,"segs":[{"utf8":"Second cue"}]}]}"#.to_string(),
+                    ),
+                    "/timedtext_raw" => (
+                        "200 OK",
+                        "text/vtt",
+                        "WEBVTT\n\nNOTE empty caption track\n".to_string(),
+                    ),
+                    "/cookie_echo" => {
+                        let cookie_val = req_text
+                            .lines()
+                            .find(|l| l.to_ascii_lowercase().starts_with("cookie:"))
+                            .and_then(|l| l.split_once(':'))
+                            .map(|(_, v)| v.trim().to_string())
+                            .unwrap_or_default();
+                        ("200 OK", "text/plain", cookie_val)
+                    }
+                    _ => ("404 Not Found", "text/plain", String::new()),
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.flush().await;
+            }
+        });
+
+        let proxy = StreamProxy::start(reqwest::Client::new(), b"")
+            .await
+            .unwrap();
+        proxy.set_caption_cookie(Some("  SID=abc; SAPISID=xyz  ".to_string()));
+
+        assert_eq!(
+            caption_cookie_for_url(&proxy, "https://www.youtube.com/api/timedtext?v=abc").as_deref(),
+            Some("SID=abc; SAPISID=xyz")
+        );
+        assert_eq!(
+            caption_cookie_for_url(&proxy, "https://youtube.com/api/timedtext?v=abc").as_deref(),
+            Some("SID=abc; SAPISID=xyz")
+        );
+        assert!(caption_cookie_for_url(&proxy, "https://evil-youtube.com/api/timedtext").is_none());
+        assert!(caption_cookie_for_url(&proxy, "https://example.com/cap.vtt").is_none());
+
+        let (_, echoed) = fetch_bytes_with_retries_and_cookie(
+            &proxy,
+            &format!("http://127.0.0.1:{upstream_port}/cookie_echo"),
+            "TestUA",
+            Some("SID=abc; SAPISID=xyz"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(echoed.as_ref(), b"SID=abc; SAPISID=xyz");
+
+        proxy.set_caption_cookie(None);
+        assert!(
+            caption_cookie_for_url(&proxy, "https://www.youtube.com/api/timedtext?v=abc").is_none()
+        );
+
+        let http = reqwest::Client::new();
+        let json3_local = proxy.register_caption(&format!(
+            "http://127.0.0.1:{upstream_port}/timedtext_json3"
+        ));
+        let resp = http.get(&json3_local).send().await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let vtt = resp.text().await.unwrap();
+        assert!(vtt.starts_with("WEBVTT"));
+        assert!(vtt.contains("00:00:01.000 --> 00:00:03.000"));
+        assert!(vtt.contains("Hello world"));
+        assert!(vtt.contains("Second cue"));
+
+        let raw_local = proxy.register_caption(&format!(
+            "http://127.0.0.1:{upstream_port}/timedtext_raw"
+        ));
+        let resp_raw = http.get(&raw_local).send().await.unwrap();
+        assert_eq!(resp_raw.status(), StatusCode::OK);
+        let raw_body = resp_raw.text().await.unwrap();
+        assert_eq!(raw_body, "WEBVTT\n\nNOTE empty caption track\n");
+
         server_task.abort();
     }
 }

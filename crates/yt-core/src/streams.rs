@@ -449,6 +449,7 @@ impl YtClient {
         let mut ipv6_stream_failed = false;
         let mut aborted_by_transport = false;
         let mut deadline_exceeded = false;
+        let mut skip_authed = false;
         let mut next_unauthed_idx = UNAUTHED_CLIENTS.len();
 
         for (idx, &(source, label)) in UNAUTHED_CLIENTS
@@ -507,6 +508,7 @@ impl YtClient {
                     } else {
                         consecutive_transport_errs = 0;
                     }
+                    let live_offline = is_live_stream_offline_error(&e);
                     let terminal = is_terminal_playability_error(&e);
                     debug_errs.push(format!("{label}: {e}"));
                     raw_errs.push(e);
@@ -518,6 +520,10 @@ impl YtClient {
                         aborted_by_transport = true;
                         break;
                     }
+                    if live_offline {
+                        skip_authed = true;
+                        break;
+                    }
                     if terminal {
                         break;
                     }
@@ -526,6 +532,7 @@ impl YtClient {
         }
 
         if (self.has_tv_auth() || self.has_web_auth())
+            && !skip_authed
             && !deadline_exceeded
             && !aborted_by_transport
             && !(ipv6_stream_failed && stop_on_ipv6_stream_err)
@@ -1345,13 +1352,15 @@ impl YtClient {
                 Err(e) => {
                     let ipv6_err = is_ipv6_stream_error(&e);
                     let timed_out = matches!(e, YtError::Timeout);
+                    let live_offline = is_live_stream_offline_error(&e);
                     if is_transport_or_timeout_error(&e) {
                         consecutive_transport_errs = consecutive_transport_errs.saturating_add(1);
                     } else {
                         consecutive_transport_errs = 0;
                     }
                     errs.push(("TVHTML5", e));
-                    if timed_out
+                    if live_offline
+                        || timed_out
                         || consecutive_transport_errs >= 2
                         || (ipv6_err && stop_on_ipv6_stream_err)
                     {
@@ -1423,6 +1432,7 @@ impl YtClient {
                     Err(e) => {
                         let ipv6_err = is_ipv6_stream_error(&e);
                         let timed_out = matches!(e, YtError::Timeout);
+                        let live_offline = is_live_stream_offline_error(&e);
                         if is_transport_or_timeout_error(&e) {
                             consecutive_transport_errs =
                                 consecutive_transport_errs.saturating_add(1);
@@ -1430,7 +1440,8 @@ impl YtClient {
                             consecutive_transport_errs = 0;
                         }
                         errs.push((label, e));
-                        if timed_out
+                        if live_offline
+                            || timed_out
                             || consecutive_transport_errs >= 2
                             || (ipv6_err && stop_on_ipv6_stream_err)
                         {
@@ -1522,7 +1533,28 @@ fn is_format_specific_probe_error(err: &YtError) -> bool {
     )
 }
 
+const LIVE_STREAM_OFFLINE_PREFIX: &str = "LIVE_STREAM_OFFLINE:";
+
+fn is_live_stream_offline_error(err: &YtError) -> bool {
+    let YtError::Playability { reason, .. } = err else {
+        return false;
+    };
+    let trimmed = reason.trim();
+    if trimmed.eq_ignore_ascii_case("LIVE_STREAM_OFFLINE") {
+        return true;
+    }
+    let low = trimmed.to_ascii_lowercase();
+    low.starts_with("live_stream_offline:")
+        || low.contains("premieres")
+        || low.contains("live event will begin")
+        || low.contains("starts in")
+        || low.contains("upcoming")
+}
+
 fn is_terminal_playability_error(err: &YtError) -> bool {
+    if is_live_stream_offline_error(err) {
+        return true;
+    }
     let YtError::Playability { reason, .. } = err else {
         return false;
     };
@@ -1553,6 +1585,26 @@ fn classify_stream_reason(raw: &str) -> Option<(u8, String)> {
     }
     if trimmed.eq_ignore_ascii_case("LOGIN_REQUIRED") {
         return Some((2, "Sign in required to watch this video".to_string()));
+    }
+    if trimmed.eq_ignore_ascii_case("LIVE_STREAM_OFFLINE") {
+        return Some((
+            2,
+            "This live stream or premiere has not started yet".to_string(),
+        ));
+    }
+    if trimmed.len() >= LIVE_STREAM_OFFLINE_PREFIX.len()
+        && trimmed[..LIVE_STREAM_OFFLINE_PREFIX.len()]
+            .eq_ignore_ascii_case(LIVE_STREAM_OFFLINE_PREFIX)
+    {
+        let clean = trimmed[LIVE_STREAM_OFFLINE_PREFIX.len()..].trim();
+        return if clean.is_empty() {
+            Some((
+                2,
+                "This live stream or premiere has not started yet".to_string(),
+            ))
+        } else {
+            Some((3, clean.to_string()))
+        };
     }
     if trimmed.eq_ignore_ascii_case("ERROR") || trimmed.eq_ignore_ascii_case("UNPLAYABLE") {
         return Some((1, "This video is unavailable".to_string()));
@@ -1690,7 +1742,40 @@ fn check_playability(r: &Value, client: &'static str) -> Result<()> {
                             .map(str::to_string)
                     })
             })
+            .or_else(|| {
+                let slate = r.pointer(
+                    "/playabilityStatus/liveStreamability/liveStreamabilityRenderer/offlineSlate/liveStreamOfflineSlateRenderer",
+                )?;
+                let main = slate
+                    .get("mainText")
+                    .map(crate::json::text)
+                    .unwrap_or_default();
+                let main_trimmed = main.trim();
+                if main_trimmed.is_empty() {
+                    return None;
+                }
+                let sub = slate
+                    .get("subtitleText")
+                    .map(crate::json::text)
+                    .unwrap_or_default();
+                let sub_trimmed = sub.trim();
+                if !sub_trimmed.is_empty() && !sub_trimmed.eq_ignore_ascii_case(main_trimmed) {
+                    Some(format!("{main_trimmed} — {sub_trimmed}"))
+                } else {
+                    Some(main_trimmed.to_string())
+                }
+            })
             .unwrap_or_else(|| status.to_string());
+        let reason = if status.eq_ignore_ascii_case("LIVE_STREAM_OFFLINE")
+            && !reason.eq_ignore_ascii_case("LIVE_STREAM_OFFLINE")
+            && !reason
+                .to_ascii_lowercase()
+                .starts_with("live_stream_offline:")
+        {
+            format!("{LIVE_STREAM_OFFLINE_PREFIX} {reason}")
+        } else {
+            reason
+        };
         return Err(YtError::Playability { client, reason });
     }
     Ok(())
@@ -1841,11 +1926,12 @@ pub fn hls_audio_choice(
         .find(|a| a.audio_default)
         .and_then(|a| a.audio_language.clone());
     if !original_audio {
-        let lang = ui_language.to_lowercase();
+        let lang = ui_language.trim();
         if !lang.is_empty()
             && let Some(a) = info.audio.iter().find(|a| {
-                let code = a.quality_label.to_lowercase();
-                code == lang || code.starts_with(&format!("{lang}-"))
+                a.audio_language.as_deref().is_some_and(|al| {
+                    audio_lang_matches(&a.quality_label, lang) || audio_lang_matches(al, lang)
+                })
             })
         {
             return a.audio_language.clone();
@@ -3031,6 +3117,96 @@ v60.m3u8
             client: "visionOS",
             reason: "Sign in to confirm you're not a bot".into(),
         }));
+        assert!(is_terminal_playability_error(&YtError::Playability {
+            client: "visionOS",
+            reason: "LIVE_STREAM_OFFLINE".into(),
+        }));
+        assert!(is_terminal_playability_error(&YtError::Playability {
+            client: "visionOS",
+            reason: "Premieres in 2 hours".into(),
+        }));
+        assert!(is_terminal_playability_error(&YtError::Playability {
+            client: "Android",
+            reason: "This live event will begin in 3 days.".into(),
+        }));
+        assert!(is_terminal_playability_error(&YtError::Playability {
+            client: "WEB",
+            reason: "Starts in 10 minutes".into(),
+        }));
+        assert!(is_terminal_playability_error(&YtError::Playability {
+            client: "WEB",
+            reason: "Upcoming livestream".into(),
+        }));
+
+        let localized_premiere = json!({
+            "playabilityStatus": {
+                "status": "LIVE_STREAM_OFFLINE",
+                "reason": "Công chiếu sau 2 giờ"
+            }
+        });
+        let err = check_playability(&localized_premiere, "visionOS").unwrap_err();
+        assert!(is_terminal_playability_error(&err));
+        assert!(is_live_stream_offline_error(&err));
+        assert_eq!(select_user_stream_error(&[err]), "Công chiếu sau 2 giờ");
+    }
+
+    #[test]
+    fn hls_audio_choice_matches_dash_audio_language_and_hls_quality_label() {
+        let dash_info = StreamInfo {
+            audio: vec![
+                StreamFormat {
+                    is_audio: true,
+                    audio_default: true,
+                    quality_label: String::new(),
+                    audio_language: Some("English original".into()),
+                    ..Default::default()
+                },
+                StreamFormat {
+                    is_audio: true,
+                    audio_default: false,
+                    quality_label: String::new(),
+                    audio_language: Some("Vietnamese".into()),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        assert_eq!(
+            hls_audio_choice(&dash_info, None, false, "vi"),
+            Some("Vietnamese".into())
+        );
+        assert_eq!(
+            hls_audio_choice(&dash_info, None, true, "vi"),
+            Some("English original".into())
+        );
+        assert_eq!(
+            hls_audio_choice(&dash_info, Some("English original"), false, "vi"),
+            Some("English original".into())
+        );
+
+        let hls_info = StreamInfo {
+            audio: vec![
+                StreamFormat {
+                    is_audio: true,
+                    audio_default: true,
+                    quality_label: "en-US".into(),
+                    audio_language: Some("English (Original)".into()),
+                    ..Default::default()
+                },
+                StreamFormat {
+                    is_audio: true,
+                    audio_default: false,
+                    quality_label: "ja-JP".into(),
+                    audio_language: Some("Dubbed Track".into()),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        assert_eq!(
+            hls_audio_choice(&hls_info, None, false, "ja"),
+            Some("Dubbed Track".into())
+        );
     }
 
     #[tokio::test]

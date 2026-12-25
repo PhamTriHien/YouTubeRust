@@ -1,7 +1,7 @@
 use crate::i18n::{tr, tr_str};
 use crate::state::{
-    AppContext, AuthState, NavState, PlayerState, Route, set_native_fullscreen, set_pip_window,
-    set_window_title,
+    ActiveMedia, AppContext, AuthState, NavState, OfflineEntryMeta, PlayerState, Route,
+    set_native_fullscreen, set_pip_window, set_window_title,
 };
 use crate::ui::icons::{
     IconAudioOnly, IconCaptions, IconClose, IconFullscreen, IconFullscreenExit, IconLoop,
@@ -11,8 +11,9 @@ use crate::ui::icons::{
 use dioxus::html::input_data::MouseButton;
 use dioxus::prelude::*;
 use serde::Serialize;
+use std::collections::HashSet;
 use std::fmt::Write as _;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -24,6 +25,7 @@ use yt_core::{
     StreamInfo, VideoItem, WatchInfo, WatchtimeSession, fmt_class, hls_audio_choice, pick_formats,
 };
 use yt_services::{sponsor_category_color, sponsor_category_name};
+use yt_store::downloads::DownloadStatus;
 use yt_store::{Store, settings_to_format_prefs};
 
 const SPEED_OPTIONS: [f64; 10] = [0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0];
@@ -43,6 +45,7 @@ const TRANSLATE_LANGS: [(&str, &str); 8] = [
 struct CaptionEntry {
     name: String,
     lang: String,
+    auto: bool,
     base_url: String,
     is_translatable: bool,
     proxy_url: String,
@@ -61,6 +64,7 @@ fn build_caption_entries(proxy: &yt_proxy::StreamProxy, stream: &StreamInfo) -> 
             CaptionEntry {
                 name: c.name.clone(),
                 lang: c.lang.clone(),
+                auto: c.auto,
                 base_url,
                 is_translatable: c.is_translatable,
                 proxy_url: proxy.register_caption(&c.url),
@@ -87,41 +91,141 @@ fn rebuild_caption_urls(
         .collect()
 }
 
-fn pick_preferred_caption(caps: &[CaptionEntry], pref_lang: &str) -> Option<usize> {
+fn canonical_lang(code: &str) -> String {
+    code.trim().replace('_', "-").to_ascii_lowercase()
+}
+
+fn caption_matches_lang(cap_lang: &str, target: &str) -> Option<u8> {
+    let c = canonical_lang(cap_lang);
+    let t = canonical_lang(target);
+    if c.is_empty() || t.is_empty() {
+        return None;
+    }
+    if c == t {
+        return Some(0);
+    }
+    if c.starts_with(&format!("{t}-")) || t.starts_with(&format!("{c}-")) {
+        return Some(1);
+    }
+    let cp = c.split('-').next().unwrap_or("");
+    let tp = t.split('-').next().unwrap_or("");
+    if !cp.is_empty() && cp == tp {
+        return Some(2);
+    }
+    None
+}
+
+fn pick_preferred_caption(
+    caps: &[CaptionEntry],
+    pref_lang: &str,
+    ui_lang: &str,
+    content_lang: &str,
+) -> Option<usize> {
     if caps.is_empty() {
         return None;
     }
-    if !pref_lang.is_empty()
-        && let Some(idx) = caps
+    for cand in [pref_lang, ui_lang, content_lang, "en"] {
+        if cand.trim().is_empty() {
+            continue;
+        }
+        let best = caps
             .iter()
-            .position(|c| c.lang == pref_lang || c.lang.starts_with(pref_lang))
-    {
-        return Some(idx);
+            .enumerate()
+            .filter_map(|(idx, c)| {
+                caption_matches_lang(&c.lang, cand).map(|tier| (c.auto, tier, idx))
+            })
+            .min_by_key(|&(auto, tier, idx)| (auto, tier, idx));
+        if let Some((_, _, idx)) = best {
+            return Some(idx);
+        }
     }
-    caps.iter()
-        .position(|c| c.lang == "en" || c.lang.starts_with("en-"))
-        .or(Some(0))
+    caps.iter().position(|c| !c.auto).or(Some(0))
 }
 
 fn toggle_captions(
     caps: &[CaptionEntry],
     pref_lang: &str,
+    ui_lang: &str,
+    content_lang: &str,
     mut selected_caption: Signal<Option<usize>>,
     mut last_caption: Signal<Option<usize>>,
-) {
+) -> Option<usize> {
     let cur_cap = *selected_caption.peek();
     if let Some(cur) = cur_cap {
         last_caption.set(Some(cur));
         selected_caption.set(None);
+        None
     } else if !caps.is_empty() {
         let target = (*last_caption.peek())
             .filter(|&i| i < caps.len())
-            .or_else(|| pick_preferred_caption(caps, pref_lang));
+            .or_else(|| pick_preferred_caption(caps, pref_lang, ui_lang, content_lang));
         if let Some(idx) = target {
             last_caption.set(Some(idx));
         }
         selected_caption.set(target);
+        target
+    } else {
+        None
     }
+}
+
+fn cancel_upnext(
+    mut upnext_seq: Signal<u64>,
+    mut upnext_countdown: Signal<Option<(u64, VideoItem, u8)>>,
+) {
+    let next_seq = *upnext_seq.peek() + 1;
+    upnext_seq.set(next_seq);
+    upnext_countdown.set(None);
+}
+
+fn active_is_live(a: &ActiveMedia) -> bool {
+    a.video.is_live
+        || a.stream.as_ref().is_some_and(|s| s.is_live)
+        || a.watch.as_ref().is_some_and(|w| w.is_live)
+}
+
+fn active_sb_categories(st: &yt_store::Settings) -> Vec<String> {
+    let mut cats: Vec<String> = st
+        .sb_actions
+        .iter()
+        .filter(|(_, act)| act.as_str() != "off")
+        .map(|(cat, _)| cat.clone())
+        .collect();
+    cats.sort();
+    cats
+}
+
+fn toggle_mute(
+    ctx: &AppContext,
+    mut nav: NavState,
+    mut player: PlayerState,
+    mut volume: Signal<f64>,
+    mut sb_muted_active: Signal<bool>,
+) -> bool {
+    if *sb_muted_active.peek() {
+        sb_muted_active.set(false);
+        player.muted.set(false);
+        if *volume.peek() <= 1.0 {
+            volume.set(50.0);
+            player.volume.set(0.5);
+            if let Ok(s) = ctx.store.update_settings(|s| s.volume = 50.0) {
+                nav.settings.set((*s).clone());
+            }
+        }
+        let _ = document::eval("window.__ytOverrideSbMute && window.__ytOverrideSbMute();");
+        return false;
+    }
+    let currently_muted = *player.muted.peek() || *volume.peek() <= 1.0;
+    let next_m = !currently_muted;
+    if !next_m && *volume.peek() <= 1.0 {
+        volume.set(50.0);
+        player.volume.set(0.5);
+        if let Ok(s) = ctx.store.update_settings(|s| s.volume = 50.0) {
+            nav.settings.set((*s).clone());
+        }
+    }
+    player.muted.set(next_m);
+    next_m
 }
 
 fn toggle_fullscreen(ctx: &AppContext, mut player: PlayerState) {
@@ -285,6 +389,15 @@ fn is_terminal_unavailable_error(err: &str) -> bool {
         || lower.contains("private video")
         || lower.contains("video removed")
         || lower.contains("members-only")
+}
+
+fn is_auth_required_error(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    lower.contains("sign in")
+        || lower.contains("login")
+        || lower.contains("age")
+        || lower.contains("members-only")
+        || lower.contains("private")
 }
 
 fn is_media_decode_error(msg: &str) -> bool {
@@ -498,13 +611,22 @@ fn filter_active_sb<'a>(
     segments
         .iter()
         .filter_map(|s| {
+            if s.action == "poi" || s.action == "full" || s.end <= s.start + 0.15 {
+                return None;
+            }
             let act = st
                 .sb_actions
                 .get(&s.category)
                 .map(String::as_str)
                 .unwrap_or("show");
             let action = match act {
-                "skip" => "skip",
+                "skip" => {
+                    if s.action == "mute" {
+                        "mute"
+                    } else {
+                        "skip"
+                    }
+                }
                 "mute" => "mute",
                 _ => return None,
             };
@@ -1058,6 +1180,7 @@ fn build_playback_script(
     src_json: &str,
     audio_src_json: &str,
     is_hls: bool,
+    is_live: bool,
     is_track_switch: bool,
     hls_url_json: &str,
     sb_json: &str,
@@ -1073,11 +1196,13 @@ fn build_playback_script(
         const srcUrl = {src_json};
         const audioSrcUrl = {audio_src_json};
         const isHls = {is_hls};
+        const isLive = {is_live};
         const isTrackSwitch = {is_track_switch};
         const hlsScriptUrl = {hls_url_json};
         const sbSegments = {sb_json};
         const initialResume = {resume_secs};
         const initialSpeed = {speed};
+        const effectiveSpeed = isLive ? 1.0 : initialSpeed;
         const initialVol = {vol};
         const initialMuted = {is_muted};
         const initialCap = {cap_js};
@@ -1086,26 +1211,56 @@ fn build_playback_script(
         if (!video) return;
 
         const sameVideo = video.dataset.videoId === videoId;
+        const prevSwitchTime = (window.__ytTrackSwitchTime
+            && window.__ytTrackSwitchTime.videoId === videoId
+            && isFinite(window.__ytTrackSwitchTime.time)
+            && window.__ytTrackSwitchTime.time > 0)
+            ? window.__ytTrackSwitchTime.time
+            : 0;
+        const curVideoTime = (isFinite(video.currentTime) && video.currentTime > 0) ? video.currentTime : 0;
+        const preservedTime = curVideoTime > 0 ? curVideoTime : prevSwitchTime;
         let resumeAt = initialResume;
-        if (sameVideo && video.currentTime > 0) {{
-            resumeAt = video.currentTime;
+        if (sameVideo) {{
+            if (isLive) {{
+                if (isTrackSwitch && preservedTime > 0 && isFinite(video.duration) && video.duration > 0 && (video.duration - preservedTime) > 15) {{
+                    resumeAt = preservedTime;
+                }} else if (!(initialResume > 0)) {{
+                    resumeAt = 0;
+                }}
+            }} else if (preservedTime > 0) {{
+                resumeAt = preservedTime;
+            }}
+        }}
+        if (isTrackSwitch && sameVideo && resumeAt > 0) {{
+            window.__ytTrackSwitchTime = {{ videoId, time: resumeAt }};
+        }} else if (!sameVideo || !isTrackSwitch) {{
+            window.__ytTrackSwitchTime = null;
         }}
         let wasPaused = false;
+        const hasAttachedMedia = Boolean(video.currentSrc || video.src || video.srcObject);
         if (isTrackSwitch && sameVideo) {{
             const autoBgPaused = !!window.__ytAndroidBg
                 && video.dataset.ytFocusPaused !== '1'
                 && video.dataset.ytUserPaused !== '1';
             wasPaused = (video.dataset.ytUserPaused === '1')
-                || (!autoBgPaused && Boolean(video.src) && video.readyState >= 1 && video.paused);
+                || (!autoBgPaused && hasAttachedMedia && video.readyState >= 1 && video.paused);
+            if (wasPaused && video.dataset.ytFocusPaused !== '1') {{
+                video.dataset.ytUserPaused = '1';
+            }}
         }}
         if (!sameVideo) {{
             delete video.dataset.ytUserPaused;
             delete video.dataset.ytFocusPaused;
             window.__ytSkippedIds = new Set();
-        }} else if (!window.__ytSkippedIds) {{
-            window.__ytSkippedIds = new Set();
+            window.__ytUnmutedSbIds = new Set();
+            window.__ytActiveSbMuteIds = [];
+        }} else {{
+            if (!window.__ytSkippedIds) window.__ytSkippedIds = new Set();
+            if (!window.__ytUnmutedSbIds) window.__ytUnmutedSbIds = new Set();
+            if (!Array.isArray(window.__ytActiveSbMuteIds)) window.__ytActiveSbMuteIds = [];
         }}
         video.dataset.videoId = videoId;
+        window.__ytIsLive = isLive;
 
         if (window.__ytCleanup) {{
             try {{ window.__ytCleanup(); }} catch (_) {{}}
@@ -1133,21 +1288,13 @@ fn build_playback_script(
             audioEl.src = audioSrcUrl;
             audioEl.volume = Math.max(0, Math.min(1, window.__ytUserVol * window.__ytDuckGain));
             audioEl.muted = !!initialMuted;
-            audioEl.playbackRate = initialSpeed;
+            audioEl.playbackRate = effectiveSpeed;
             const shell = document.getElementById('yt-player-shell');
             if (shell) shell.appendChild(audioEl);
             window.__ytAudio = audioEl;
         }}
 
         window.__ytSbSegments = Array.isArray(sbSegments) ? sbSegments : [];
-        window.__ytUpdateSb = (segs) => {{
-            window.__ytSbSegments = Array.isArray(segs) ? segs : [];
-            if (window.__ytSbSegments.length === 0 && window.__ytMutedBySb) {{
-                window.__ytMutedBySb = false;
-                video.muted = !!window.__ytUserMuted;
-                if (audioEl) audioEl.muted = !!window.__ytUserMuted;
-            }}
-        }};
         window.__ytMutedBySb = false;
         window.__ytUserMuted = !!initialMuted;
         window.__ytWantCaption = initialCap;
@@ -1226,7 +1373,7 @@ fn build_playback_script(
                     stallSoftReloaded = true;
                     softReloadPending = true;
                     const targetT = curT;
-                    const curRate = (isFinite(video.playbackRate) && video.playbackRate > 0) ? video.playbackRate : initialSpeed;
+                    const curRate = isLive ? 1.0 : ((isFinite(video.playbackRate) && video.playbackRate > 0) ? video.playbackRate : effectiveSpeed);
                     if (stallReloadMetaHandler) {{
                         video.removeEventListener('loadedmetadata', stallReloadMetaHandler);
                         stallReloadMetaHandler = null;
@@ -1360,6 +1507,84 @@ fn build_playback_script(
         const sendStateNow = () => sendState(true, false);
         window.__ytSendStateNow = sendStateNow;
 
+        const evaluateSbMute = (pos) => {{
+            const activeSegs = window.__ytSbSegments || [];
+            const unmutedIds = window.__ytUnmutedSbIds || (window.__ytUnmutedSbIds = new Set());
+            const matchingMuteIds = [];
+            let shouldMute = false;
+            for (const seg of activeSegs) {{
+                if (seg.action === 'mute' && pos >= seg.start && pos < seg.end) {{
+                    if (seg.uuid) matchingMuteIds.push(seg.uuid);
+                    if (!unmutedIds.has(seg.uuid)) {{
+                        shouldMute = true;
+                    }}
+                }}
+            }}
+            window.__ytActiveSbMuteIds = matchingMuteIds;
+            if (shouldMute && !window.__ytMutedBySb) {{
+                window.__ytMutedBySb = true;
+                video.muted = true;
+                if (audioEl) audioEl.muted = true;
+            }} else if (!shouldMute && window.__ytMutedBySb) {{
+                window.__ytMutedBySb = false;
+                video.muted = !!window.__ytUserMuted;
+                if (audioEl) audioEl.muted = !!window.__ytUserMuted;
+            }}
+        }};
+
+        const overrideSbMute = () => {{
+            const unmutedIds = window.__ytUnmutedSbIds || (window.__ytUnmutedSbIds = new Set());
+            const activeIds = Array.isArray(window.__ytActiveSbMuteIds) ? window.__ytActiveSbMuteIds : [];
+            for (const id of activeIds) {{
+                if (id) unmutedIds.add(id);
+            }}
+            const curT = isFinite(video.currentTime) ? video.currentTime : 0;
+            for (const seg of (window.__ytSbSegments || [])) {{
+                if (seg.action === 'mute' && curT >= seg.start && curT < seg.end && seg.uuid) {{
+                    unmutedIds.add(seg.uuid);
+                }}
+            }}
+            window.__ytMutedBySb = false;
+            window.__ytUserMuted = false;
+            video.muted = false;
+            if (audioEl) audioEl.muted = false;
+            sendState(true, false);
+        }};
+        window.__ytOverrideSbMute = overrideSbMute;
+
+        const updateSb = (segs) => {{
+            if (cleanedUp) return;
+            window.__ytSbSegments = Array.isArray(segs) ? segs : [];
+            evaluateSbMute(isFinite(video.currentTime) ? video.currentTime : 0);
+            sendState(true, false);
+        }};
+        window.__ytUpdateSb = updateSb;
+
+        const jumpToLive = () => {{
+            const hls = window.__ytHls;
+            let target = NaN;
+            if (hls && isFinite(hls.liveSyncPosition) && hls.liveSyncPosition > 0) {{
+                target = hls.liveSyncPosition;
+            }} else if (video.seekable && video.seekable.length > 0) {{
+                const end = video.seekable.end(video.seekable.length - 1);
+                if (isFinite(end) && end > 0) {{
+                    target = Math.max(0, end - 1);
+                }}
+            }} else if (isFinite(video.duration) && video.duration > 0) {{
+                target = Math.max(0, video.duration - 1);
+            }}
+            if (isFinite(target) && target >= 0) {{
+                try {{ video.currentTime = target; }} catch (_) {{}}
+                syncAudioTime(target);
+            }}
+            delete video.dataset.ytUserPaused;
+            delete video.dataset.ytFocusPaused;
+            safePlay(video, 3);
+            if (audioEl) safePlay(audioEl, 3);
+            sendState(true, false);
+        }};
+        window.__ytJumpToLive = jumpToLive;
+
         const onTimeUpdate = () => {{
             const t = video.currentTime || 0;
             if (stallTimer && Math.abs(t - stallBaseTime) >= 0.25) {{
@@ -1378,7 +1603,7 @@ fn build_playback_script(
             }}
             const skippedIds = window.__ytSkippedIds || (window.__ytSkippedIds = new Set());
             const activeSegs = window.__ytSbSegments || [];
-            let shouldMute = false;
+            let evalTime = t;
             for (const seg of activeSegs) {{
                 if (seg.action === 'skip' && !skippedIds.has(seg.uuid) && t >= seg.start && t < seg.end - 0.15) {{
                     skippedIds.add(seg.uuid);
@@ -1387,22 +1612,12 @@ fn build_playback_script(
                         : seg.end;
                     video.currentTime = target;
                     syncAudioTime(target);
+                    evalTime = target;
                     dioxus.send({{ seq, type: 'sb_skip', uuid: seg.uuid, category: seg.category_name, from: seg.start, to: seg.end }});
                     break;
                 }}
-                if (seg.action === 'mute' && t >= seg.start && t < seg.end) {{
-                    shouldMute = true;
-                }}
             }}
-            if (shouldMute && !window.__ytMutedBySb) {{
-                window.__ytMutedBySb = true;
-                video.muted = true;
-                if (audioEl) audioEl.muted = true;
-            }} else if (!shouldMute && window.__ytMutedBySb) {{
-                window.__ytMutedBySb = false;
-                video.muted = !!window.__ytUserMuted;
-                if (audioEl) audioEl.muted = !!window.__ytUserMuted;
-            }}
+            evaluateSbMute(evalTime);
             if (!window.__ytStageSwipeActive) {{
                 sendState(false, t > 1.0);
             }}
@@ -1454,6 +1669,9 @@ fn build_playback_script(
             }}
         }};
         const onSeeked = () => {{
+            if (isFinite(video.currentTime)) {{
+                evaluateSbMute(video.currentTime);
+            }}
             if (audioEl && isFinite(video.currentTime)) {{
                 syncAudioTime(video.currentTime);
                 if (pausedVideoForAudioBuf && audioEl.readyState >= 3 && video.dataset.ytUserPaused !== '1' && video.dataset.ytFocusPaused !== '1' && !video.ended) {{
@@ -1463,6 +1681,11 @@ fn build_playback_script(
             }}
         }};
         const onRateChange = () => {{
+            if ((isLive || window.__ytIsLive) && Math.abs((video.playbackRate || 1) - 1.0) > 0.001) {{
+                video.playbackRate = 1.0;
+                if (audioEl) audioEl.playbackRate = 1.0;
+                return;
+            }}
             if (audioEl && isFinite(video.playbackRate) && video.playbackRate > 0) {{
                 audioEl.playbackRate = video.playbackRate;
             }}
@@ -1484,6 +1707,7 @@ fn build_playback_script(
             }}
         }};
         const onPlaying = () => {{
+            window.__ytTrackSwitchTime = null;
             softReloadPending = false;
             clearStallWatchdog();
             setBuffering(false);
@@ -1507,6 +1731,10 @@ fn build_playback_script(
                 if (Math.abs(gain - 1.0) < 0.001) {{
                     window.__ytUserVol = Math.max(0, Math.min(1, video.volume));
                 }}
+            }}
+            if (window.__ytMutedBySb && !video.muted) {{
+                overrideSbMute();
+                return;
             }}
             if (!window.__ytMutedBySb) {{
                 window.__ytUserMuted = !!video.muted;
@@ -1574,7 +1802,7 @@ fn build_playback_script(
                 if (isFinite(t) && t > 0) {{
                     try {{ audioEl.currentTime = t; }} catch (_) {{}}
                 }}
-                audioEl.playbackRate = (isFinite(video.playbackRate) && video.playbackRate > 0) ? video.playbackRate : initialSpeed;
+                audioEl.playbackRate = isLive ? 1.0 : ((isFinite(video.playbackRate) && video.playbackRate > 0) ? video.playbackRate : effectiveSpeed);
                 if ((!video.paused || pausedVideoForAudioBuf) && !video.ended && video.dataset.ytUserPaused !== '1' && video.dataset.ytFocusPaused !== '1') {{
                     safePlay(audioEl, 3);
                 }}
@@ -1677,6 +1905,10 @@ fn build_playback_script(
             if (window.__ytSafePlay === safePlay) window.__ytSafePlay = null;
             if (window.__ytApplyVol === applyEffectiveVol) window.__ytApplyVol = null;
             if (window.__ytSendStateNow === sendStateNow) window.__ytSendStateNow = null;
+            if (window.__ytJumpToLive === jumpToLive) window.__ytJumpToLive = null;
+            if (window.__ytOverrideSbMute === overrideSbMute) window.__ytOverrideSbMute = null;
+            if (window.__ytUpdateSb === updateSb) window.__ytUpdateSb = null;
+            window.__ytActiveSbMuteIds = [];
             video.removeEventListener('timeupdate', onTimeUpdate);
             video.removeEventListener('play', onPlay);
             video.removeEventListener('pause', onPause);
@@ -1774,7 +2006,7 @@ fn build_playback_script(
                     dioxus.send({{ seq, type: 'error', message: 'HLS engine unavailable', hlsUnavailable: true }});
                     return;
                 }}
-                const hls = new HlsCtor({{
+                const hlsConfig = {{
                     enableWorker: true,
                     startPosition: resumeAt > 0 ? resumeAt : -1,
                     backBufferLength: 30,
@@ -1789,7 +2021,14 @@ fn build_playback_script(
                     fragLoadingTimeOut: 18000,
                     fragLoadingMaxRetry: 3,
                     fragLoadingRetryDelay: 1000,
-                }});
+                }};
+                if (isLive) {{
+                    hlsConfig.liveSyncDurationCount = 3;
+                    if (!(resumeAt > 0)) {{
+                        hlsConfig.startPosition = -1;
+                    }}
+                }}
+                const hls = new HlsCtor(hlsConfig);
                 window.__ytHls = hls;
                 let manifestParsed = false;
                 let pausedResumeDone = false;
@@ -1809,7 +2048,7 @@ fn build_playback_script(
                 }};
                 hls.on(HlsCtor.Events.MANIFEST_PARSED, () => {{
                     manifestParsed = true;
-                    video.playbackRate = initialSpeed;
+                    video.playbackRate = effectiveSpeed;
                     applyTracks(window.__ytWantCaption);
                     if (wasPaused) {{
                         applyPausedResume();
@@ -1874,7 +2113,7 @@ fn build_playback_script(
                     video.currentTime = resumeAt;
                     syncAudioTime(resumeAt);
                 }}
-                video.playbackRate = initialSpeed;
+                video.playbackRate = effectiveSpeed;
                 applyTracks(window.__ytWantCaption);
                 if (!wasPaused) {{
                     safePlay(video, 3);
@@ -1899,6 +2138,13 @@ fn reset_js_player() {
             window.__ytStageSwipeActive = false;
             window.__ytScrubbing = false;
             window.__ytIsBuffering = false;
+            window.__ytTrackSwitchTime = null;
+            window.__ytIsLive = false;
+            window.__ytMutedBySb = false;
+            window.__ytActiveSbMuteIds = [];
+            window.__ytUnmutedSbIds = new Set();
+            window.__ytJumpToLive = null;
+            window.__ytOverrideSbMute = null;
             if (window.__ytResetStageSwipe) {
                 try { window.__ytResetStageSwipe(); } catch (_) {}
             }
@@ -1943,6 +2189,7 @@ fn handle_shortcut_event(
     caption_urls: Signal<Vec<CaptionEntry>>,
     mut show_player_settings: Signal<bool>,
     mut volume: Signal<f64>,
+    mut sb_muted_active: Signal<bool>,
     mut controls_visible: Signal<bool>,
     mut cursor_hidden: Signal<bool>,
     mut scrub_frac: Signal<Option<f64>>,
@@ -1989,6 +2236,7 @@ fn handle_shortcut_event(
                 .clamp(0.0, 1.0);
             scrub_frac.set(None);
             hover_frac.set(None);
+            cancel_upnext(upnext_seq, upnext_countdown);
             let dur = *player.duration.peek();
             if dur > 0.0 {
                 player.current_time.set(frac * dur);
@@ -2087,6 +2335,7 @@ fn handle_shortcut_event(
             );
         }
         "seek_rel" => {
+            cancel_upnext(upnext_seq, upnext_countdown);
             let delta = val.get("delta").and_then(|v| v.as_f64()).unwrap_or(0.0);
             let _ = document::eval(&format!(
                 "const v = document.getElementById('yt-video'); if (v && isFinite(v.currentTime)) {{ const d = (isFinite(v.duration) && v.duration > 0) ? v.duration : (v.currentTime + {delta}); const target = Math.max(0, Math.min(d, v.currentTime + {delta})); v.currentTime = target; if (window.__ytAudio) window.__ytAudio.currentTime = target; }}"
@@ -2100,6 +2349,7 @@ fn handle_shortcut_event(
         }
         "frame_step" => {
             if !*player.playing.peek() {
+                cancel_upnext(upnext_seq, upnext_countdown);
                 let delta = val.get("delta").and_then(|v| v.as_f64()).unwrap_or(0.0);
                 let _ = document::eval(&format!(
                     "const v = document.getElementById('yt-video'); if (v && v.paused && isFinite(v.currentTime)) {{ const d = (isFinite(v.duration) && v.duration > 0) ? v.duration : (v.currentTime + {delta}); const target = Math.max(0, Math.min(d, v.currentTime + {delta})); v.currentTime = target; if (window.__ytAudio) window.__ytAudio.currentTime = target; }}"
@@ -2114,10 +2364,18 @@ fn handle_shortcut_event(
         "seek_edge" => {
             let to_end = val.get("end").and_then(|v| v.as_bool()).unwrap_or(false);
             if to_end {
-                let dur = *player.duration.peek();
-                if dur > 0.0 {
-                    player.request_seek((dur - 0.1).max(0.0));
-                    show_osd(osd_seq, osd_text, "End");
+                let is_live = player.active.peek().as_ref().is_some_and(active_is_live);
+                if is_live {
+                    cancel_upnext(upnext_seq, upnext_countdown);
+                    let _ = document::eval("window.__ytJumpToLive && window.__ytJumpToLive();");
+                    let lang = nav.settings.peek().ui_language.clone();
+                    show_osd(osd_seq, osd_text, tr(&lang, "Live"));
+                } else {
+                    let dur = *player.duration.peek();
+                    if dur > 0.0 {
+                        player.request_seek((dur - 0.1).max(0.0));
+                        show_osd(osd_seq, osd_text, "End");
+                    }
                 }
             } else {
                 player.request_seek(0.0);
@@ -2132,6 +2390,10 @@ fn handle_shortcut_event(
                 volume.set(next_v);
                 if next_v > 0.0 {
                     player.muted.set(false);
+                    if *sb_muted_active.peek() {
+                        sb_muted_active.set(false);
+                        let _ = document::eval("window.__ytOverrideSbMute && window.__ytOverrideSbMute();");
+                    }
                 }
                 if let Ok(s) = ctx.store.update_settings(|s| s.volume = next_v) {
                     nav.settings.set((*s).clone());
@@ -2152,8 +2414,7 @@ fn handle_shortcut_event(
             }
         }
         "mute" => {
-            let next_m = !*player.muted.peek();
-            player.muted.set(next_m);
+            let next_m = toggle_mute(ctx, nav, player, volume, sb_muted_active);
             let lang = nav.settings.peek().ui_language.clone();
             show_osd(
                 osd_seq,
@@ -2211,8 +2472,28 @@ fn handle_shortcut_event(
             }
         }
         "captions" => {
-            let pref = nav.settings.peek().captions_lang.clone();
-            toggle_captions(&caption_urls.peek(), &pref, selected_caption, last_caption);
+            let (pref, ui_lang, content_lang) = {
+                let s = nav.settings.peek();
+                (
+                    s.captions_lang.clone(),
+                    s.ui_language.clone(),
+                    s.language.clone(),
+                )
+            };
+            let caps = caption_urls.peek();
+            let next = toggle_captions(
+                &caps,
+                &pref,
+                &ui_lang,
+                &content_lang,
+                selected_caption,
+                last_caption,
+            );
+            let label = match next.and_then(|i| caps.get(i)) {
+                Some(c) => format!("{}: {}", tr(&ui_lang, "Captions"), c.name),
+                None => format!("{}: {}", tr(&ui_lang, "Captions"), tr(&ui_lang, "Off")),
+            };
+            show_osd(osd_seq, osd_text, label);
         }
         "pct_seek" => {
             let digit = val.get("digit").and_then(|v| v.as_u64()).unwrap_or(0);
@@ -2222,22 +2503,63 @@ fn handle_shortcut_event(
                 show_osd(osd_seq, osd_text, format!("{}%", digit * 10));
             }
         }
+        "chapter_prev" | "chapter_next" => {
+            let mut chapters = player
+                .active
+                .peek()
+                .as_ref()
+                .and_then(|a| a.watch.as_ref())
+                .map(|w| w.chapters.clone())
+                .unwrap_or_default();
+            if !chapters.is_empty() {
+                chapters.sort_by(|a, b| a.start.total_cmp(&b.start));
+                let cur = *player.current_time.peek();
+                let cur_idx = chapters.iter().rposition(|c| c.start <= cur + 0.5);
+                let target = if action == "chapter_prev" {
+                    match cur_idx {
+                        Some(idx) if cur - chapters[idx].start > 3.0 => Some(&chapters[idx]),
+                        Some(idx) => Some(&chapters[idx.saturating_sub(1)]),
+                        None => chapters.first(),
+                    }
+                } else {
+                    match cur_idx {
+                        Some(idx) => chapters.get(idx + 1),
+                        None => chapters.iter().find(|c| c.start > cur + 0.5),
+                    }
+                };
+                if let Some(ch) = target {
+                    let start = ch.start.max(0.0);
+                    player.request_seek(start);
+                    let label = if !ch.title.is_empty() {
+                        ch.title.clone()
+                    } else {
+                        format_duration(start as u64)
+                    };
+                    show_osd(osd_seq, osd_text, label);
+                }
+            }
+        }
         "speed_down" | "speed_up" => {
-            let cur = *selected_speed.peek();
-            let cur_idx = SPEED_OPTIONS
-                .iter()
-                .enumerate()
-                .min_by(|(_, a), (_, b)| (*a - cur).abs().total_cmp(&(*b - cur).abs()))
-                .map(|(i, _)| i)
-                .unwrap_or(3);
-            let next_idx = if action == "speed_down" {
-                cur_idx.saturating_sub(1)
+            if player.active.peek().as_ref().is_some_and(active_is_live) {
+                let _ = document::eval("window.__ytSetSpeed && window.__ytSetSpeed(1.0);");
+                show_osd(osd_seq, osd_text, "1x");
             } else {
-                (cur_idx + 1).min(SPEED_OPTIONS.len() - 1)
-            };
-            let next_spd = SPEED_OPTIONS[next_idx];
-            selected_speed.set(next_spd);
-            show_osd(osd_seq, osd_text, format!("{next_spd}x"));
+                let cur = *selected_speed.peek();
+                let cur_idx = SPEED_OPTIONS
+                    .iter()
+                    .enumerate()
+                    .min_by(|(_, a), (_, b)| (*a - cur).abs().total_cmp(&(*b - cur).abs()))
+                    .map(|(i, _)| i)
+                    .unwrap_or(3);
+                let next_idx = if action == "speed_down" {
+                    cur_idx.saturating_sub(1)
+                } else {
+                    (cur_idx + 1).min(SPEED_OPTIONS.len() - 1)
+                };
+                let next_spd = SPEED_OPTIONS[next_idx];
+                selected_speed.set(next_spd);
+                show_osd(osd_seq, osd_text, format!("{next_spd}x"));
+            }
         }
         "next" => {
             if matches!(nav.current(), Route::Shorts { .. }) {
@@ -2338,7 +2660,7 @@ fn trigger_sb_vote(
 pub fn PersistentPlayer() -> Element {
     let ctx = use_context::<AppContext>();
     let mut nav = use_context::<NavState>();
-    let auth = use_context::<AuthState>();
+    let mut auth = use_context::<AuthState>();
     let mut player = use_context::<PlayerState>();
 
     let initial_settings = nav.settings.peek().clone();
@@ -2362,7 +2684,8 @@ pub fn PersistentPlayer() -> Element {
     let mut sb_submit_cat = use_signal(|| "sponsor".to_string());
     let mut sb_submitting = use_signal(|| false);
     let mut sb_submit_msg = use_signal(|| None::<(bool, String)>);
-    let mut sb_fetched_key = use_signal(|| None::<(u64, String)>);
+    let mut sb_fetched_key = use_signal(|| None::<(u64, String, Vec<String>)>);
+    let mut sb_muted_active = use_signal(|| false);
     let mut sleep_preset = use_signal(|| "off".to_string());
     let mut sleep_ui_tick = use_signal(|| 0u64);
     let mut upnext_countdown = use_signal(|| None::<(u64, VideoItem, u8)>);
@@ -2424,6 +2747,7 @@ pub fn PersistentPlayer() -> Element {
             window.__ytSeek = (t) => {
                 const v = document.getElementById('yt-video');
                 if (v && isFinite(t)) {
+                    window.__ytTrackSwitchTime = null;
                     const d = (isFinite(v.duration) && v.duration > 0) ? v.duration : t;
                     const target = Math.max(0, Math.min(d, t));
                     v.currentTime = target;
@@ -2504,8 +2828,9 @@ pub fn PersistentPlayer() -> Element {
             window.__ytSetSpeed = (s) => {
                 const v = document.getElementById('yt-video');
                 if (v && isFinite(s) && s > 0) {
-                    v.playbackRate = s;
-                    if (window.__ytAudio) window.__ytAudio.playbackRate = s;
+                    const eff = window.__ytIsLive ? 1.0 : s;
+                    v.playbackRate = eff;
+                    if (window.__ytAudio) window.__ytAudio.playbackRate = eff;
                 }
             };
             window.__ytSetVol = (vol, isMuted) => {
@@ -3233,9 +3558,27 @@ pub fn PersistentPlayer() -> Element {
                         return;
                     }
                 }
-                if (e.ctrlKey || e.metaKey || e.altKey) return;
                 const ae = document.activeElement;
-                if (ae && (ae.tagName === 'INPUT' || ae.tagName === 'TEXTAREA' || ae.tagName === 'SELECT' || ae.isContentEditable)) {
+                const isTextInput = !!ae && (
+                    ae.tagName === 'TEXTAREA'
+                    || ae.isContentEditable
+                    || (ae.tagName === 'INPUT' && !['range', 'checkbox', 'radio', 'button'].includes((ae.type || '').toLowerCase()))
+                );
+                if (e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey && !isTextInput) {
+                    if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
+                        const host = document.getElementById('yt-player-host');
+                        const active = host && !host.classList.contains('mode-hidden');
+                        if (active) {
+                            e.preventDefault();
+                            if (!e.repeat) {
+                                dioxus.send({ action: e.key === 'ArrowLeft' ? 'chapter_prev' : 'chapter_next' });
+                            }
+                            return;
+                        }
+                    }
+                }
+                if (e.ctrlKey || e.metaKey || e.altKey) return;
+                if (isTextInput) {
                     if (e.key === 'Escape') {
                         ae.blur();
                     } else {
@@ -3367,8 +3710,8 @@ pub fn PersistentPlayer() -> Element {
                     .peek()
                     .as_ref()
                     .filter(|a| a.offline_playback.is_none())
-                    .map(|a| (!a.loading, a.error.is_some()));
-                let Some((is_ready, active_has_err)) = online_state else {
+                    .map(|a| (!a.loading, a.error.is_some(), active_is_live(a)));
+                let Some((is_ready, active_has_err, is_live_now)) = online_state else {
                     continue;
                 };
                 proxy_net.clear_remote_entries();
@@ -3388,7 +3731,7 @@ pub fn PersistentPlayer() -> Element {
                     pending_net_refresh.set(false);
                     last_net_reload_at.set(Some(Instant::now()));
                     let resume_t = *player.current_time.peek();
-                    if resume_t > 1.0 {
+                    if !is_live_now && resume_t > 1.0 {
                         player.initial_seek.set(Some(resume_t));
                     }
                     player.reload_current();
@@ -3452,6 +3795,7 @@ pub fn PersistentPlayer() -> Element {
                     caption_urls,
                     show_player_settings,
                     volume,
+                    sb_muted_active,
                     controls_visible,
                     cursor_hidden,
                     scrub_frac,
@@ -3514,10 +3858,11 @@ pub fn PersistentPlayer() -> Element {
         let is_fallback = fallback_in_flight();
         let is_audio_only = (player.audio_only)();
         let speed = selected_speed();
-        let speed_tenths = (speed * 10.0).round() as i32;
         let pos_ms = (*player.current_time.peek() * 1000.0).max(0.0) as i64;
         if let Some(a) = active_snap {
-            let is_live = a.video.is_live || a.stream.as_ref().is_some_and(|s| s.is_live);
+            let is_live = active_is_live(&a);
+            let eff_speed = if is_live { 1.0 } else { speed };
+            let speed_tenths = (eff_speed * 10.0).round() as i32;
             let dur = if is_live { 0.0 } else { (player.duration)() };
             let title = if a.video.title.is_empty() {
                 a.video.id.clone()
@@ -3561,7 +3906,7 @@ pub fn PersistentPlayer() -> Element {
                     &thumb,
                     dur_ms,
                     pos_ms,
-                    speed as f32,
+                    eff_speed as f32,
                 );
             }
         } else {
@@ -3757,6 +4102,7 @@ pub fn PersistentPlayer() -> Element {
             sb_mark_end.set(None);
             sb_submit_msg.set(None);
             sb_fetched_key.set(None);
+            sb_muted_active.set(false);
             playback_stats.set(None);
             caption_urls.set(Vec::new());
             last_caption.set(None);
@@ -3803,6 +4149,7 @@ pub fn PersistentPlayer() -> Element {
             sb_mark_end.set(None);
             sb_submit_msg.set(None);
             sb_fetched_key.set(None);
+            sb_muted_active.set(false);
             playback_stats.set(None);
             player.playing.set(false);
             caption_urls.set(Vec::new());
@@ -3837,6 +4184,7 @@ pub fn PersistentPlayer() -> Element {
         }
         if is_reload {
             reset_js_player();
+            sb_muted_active.set(false);
             ctx_loader.proxy.clear_remote_entries();
             failed_sources.set(Vec::new());
             same_source_refreshed.set(false);
@@ -3860,26 +4208,30 @@ pub fn PersistentPlayer() -> Element {
                     .proxy
                     .register_local_file(PathBuf::from(&path), mime)
             };
-            let caps: Vec<CaptionEntry> =
-                if let Some((sub_path, sub_lang)) = media.offline_subtitle.clone() {
-                    let sub_url = ctx_loader
-                        .proxy
-                        .register_local_file(PathBuf::from(&sub_path), "text/vtt; charset=utf-8");
-                    let label = if sub_lang.is_empty() {
-                        "Subtitles".to_string()
-                    } else {
-                        sub_lang.clone()
-                    };
-                    vec![CaptionEntry {
-                        name: label,
-                        lang: sub_lang,
-                        base_url: String::new(),
-                        is_translatable: false,
-                        proxy_url: sub_url,
-                    }]
+            let caps: Vec<CaptionEntry> = if let Some((sub_path, sub_lang)) =
+                media.offline_subtitle.clone()
+                && !sub_path.is_empty()
+                && Path::new(&sub_path).is_file()
+            {
+                let sub_url = ctx_loader
+                    .proxy
+                    .register_local_file(PathBuf::from(&sub_path), "text/vtt; charset=utf-8");
+                let label = if sub_lang.is_empty() {
+                    "Subtitles".to_string()
                 } else {
-                    Vec::new()
+                    sub_lang.clone()
                 };
+                vec![CaptionEntry {
+                    name: label,
+                    lang: sub_lang,
+                    auto: false,
+                    base_url: String::new(),
+                    is_translatable: false,
+                    proxy_url: sub_url,
+                }]
+            } else {
+                Vec::new()
+            };
             caption_urls.set(caps.clone());
             let resume_secs = resume_position(
                 media.video.is_short,
@@ -3896,7 +4248,10 @@ pub fn PersistentPlayer() -> Element {
                 a.error = None;
             }
             if is_new_epoch {
-                selected_speed.set(st.default_speed.clamp(0.25, 3.0));
+                let session_spd = (*player.playback_rate.peek()).clamp(0.25, 3.0);
+                if (*selected_speed.peek() - session_spd).abs() > 0.005 {
+                    selected_speed.set(session_spd);
+                }
                 let init_cap = if st.captions_enabled && !caps.is_empty() {
                     Some(0)
                 } else {
@@ -3960,7 +4315,11 @@ pub fn PersistentPlayer() -> Element {
                             player.duration.set(s.length_secs as f64);
                         }
 
-                        let caps = build_caption_entries(&proxy, &s);
+                        let mut caps = build_caption_entries(&proxy, &s);
+                        let active_tlang = translate_lang.peek().clone();
+                        if !active_tlang.is_empty() {
+                            caps = rebuild_caption_urls(&proxy, &caps, &active_tlang);
+                        }
                         let q_opts = compute_quality_options(&s);
                         let a_opts = compute_audio_options(&s);
 
@@ -3988,13 +4347,21 @@ pub fn PersistentPlayer() -> Element {
                                 &st_s.language,
                             );
                             let init_cap = if st_s.captions_enabled {
-                                pick_preferred_caption(&caps, &st_s.captions_lang)
+                                pick_preferred_caption(
+                                    &caps,
+                                    &st_s.captions_lang,
+                                    &st_s.ui_language,
+                                    &st_s.language,
+                                )
                             } else {
                                 None
                             };
                             selected_quality.set(best_q);
                             selected_audio.set(init_audio);
-                            selected_speed.set(st_s.default_speed.clamp(0.25, 3.0));
+                            let session_spd = (*player.playback_rate.peek()).clamp(0.25, 3.0);
+                            if (*selected_speed.peek() - session_spd).abs() > 0.005 {
+                                selected_speed.set(session_spd);
+                            }
                             selected_caption.set(init_cap);
                             last_caption.set(init_cap);
                         } else {
@@ -4095,6 +4462,7 @@ pub fn PersistentPlayer() -> Element {
                         return;
                     }
                     if let Ok(w) = watch_res {
+                        let watch_is_live = w.is_live;
                         let (enriched_opt, hm) = {
                             let mut guard = player.active.write();
                             if let Some(a) = guard.as_mut() {
@@ -4118,6 +4486,11 @@ pub fn PersistentPlayer() -> Element {
                                 (None, None)
                             }
                         };
+                        if watch_is_live {
+                            let _ = document::eval(
+                                "window.__ytIsLive = true; window.__ytSetSpeed && window.__ytSetSpeed(1.0);",
+                            );
+                        }
                         heatmap_path.set(hm);
                         if let Some(enriched) = enriched_opt {
                             let mut q_guard = player.queue.write();
@@ -4131,39 +4504,42 @@ pub fn PersistentPlayer() -> Element {
 
             // Task C: SponsorBlock
             if st.sponsorblock {
-                sb_fetched_key.set(Some((epoch, st.sponsorblock_server.clone())));
-                let services = ctx_loader.services.clone();
-                let vid_sb = vid.clone();
-                let st_sb = st.clone();
-                let active_cats: Vec<String> = st
-                    .sb_actions
-                    .iter()
-                    .filter(|(_, act)| act.as_str() != "off")
-                    .map(|(cat, _)| cat.clone())
-                    .collect();
-                spawn(async move {
-                    let segs = services
-                        .sponsor_segments(&vid_sb, &st_sb.sponsorblock_server, &active_cats)
-                        .await
-                        .unwrap_or_default();
-                    if *player.load_epoch.peek() != epoch || *player.reload_tick.peek() != tick {
-                        return;
-                    }
-                    if !segs.is_empty() {
-                        if let Some(a) = player.active.write().as_mut() {
-                            a.segments = segs.clone();
+                let active_cats = active_sb_categories(&st);
+                let fetch_key = (epoch, st.sponsorblock_server.clone(), active_cats.clone());
+                sb_fetched_key.set(Some(fetch_key.clone()));
+                if !active_cats.is_empty() {
+                    let services = ctx_loader.services.clone();
+                    let vid_sb = vid.clone();
+                    let st_sb = st.clone();
+                    spawn(async move {
+                        let Ok(segs) = services
+                            .sponsor_segments(&vid_sb, &st_sb.sponsorblock_server, &active_cats)
+                            .await
+                        else {
+                            return;
+                        };
+                        if *player.load_epoch.peek() != epoch
+                            || *player.reload_tick.peek() != tick
+                            || sb_fetched_key.peek().as_ref() != Some(&fetch_key)
+                        {
+                            return;
                         }
-                        let cur_loaded = *loaded_key.peek();
-                        if cur_loaded.0 == epoch && cur_loaded.1 == tick {
-                            let active_segs = filter_active_sb(&segs, &st_sb);
-                            let sb_json =
-                                serde_json::to_string(&active_segs).unwrap_or_else(|_| "[]".into());
-                            let _ = document::eval(&format!(
-                                "window.__ytUpdateSb && window.__ytUpdateSb({sb_json});"
-                            ));
+                        if !segs.is_empty() {
+                            if let Some(a) = player.active.write().as_mut() {
+                                a.segments = segs.clone();
+                            }
+                            let cur_loaded = *loaded_key.peek();
+                            if cur_loaded.0 == epoch && cur_loaded.1 == tick {
+                                let active_segs = filter_active_sb(&segs, &st_sb);
+                                let sb_json = serde_json::to_string(&active_segs)
+                                    .unwrap_or_else(|_| "[]".into());
+                                let _ = document::eval(&format!(
+                                    "window.__ytUpdateSb && window.__ytUpdateSb({sb_json});"
+                                ));
+                            }
                         }
-                    }
-                });
+                    });
+                }
             }
 
             // Task D: Return YouTube Dislike
@@ -4210,37 +4586,37 @@ pub fn PersistentPlayer() -> Element {
             "window.__ytUpdateSb && window.__ytUpdateSb({sb_json});"
         ));
 
+        let active_cats = active_sb_categories(&st);
+        let desired_key = (epoch, st.sponsorblock_server.clone(), active_cats.clone());
         if st.sponsorblock
             && is_valid_video_id(&vid)
-            && segs.is_empty()
-            && sb_fetched_key.peek().as_ref() != Some(&(epoch, st.sponsorblock_server.clone()))
+            && !active_cats.is_empty()
+            && sb_fetched_key.peek().as_ref() != Some(&desired_key)
         {
-            sb_fetched_key.set(Some((epoch, st.sponsorblock_server.clone())));
+            sb_fetched_key.set(Some(desired_key.clone()));
             let services = ctx_sb_live.services.clone();
-            let active_cats: Vec<String> = st
-                .sb_actions
-                .iter()
-                .filter(|(_, act)| act.as_str() != "off")
-                .map(|(cat, _)| cat.clone())
-                .collect();
             spawn(async move {
-                let fetched = services
+                let Ok(fetched) = services
                     .sponsor_segments(&vid, &st.sponsorblock_server, &active_cats)
                     .await
-                    .unwrap_or_default();
-                if *player.load_epoch.peek() != epoch {
+                else {
+                    return;
+                };
+                if *player.load_epoch.peek() != epoch
+                    || sb_fetched_key.peek().as_ref() != Some(&desired_key)
+                {
                     return;
                 }
-                if !fetched.is_empty() {
-                    if let Some(a) = player.active.write().as_mut() {
-                        a.segments = fetched.clone();
-                    }
-                    let active_segs = filter_active_sb(&fetched, &st);
-                    let json = serde_json::to_string(&active_segs).unwrap_or_else(|_| "[]".into());
-                    let _ = document::eval(&format!(
-                        "window.__ytUpdateSb && window.__ytUpdateSb({json});"
-                    ));
+                if let Some(a) = player.active.write().as_mut()
+                    && a.segments != fetched
+                {
+                    a.segments = fetched.clone();
                 }
+                let active_segs = filter_active_sb(&fetched, &st);
+                let json = serde_json::to_string(&active_segs).unwrap_or_else(|_| "[]".into());
+                let _ = document::eval(&format!(
+                    "window.__ytUpdateSb && window.__ytUpdateSb({json});"
+                ));
             });
         }
     });
@@ -4295,9 +4671,9 @@ pub fn PersistentPlayer() -> Element {
         let st = nav.settings.peek().clone();
         let vid = media.video.id.clone();
 
-        let init_seek = player.initial_seek.write().take();
         let (playback_url, audio_url, is_hls, resume_secs, sb_segments, stats_info) =
             if let Some(off) = offline_target.peek().clone() {
+                let init_seek = player.initial_seek.write().take();
                 (
                     off.url,
                     None::<String>,
@@ -4329,6 +4705,7 @@ pub fn PersistentPlayer() -> Element {
                     playback_error.set(Some("No compatible playback stream available".into()));
                     return;
                 };
+                let init_seek = player.initial_seek.write().take();
                 let dur_secs = if stream.length_secs > 0 {
                     Some(stream.length_secs)
                 } else {
@@ -4337,7 +4714,7 @@ pub fn PersistentPlayer() -> Element {
                 let resume = init_seek.unwrap_or_else(|| {
                     resume_position(
                         media.video.is_short,
-                        media.video.is_live || stream.is_live,
+                        active_is_live(&media),
                         st.resume_playback,
                         ctx_engine.store.get_playback_progress(&vid),
                         media.video.watched_percent,
@@ -4385,7 +4762,12 @@ pub fn PersistentPlayer() -> Element {
         };
         let hls_url_json = serde_json::to_string(&hls_js_url).unwrap_or_else(|_| "\"\"".into());
         let vid_json = serde_json::to_string(&vid).unwrap_or_else(|_| "\"\"".into());
-        let speed = *selected_speed.peek();
+        let is_live_media = active_is_live(&media);
+        let speed = if is_live_media {
+            1.0
+        } else {
+            *selected_speed.peek()
+        };
         let vol = (*volume.peek() / 100.0).clamp(0.0, 1.0);
         let is_muted = *player.muted.peek();
         let cap_js = (*selected_caption.peek()).map(|i| i as i64).unwrap_or(-1);
@@ -4396,6 +4778,7 @@ pub fn PersistentPlayer() -> Element {
             &src_json,
             &audio_src_json,
             is_hls,
+            is_live_media,
             is_track_switch,
             &hls_url_json,
             &sb_json,
@@ -4414,7 +4797,6 @@ pub fn PersistentPlayer() -> Element {
         let sb_server = st.sponsorblock_server.clone();
         let is_online = media.offline_playback.is_none();
         let is_short_media = media.video.is_short || matches!(nav.current(), Route::Shorts { .. });
-        let is_live_media = media.video.is_live || media.stream.as_ref().is_some_and(|s| s.is_live);
         let mut auth = auth;
 
         spawn(async move {
@@ -4492,6 +4874,9 @@ pub fn PersistentPlayer() -> Element {
                             upnext_seq.set(s);
                             upnext_countdown.set(None);
                         }
+                        if *sb_muted_active.peek() != sb_muted {
+                            sb_muted_active.set(sb_muted);
+                        }
                         if !sb_muted {
                             if (*volume.peek() - vol_pct).abs() > 0.5 {
                                 volume.set(vol_pct);
@@ -4504,7 +4889,9 @@ pub fn PersistentPlayer() -> Element {
                             let s = nav.settings.peek();
                             (s.history_enabled, s.resume_playback)
                         };
-                        if resume_on && (save_flag || explicit_save) && !is_short_media && !is_live_media {
+                        let live_now = is_live_media
+                            || player.active.peek().as_ref().is_some_and(active_is_live);
+                        if resume_on && (save_flag || explicit_save) && !is_short_media && !live_now {
                             let eff_dur = if dur > 0.0 { dur } else { *player.duration.peek() };
                             if eff_dur > 0.0 && t >= eff_dur * 0.95 {
                                 store.clear_playback_progress(&vid);
@@ -4573,7 +4960,7 @@ pub fn PersistentPlayer() -> Element {
                             show_osd(osd_seq, osd_text, tr(&lang, "Sleep timer paused playback"));
                         } else if *player.loop_playback.peek() || *player.repeat_mode.peek() == 2 {
                             let _ = document::eval(
-                                "const v = document.getElementById('yt-video'); if (v) { v.currentTime = 0; if (window.__ytSafePlay) { window.__ytSafePlay(v, 3); } else { v.play().catch(() => {}); } } if (window.__ytAudio) { window.__ytAudio.currentTime = 0; if (window.__ytSafePlay) { window.__ytSafePlay(window.__ytAudio, 3); } else { window.__ytAudio.play().catch(() => {}); } }",
+                                "window.__ytSkippedIds = new Set(); window.__ytUnmutedSbIds = new Set(); const v = document.getElementById('yt-video'); if (v) { v.currentTime = 0; if (window.__ytSafePlay) { window.__ytSafePlay(v, 3); } else { v.play().catch(() => {}); } } if (window.__ytAudio) { window.__ytAudio.currentTime = 0; if (window.__ytSafePlay) { window.__ytSafePlay(window.__ytAudio, 3); } else { window.__ytAudio.play().catch(() => {}); } }",
                             );
                         } else if matches!(nav.current(), Route::Shorts { .. }) {
                             if nav.settings.peek().shorts_autoadvance {
@@ -4650,20 +5037,21 @@ pub fn PersistentPlayer() -> Element {
                         let net_refresh = *pending_net_refresh.peek();
                         let active_stream_info = if offline_target.peek().is_none() {
                             player.active.peek().as_ref().and_then(|a| {
+                                let live = active_is_live(a);
                                 a.stream
                                     .as_ref()
-                                    .map(|s| (a.video.id.clone(), s.source, s.clone()))
+                                    .map(|s| (a.video.id.clone(), s.source, s.clone(), live))
                             })
                         } else {
                             None
                         };
-                        if let Some((fb_vid, cur_source, cur_stream)) = active_stream_info {
+                        if let Some((fb_vid, cur_source, cur_stream, is_live_now)) = active_stream_info {
                             let audio_only_now = *player.audio_only.peek();
                             if hls_unavailable && !*force_skip_hls.peek() {
                                 force_skip_hls.set(true);
                                 if stream_has_direct_formats(&cur_stream, audio_only_now) {
                                     let resume_t = *player.current_time.peek();
-                                    if resume_t > 1.0 {
+                                    if !is_live_now && resume_t > 1.0 {
                                         player.initial_seek.set(Some(resume_t));
                                     }
                                     proxy.clear_remote_entries();
@@ -4687,7 +5075,7 @@ pub fn PersistentPlayer() -> Element {
                                 {
                                     fallback_codec_override.set(Some("h264".to_string()));
                                     let resume_t = *player.current_time.peek();
-                                    if resume_t > 1.0 {
+                                    if !is_live_now && resume_t > 1.0 {
                                         player.initial_seek.set(Some(resume_t));
                                     }
                                     let next_fb = *fallback_gen.peek() + 1;
@@ -4704,7 +5092,7 @@ pub fn PersistentPlayer() -> Element {
                                 failed_sources.peek().len() < 8 || do_same_source_refresh;
                             if can_fallback {
                                 let resume_t = *player.current_time.peek();
-                                if resume_t > 1.0 {
+                                if !is_live_now && resume_t > 1.0 {
                                     player.initial_seek.set(Some(resume_t));
                                 }
                                 if hls_unavailable {
@@ -4790,7 +5178,28 @@ pub fn PersistentPlayer() -> Element {
                                             if s.length_secs > 0 {
                                                 player.duration.set(s.length_secs as f64);
                                             }
-                                            let caps = build_caption_entries(&proxy_fb, &s);
+                                            let mut caps = build_caption_entries(&proxy_fb, &s);
+                                            let active_tlang = translate_lang.peek().clone();
+                                            if !active_tlang.is_empty() {
+                                                caps = rebuild_caption_urls(
+                                                    &proxy_fb,
+                                                    &caps,
+                                                    &active_tlang,
+                                                );
+                                            }
+                                            let cur_cap_opt = *selected_caption.peek();
+                                            if let Some(cur_cap) = cur_cap_opt
+                                                && cur_cap >= caps.len()
+                                            {
+                                                let next_cap = pick_preferred_caption(
+                                                    &caps,
+                                                    &st_s.captions_lang,
+                                                    &st_s.ui_language,
+                                                    &st_s.language,
+                                                );
+                                                selected_caption.set(next_cap);
+                                                last_caption.set(next_cap);
+                                            }
                                             let q_opts = compute_quality_options(&s);
                                             let a_opts = compute_audio_options(&s);
                                             caption_urls.set(caps);
@@ -4899,6 +5308,7 @@ pub fn PersistentPlayer() -> Element {
                 if now_unix() >= end_ts {
                     player.sleep_timer_end.set(None);
                     sleep_preset.set("off".into());
+                    cancel_upnext(upnext_seq, upnext_countdown);
                     let _ = document::eval("window.__ytPause && window.__ytPause();");
                     let lang = nav.settings.peek().ui_language.clone();
                     show_osd(osd_seq, osd_text, tr(&lang, "Sleep timer paused playback"));
@@ -4957,7 +5367,11 @@ pub fn PersistentPlayer() -> Element {
         if (*player.playback_rate.peek() - spd).abs() > 0.005 {
             player.playback_rate.set(spd);
         }
-        let _ = document::eval(&format!("window.__ytSetSpeed && window.__ytSetSpeed({spd});"));
+        let live_now = player.active.peek().as_ref().is_some_and(active_is_live);
+        let dom_spd = if live_now { 1.0 } else { spd };
+        let _ = document::eval(&format!(
+            "window.__ytSetSpeed && window.__ytSetSpeed({dom_spd});"
+        ));
     });
 
     // Sync caption changes
@@ -5015,6 +5429,7 @@ pub fn PersistentPlayer() -> Element {
         }
         a.segments
             .iter()
+            .filter(|seg| seg.action != "full" && !(seg.start <= 0.0 && seg.end <= 0.0))
             .enumerate()
             .map(|(idx, seg)| {
                 let left = ((seg.start / dur) * 100.0).clamp(0.0, 100.0);
@@ -5067,8 +5482,7 @@ pub fn PersistentPlayer() -> Element {
         let is_loading = active_ref.is_some_and(|a| a.loading);
         let active_err =
             playback_error().or_else(|| active_ref.and_then(|a| a.error.clone()));
-        let is_live = active_ref
-            .is_some_and(|a| a.video.is_live || a.stream.as_ref().is_some_and(|s| s.is_live));
+        let is_live = active_ref.is_some_and(active_is_live);
         let media_title = active_ref
             .map(|a| {
                 if a.video.title.is_empty() {
@@ -5118,19 +5532,55 @@ pub fn PersistentPlayer() -> Element {
     let is_shorts = mode == PlayerMode::DockedShorts;
     let has_active_err = active_err.is_some();
     let status_offline_fallback = if has_active_err && !is_offline && !active_vid_id.is_empty() {
-        player
-            .offline_map
-            .read()
-            .get(&active_vid_id)
-            .filter(|(p, _, _)| std::path::Path::new(p).exists())
+        let dl_snap = ctx.downloads.snapshot();
+        let mut offline_entries: Vec<(VideoItem, OfflineEntryMeta)> = Vec::new();
+        let mut seen_ids = HashSet::<String>::new();
+        for job in &dl_snap {
+            if job.status == DownloadStatus::Completed
+                && let Some(p) = job.path.as_deref()
+                && !p.is_empty()
+                && Path::new(p).exists()
+                && seen_ids.insert(job.video.id.clone())
+            {
+                let sub = job
+                    .subtitle_path
+                    .as_deref()
+                    .filter(|sp| !sp.is_empty() && Path::new(sp).is_file())
+                    .map(|sp| {
+                        (
+                            sp.to_string(),
+                            job.subtitle_lang.clone().unwrap_or_else(|| "en".into()),
+                        )
+                    });
+                offline_entries.push((job.video.clone(), (p.to_string(), job.is_hls_bundle, sub)));
+            }
+        }
+        if let Some((ov, (opath, ohls, osub))) = offline_entries
+            .iter()
+            .find(|(v, _)| v.id == active_vid_id)
             .cloned()
-            .and_then(|(p, hls, sub)| {
-                player
-                    .active
-                    .peek()
-                    .as_ref()
-                    .map(|a| (a.video.clone(), p, hls, sub))
-            })
+        {
+            Some((ov, opath, ohls, osub, offline_entries))
+        } else {
+            player
+                .offline_map
+                .read()
+                .get(&active_vid_id)
+                .filter(|(p, _, _)| Path::new(p).exists())
+                .cloned()
+                .and_then(|(p, hls, sub)| {
+                    let valid_sub = sub.filter(|(sp, _)| !sp.is_empty() && Path::new(sp.as_str()).is_file());
+                    player.active.peek().as_ref().map(|a| {
+                        if seen_ids.insert(a.video.id.clone()) {
+                            offline_entries.push((
+                                a.video.clone(),
+                                (p.clone(), hls, valid_sub.clone()),
+                            ));
+                        }
+                        (a.video.clone(), p, hls, valid_sub, offline_entries)
+                    })
+                })
+        }
     } else {
         None
     };
@@ -5216,11 +5666,13 @@ pub fn PersistentPlayer() -> Element {
                     };
                     if frac < 0.35 {
                         last_dbl_seek_at.set(Some(Instant::now()));
+                        cancel_upnext(upnext_seq, upnext_countdown);
                         let _ = document::eval(
                             "const v = document.getElementById('yt-video'); if (v && isFinite(v.currentTime)) { const d = (isFinite(v.duration) && v.duration > 0) ? v.duration : v.currentTime; const target = Math.max(0, Math.min(d, v.currentTime - 10)); v.currentTime = target; if (window.__ytAudio) window.__ytAudio.currentTime = target; } window.__ytShowSeekRipple && window.__ytShowSeekRipple('left', 10);",
                         );
                     } else if frac > 0.65 {
                         last_dbl_seek_at.set(Some(Instant::now()));
+                        cancel_upnext(upnext_seq, upnext_countdown);
                         let _ = document::eval(
                             "const v = document.getElementById('yt-video'); if (v && isFinite(v.currentTime)) { const d = (isFinite(v.duration) && v.duration > 0) ? v.duration : (v.currentTime + 10); const target = Math.max(0, Math.min(d, v.currentTime + 10)); v.currentTime = target; if (window.__ytAudio) window.__ytAudio.currentTime = target; } window.__ytShowSeekRipple && window.__ytShowSeekRipple('right', 10);",
                         );
@@ -5276,10 +5728,12 @@ pub fn PersistentPlayer() -> Element {
                 0.5
             };
             if frac < 0.35 {
+                cancel_upnext(upnext_seq, upnext_countdown);
                 let _ = document::eval(
                     "const v = document.getElementById('yt-video'); if (v && isFinite(v.currentTime)) { const d = (isFinite(v.duration) && v.duration > 0) ? v.duration : v.currentTime; const target = Math.max(0, Math.min(d, v.currentTime - 10)); v.currentTime = target; if (window.__ytAudio) window.__ytAudio.currentTime = target; } window.__ytShowSeekRipple && window.__ytShowSeekRipple('left', 10);",
                 );
             } else if frac > 0.65 {
+                cancel_upnext(upnext_seq, upnext_countdown);
                 let _ = document::eval(
                     "const v = document.getElementById('yt-video'); if (v && isFinite(v.currentTime)) { const d = (isFinite(v.duration) && v.duration > 0) ? v.duration : (v.currentTime + 10); const target = Math.max(0, Math.min(d, v.currentTime + 10)); v.currentTime = target; if (window.__ytAudio) window.__ytAudio.currentTime = target; } window.__ytShowSeekRipple && window.__ytShowSeekRipple('right', 10);",
                 );
@@ -5307,8 +5761,16 @@ pub fn PersistentPlayer() -> Element {
         if let Ok(v) = e.value().parse::<f64>() {
             let clamped = v.clamp(0.0, 100.0);
             volume.set(clamped);
-            if clamped > 0.0 && *player.muted.peek() {
-                player.muted.set(false);
+            if clamped > 0.0 {
+                if *player.muted.peek() {
+                    player.muted.set(false);
+                }
+                if *sb_muted_active.peek() {
+                    sb_muted_active.set(false);
+                    let _ = document::eval(
+                        "window.__ytOverrideSbMute && window.__ytOverrideSbMute();",
+                    );
+                }
             }
         }
     };
@@ -5416,7 +5878,6 @@ pub fn PersistentPlayer() -> Element {
                     poster: "{poster_url}",
                     controls: false,
                     playsinline: true,
-                    autoplay: true,
                     crossorigin: "anonymous",
                     onclick: on_stage_click,
                     ondoubleclick: on_stage_dblclick,
@@ -5459,13 +5920,22 @@ pub fn PersistentPlayer() -> Element {
                 } else if let Some(err) = active_err && !is_mini {
                         {
                             let terminal_unavail = is_terminal_unavailable_error(&err);
+                            let needs_signin = is_auth_required_error(&err) && !(auth.signed_in)();
                             rsx! {
                                 div { class: "player-status-overlay",
                                     span { class: "player-status-msg", {tr_str(&ui_lang, &err)} }
                                     div { class: "player-status-actions",
-                                        if !terminal_unavail {
+                                        if needs_signin {
                                             button {
                                                 class: "btn btn-primary",
+                                                r#type: "button",
+                                                onclick: move |_| auth.open_add_account(),
+                                                {tr(&ui_lang, "Sign in")}
+                                            }
+                                        }
+                                        if !terminal_unavail {
+                                            button {
+                                                class: if needs_signin { "btn" } else { "btn btn-primary" },
                                                 r#type: "button",
                                                 onclick: {
                                                     let yt = ctx.yt.clone();
@@ -5474,8 +5944,13 @@ pub fn PersistentPlayer() -> Element {
                                                         if !vid.is_empty() {
                                                             yt.invalidate_stream(&vid);
                                                         }
+                                                        let is_live_now = player
+                                                            .active
+                                                            .peek()
+                                                            .as_ref()
+                                                            .is_some_and(active_is_live);
                                                         let resume_t = *player.current_time.peek();
-                                                        if resume_t > 5.0 {
+                                                        if !is_live_now && resume_t > 5.0 {
                                                             player.initial_seek.set(Some(resume_t));
                                                         }
                                                         player.reload_current();
@@ -5484,11 +5959,18 @@ pub fn PersistentPlayer() -> Element {
                                                 {tr(&ui_lang, "Retry")}
                                             }
                                         }
-                                        if let Some((ov, opath, ohls, osub)) = status_offline_fallback.clone() {
+                                        if let Some((ov, opath, ohls, osub, oentries)) = status_offline_fallback.clone() {
                                             button {
                                                 class: "btn",
                                                 r#type: "button",
                                                 onclick: move |_| {
+                                                    let idx = oentries
+                                                        .iter()
+                                                        .position(|(v, _)| v.id == ov.id)
+                                                        .unwrap_or(0);
+                                                    if !oentries.is_empty() {
+                                                        player.set_offline_queue(oentries.clone(), idx);
+                                                    }
                                                     player.open_offline(
                                                         ov.clone(),
                                                         opath.clone(),
@@ -6287,12 +6769,14 @@ pub fn PersistentPlayer() -> Element {
                             button {
                                 class: "ctrl-btn mobile-hide-ctrl",
                                 r#type: "button",
-                                title: tr(&ui_lang, if is_muted { "Unmute" } else { "Mute" }),
-                                onclick: move |_| {
-                                    let next_m = !*player.muted.peek();
-                                    player.muted.set(next_m);
+                                title: tr(&ui_lang, if is_muted || sb_muted_active() || volume() <= 1.0 { "Unmute" } else { "Mute" }),
+                                onclick: {
+                                    let ctx_m = ctx.clone();
+                                    move |_| {
+                                        toggle_mute(&ctx_m, nav, player, volume, sb_muted_active);
+                                    }
                                 },
-                                if is_muted || volume() <= 0.0 {
+                                if is_muted || sb_muted_active() || volume() <= 1.0 {
                                     IconVolumeMute { size: 18 }
                                 } else {
                                     IconVolumeHigh { size: 18 }
@@ -6323,10 +6807,19 @@ pub fn PersistentPlayer() -> Element {
                                     r#type: "button",
                                     title: tr(&ui_lang, "Subtitles/closed captions (c)"),
                                     onclick: move |_| {
-                                        let pref = nav.settings.peek().captions_lang.clone();
+                                        let (pref, ui_l, content_l) = {
+                                            let s = nav.settings.peek();
+                                            (
+                                                s.captions_lang.clone(),
+                                                s.ui_language.clone(),
+                                                s.language.clone(),
+                                            )
+                                        };
                                         toggle_captions(
                                             &caption_urls.peek(),
                                             &pref,
+                                            &ui_l,
+                                            &content_l,
                                             selected_caption,
                                             last_caption,
                                         );
@@ -6522,12 +7015,14 @@ pub fn PersistentPlayer() -> Element {
                     button {
                         class: "ctrl-btn mini-desktop-only",
                         r#type: "button",
-                        title: tr(&ui_lang, if is_muted { "Unmute" } else { "Mute" }),
-                        onclick: move |_| {
-                            let next_m = !*player.muted.peek();
-                            player.muted.set(next_m);
+                        title: tr(&ui_lang, if is_muted || sb_muted_active() || volume() <= 1.0 { "Unmute" } else { "Mute" }),
+                        onclick: {
+                            let ctx_m = ctx.clone();
+                            move |_| {
+                                toggle_mute(&ctx_m, nav, player, volume, sb_muted_active);
+                            }
                         },
-                        if is_muted || volume() <= 0.0 {
+                        if is_muted || sb_muted_active() || volume() <= 1.0 {
                             IconVolumeMute { size: 18 }
                         } else {
                             IconVolumeHigh { size: 18 }
@@ -6824,20 +7319,47 @@ fn PlayerTimeAndChapter(scrub_frac: Signal<Option<f64>>, is_live: bool, ui_lang:
         .filter(|_| dur > 0.0)
         .map(|f| f * dur)
         .unwrap_or(cur);
-    let time_label_text = if is_live && dur <= 0.0 {
-        tr(&ui_lang, "Live").to_string()
-    } else {
-        format!(
-            "{} / {}",
-            format_duration(display_cur.max(0.0) as u64),
-            format_duration(dur.max(0.0) as u64)
-        )
-    };
     let current_chapter = {
         let active_guard = player.active.read();
         let active_watch = active_guard.as_ref().and_then(|a| a.watch.as_ref());
         active_chapter_title(active_watch, display_cur).map(str::to_string)
     };
+
+    if is_live {
+        let at_live_edge = dur <= 0.0 || (dur - display_cur) <= 15.0;
+        let behind_label = if at_live_edge {
+            "LIVE".to_string()
+        } else {
+            format!(
+                "-{} · LIVE",
+                format_duration((dur - display_cur).max(0.0) as u64)
+            )
+        };
+        return rsx! {
+            span { class: "time-label",
+                button {
+                    class: if at_live_edge { "live-edge-btn" } else { "live-edge-btn is-behind" },
+                    r#type: "button",
+                    title: if at_live_edge { tr(&ui_lang, "Live") } else { tr(&ui_lang, "Jump to latest") },
+                    onclick: move |e: MouseEvent| {
+                        e.stop_propagation();
+                        let _ = document::eval("window.__ytJumpToLive && window.__ytJumpToLive();");
+                    },
+                    span { class: "live-edge-dot" }
+                    span { "{behind_label}" }
+                }
+                if let Some(ch_title) = current_chapter {
+                    span { class: "chapter-pill", style: "opacity: 0.85;", title: "{ch_title}", "· {ch_title}" }
+                }
+            }
+        };
+    }
+
+    let time_label_text = format!(
+        "{} / {}",
+        format_duration(display_cur.max(0.0) as u64),
+        format_duration(dur.max(0.0) as u64)
+    );
 
     rsx! {
         span { class: "time-label",
@@ -6917,15 +7439,35 @@ fn MiniTimeLabel(is_live: bool, ui_lang: String, scrub_frac: Signal<Option<f64>>
         .filter(|_| dur > 0.0)
         .map(|f| f * dur)
         .unwrap_or(cur);
-    let time_label_text = if is_live && dur <= 0.0 {
-        tr(&ui_lang, "Live").to_string()
-    } else {
-        format!(
-            "{} / {}",
-            format_duration(display_cur.max(0.0) as u64),
-            format_duration(dur.max(0.0) as u64)
-        )
-    };
+    if is_live {
+        let at_live_edge = dur <= 0.0 || (dur - display_cur) <= 15.0;
+        let behind_label = if at_live_edge {
+            "LIVE".to_string()
+        } else {
+            format!(
+                "-{} · LIVE",
+                format_duration((dur - display_cur).max(0.0) as u64)
+            )
+        };
+        return rsx! {
+            button {
+                class: if at_live_edge { "live-edge-btn mini-desktop-only" } else { "live-edge-btn is-behind mini-desktop-only" },
+                r#type: "button",
+                title: if at_live_edge { tr(&ui_lang, "Live") } else { tr(&ui_lang, "Jump to latest") },
+                onclick: move |e: MouseEvent| {
+                    e.stop_propagation();
+                    let _ = document::eval("window.__ytJumpToLive && window.__ytJumpToLive();");
+                },
+                span { class: "live-edge-dot" }
+                span { "{behind_label}" }
+            }
+        };
+    }
+    let time_label_text = format!(
+        "{} / {}",
+        format_duration(display_cur.max(0.0) as u64),
+        format_duration(dur.max(0.0) as u64)
+    );
     rsx! {
         span { class: "mini-time mini-desktop-only", "{time_label_text}" }
     }
@@ -6952,7 +7494,10 @@ fn ManualSponsorSkipButton(
         let settings_guard = nav.settings.read();
         let active_guard = player.active.read();
         active_guard.as_ref().and_then(|a| {
-            a.segments.iter().find_map(|seg| {
+            let skip_seg = a.segments.iter().find_map(|seg| {
+                if seg.action == "poi" || seg.action == "full" {
+                    return None;
+                }
                 let act = settings_guard
                     .sb_actions
                     .get(&seg.category)
@@ -6961,16 +7506,37 @@ fn ManualSponsorSkipButton(
                 if act == "show" && cur >= seg.start && cur < seg.end - 0.15 {
                     Some((
                         seg.uuid.clone(),
-                        sponsor_category_name(&seg.category),
+                        format!("{} {}", tr(&ui_lang, "Skip"), sponsor_category_name(&seg.category)),
                         seg.end,
                     ))
                 } else {
                     None
                 }
+            });
+            skip_seg.or_else(|| {
+                a.segments.iter().find_map(|seg| {
+                    if seg.action != "poi" || seg.start <= 0.5 || cur + 1.5 >= seg.start {
+                        return None;
+                    }
+                    let act = settings_guard
+                        .sb_actions
+                        .get(&seg.category)
+                        .map(String::as_str)
+                        .unwrap_or("show");
+                    if act != "off" {
+                        Some((
+                            seg.uuid.clone(),
+                            tr(&ui_lang, "Jump to Highlight").to_string(),
+                            seg.start,
+                        ))
+                    } else {
+                        None
+                    }
+                })
             })
         })
     };
-    let Some((sb_uuid, cat_name, seg_end)) = manual_sb_seg else {
+    let Some((sb_uuid, btn_label, target_secs)) = manual_sb_seg else {
         return rsx! {};
     };
     rsx! {
@@ -6981,8 +7547,8 @@ fn ManualSponsorSkipButton(
             button {
                 class: "sb-skip-btn",
                 r#type: "button",
-                onclick: move |_| player.request_seek(seg_end),
-                {format!("{} {cat_name}", tr(&ui_lang, "Skip"))}
+                onclick: move |_| player.request_seek(target_secs),
+                "{btn_label}"
             }
             if !sb_uuid.is_empty() {
                 div { class: "sb-vote-row",
@@ -7066,7 +7632,8 @@ fn PlayerStatsOverlay(
         ("Unknown".into(), "Unknown".into(), "Unknown".into())
     });
     let buf_ahead = (buf_s - cur).max(0.0);
-    let spd = selected_speed();
+    let is_live = player.active.read().as_ref().is_some_and(active_is_live);
+    let spd = if is_live { 1.0 } else { selected_speed() };
     let vol_now = if is_muted { 0.0 } else { volume() };
     rsx! {
         div {
@@ -7175,28 +7742,37 @@ mod tests {
     #[test]
     fn playback_script_has_valid_js_tokens() {
         for is_hls in [true, false] {
-            let script = build_playback_script(
-                1,
-                r#""dQw4w9WgXcQ""#,
-                r#""http://127.0.0.1:8080/stream""#,
-                "null",
-                is_hls,
-                false,
-                r#""http://127.0.0.1:8080/hls.js""#,
-                "[]",
-                0.0,
-                1.0,
-                1.0,
-                false,
-                -1,
-            );
-            assert!(!script.contains("let mut "));
-            assert!(!script.contains("{{"));
-            assert!(!script.contains("}}"));
-            assert!(script.contains("let wasPaused = false;"));
-            assert!(script.contains("s.remove()"));
-            assert!(script.contains("ensureHls"));
-            assert!(script.contains("hls.loadSource"));
+            for is_live in [true, false] {
+                let script = build_playback_script(
+                    1,
+                    r#""dQw4w9WgXcQ""#,
+                    r#""http://127.0.0.1:8080/stream""#,
+                    "null",
+                    is_hls,
+                    is_live,
+                    false,
+                    r#""http://127.0.0.1:8080/hls.js""#,
+                    "[]",
+                    0.0,
+                    1.0,
+                    1.0,
+                    false,
+                    -1,
+                );
+                assert!(!script.contains("let mut "));
+                assert!(!script.contains("{{"));
+                assert!(!script.contains("}}"));
+                assert!(script.contains("let wasPaused = false;"));
+                assert!(script.contains("window.__ytJumpToLive = jumpToLive;"));
+                assert!(script.contains("liveSyncDurationCount"));
+                assert!(script.contains("effectiveSpeed"));
+                assert!(script.contains("evaluateSbMute"));
+                assert!(script.contains("overrideSbMute"));
+                assert!(script.contains("__ytTrackSwitchTime"));
+                assert!(script.contains("s.remove()"));
+                assert!(script.contains("ensureHls"));
+                assert!(script.contains("hls.loadSource"));
+            }
         }
     }
 }

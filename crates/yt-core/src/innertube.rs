@@ -393,36 +393,66 @@ impl YtClient {
 
     pub async fn search_continue(&self, token: &str) -> Result<Page> {
         if let Some(shards) = decode_multi_cont(token) {
-            let futs = shards.iter().map(|shard| {
+            use futures_util::StreamExt;
+            let primary_idx = shards.iter().position(|s| s.gl.is_none()).unwrap_or(0);
+            let mut results: Vec<Option<Result<Value>>> = (0..shards.len()).map(|_| None).collect();
+            let mut futs = futures_util::stream::FuturesUnordered::new();
+            for (idx, shard) in shards.iter().enumerate() {
                 let body = json!({ "continuation": shard.token });
-                async move {
-                    if shard.gl.is_none() {
+                let gl = shard.gl.clone();
+                let hl = shard.hl.clone();
+                futs.push(async move {
+                    let res = if gl.is_none() {
                         self.call_web_or_tv_prefer_auth("search", body).await
                     } else {
                         self.call_web_localized(
                             "search",
                             body,
-                            Some(shard.gl.as_deref()),
-                            shard.hl.as_deref(),
+                            Some(gl.as_deref()),
+                            hl.as_deref(),
                         )
                         .await
+                    };
+                    (idx, res)
+                });
+            }
+
+            while results[primary_idx].is_none() {
+                let Some((idx, res)) = futs.next().await else {
+                    break;
+                };
+                results[idx] = Some(res);
+            }
+
+            if !futs.is_empty() {
+                let rest_timeout = if matches!(results[primary_idx], Some(Ok(_))) {
+                    std::time::Duration::from_millis(1200)
+                } else {
+                    std::time::Duration::from_millis(2500)
+                };
+                let _ = tokio::time::timeout(rest_timeout, async {
+                    while let Some((idx, res)) = futs.next().await {
+                        results[idx] = Some(res);
                     }
-                }
-            });
-            let results = futures_util::future::join_all(futs).await;
+                })
+                .await;
+            }
+            drop(futs);
+
             let mut meta = Vec::with_capacity(shards.len());
             let mut pages = Vec::with_capacity(shards.len());
             let mut first_err = None;
             for (res, shard) in results.into_iter().zip(shards) {
                 meta.push((shard.gl, shard.hl));
                 match res {
-                    Ok(v) => pages.push(Some(collect_items(&v))),
-                    Err(e) => {
+                    Some(Ok(v)) => pages.push(Some(collect_items(&v))),
+                    Some(Err(e)) => {
                         if first_err.is_none() {
                             first_err = Some(e);
                         }
                         pages.push(None);
                     }
+                    None => pages.push(None),
                 }
             }
             if pages.iter().all(Option::is_none) {
@@ -1523,6 +1553,23 @@ pub(crate) fn extract_resolved_endpoint(ep: &Value) -> Option<ResolvedUrl> {
     None
 }
 
+fn parse_decimal_seconds(raw: &str) -> Option<u64> {
+    let (int_part, frac_part) = raw.split_once('.')?;
+    if int_part.is_empty() && frac_part.is_empty() {
+        return None;
+    }
+    if !int_part.bytes().all(|b| b.is_ascii_digit())
+        || !frac_part.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    if int_part.is_empty() {
+        Some(0)
+    } else {
+        int_part.parse::<u64>().ok()
+    }
+}
+
 fn parse_url_time_param(raw: &str) -> Option<u64> {
     let s = raw.trim();
     if s.is_empty() {
@@ -1531,33 +1578,74 @@ fn parse_url_time_param(raw: &str) -> Option<u64> {
     if let Ok(n) = s.parse::<u64>() {
         return Some(n);
     }
+    if s.contains(':') {
+        let parts: Vec<&str> = s.split(':').collect();
+        let parse_int = |p: &str| -> Option<u64> {
+            if p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            p.parse::<u64>().ok()
+        };
+        let parse_sec = |p: &str| -> Option<u64> {
+            if p.contains('.') {
+                parse_decimal_seconds(p)
+            } else {
+                parse_int(p)
+            }
+        };
+        return match parts.as_slice() {
+            [m, sec] => parse_int(m)?.checked_mul(60)?.checked_add(parse_sec(sec)?),
+            [h, m, sec] => parse_int(h)?
+                .checked_mul(3600)?
+                .checked_add(parse_int(m)?.checked_mul(60)?)?
+                .checked_add(parse_sec(sec)?),
+            _ => None,
+        };
+    }
+    let decimal_cand = s.strip_suffix(['s', 'S']).unwrap_or(s);
+    if decimal_cand.contains('.') {
+        return parse_decimal_seconds(decimal_cand);
+    }
     let mut total = 0u64;
     let mut cur = 0u64;
     let mut has_digit = false;
     let mut has_unit = false;
+    let mut in_frac = false;
     for c in s.chars() {
         if c.is_ascii_digit() {
-            cur = cur.checked_mul(10)?.checked_add(c as u64 - '0' as u64)?;
+            if !in_frac {
+                cur = cur.checked_mul(10)?.checked_add(c as u64 - '0' as u64)?;
+            }
             has_digit = true;
+        } else if c == '.' && !in_frac && has_digit {
+            in_frac = true;
         } else {
             if !has_digit {
                 return None;
             }
             match c.to_ascii_lowercase() {
-                'h' => total = total.checked_add(cur.checked_mul(3600)?)?,
-                'm' => total = total.checked_add(cur.checked_mul(60)?)?,
+                'h' if !in_frac => total = total.checked_add(cur.checked_mul(3600)?)?,
+                'm' if !in_frac => total = total.checked_add(cur.checked_mul(60)?)?,
                 's' => total = total.checked_add(cur)?,
                 _ => return None,
             }
             cur = 0;
             has_digit = false;
             has_unit = true;
+            in_frac = false;
         }
     }
     if has_digit {
         total = total.checked_add(cur)?;
     }
     (has_unit || has_digit).then_some(total)
+}
+
+fn is_youtube_host(host: &str) -> bool {
+    host == "youtube.com"
+        || host.ends_with(".youtube.com")
+        || host == "youtube-nocookie.com"
+        || host.ends_with(".youtube-nocookie.com")
 }
 
 pub fn parse_youtube_url(input: &str) -> Option<ResolvedUrl> {
@@ -1573,7 +1661,7 @@ pub fn parse_youtube_url(input: &str) -> Option<ResolvedUrl> {
             .next()
             .unwrap_or("")
             .to_ascii_lowercase();
-        if host == "youtu.be" || host == "youtube.com" || host.ends_with(".youtube.com") {
+        if host == "youtu.be" || is_youtube_host(&host) {
             format!("https://{trimmed}")
         } else {
             return None;
@@ -1583,7 +1671,7 @@ pub fn parse_youtube_url(input: &str) -> Option<ResolvedUrl> {
     let parsed = url::Url::parse(&normalized).ok()?;
     let host = parsed.host_str()?.to_ascii_lowercase();
     let is_youtu_be = host == "youtu.be";
-    let is_youtube = host == "youtube.com" || host.ends_with(".youtube.com");
+    let is_youtube = is_youtube_host(&host);
     if !is_youtu_be && !is_youtube {
         return None;
     }
@@ -1641,7 +1729,7 @@ pub fn parse_youtube_url(input: &str) -> Option<ResolvedUrl> {
     }
 
     if let Some(&kind) = segs.first()
-        && matches!(kind, "live" | "embed")
+        && matches!(kind, "live" | "embed" | "v")
         && let Some(&seg) = segs.get(1)
         && is_valid_video_id(seg)
     {
@@ -3307,47 +3395,120 @@ fn parse_watch_next(video_id: &str, r: &Value) -> WatchInfo {
     w
 }
 
-pub fn chapters_from_description(desc: &str) -> Vec<Chapter> {
-    let mut out = Vec::new();
-    for line in desc.lines() {
-        let line = line.trim();
-        let mut ts_end = None;
-        for (i, w) in line.split_whitespace().enumerate() {
-            let w2 = w.trim_matches(|c: char| matches!(c, '(' | ')' | '[' | ']' | '-'));
-            if w2.contains(':')
-                && let Some(secs) = parse_duration(w2)
+fn parse_chapter_timestamp(raw: &str) -> Option<u64> {
+    let cleaned = raw.trim_matches(|c: char| {
+        matches!(
+            c,
+            '(' | ')' | '[' | ']' | '-' | '–' | '—' | ':' | '|' | ',' | '.'
+        )
+    });
+    if !cleaned.contains(':') {
+        return None;
+    }
+    let parts: Vec<&str> = cleaned.split(':').collect();
+    match parts.as_slice() {
+        [m, s] => {
+            if m.is_empty()
+                || m.len() > 3
+                || s.len() != 2
+                || !m.bytes().all(|b| b.is_ascii_digit())
+                || !s.bytes().all(|b| b.is_ascii_digit())
             {
-                ts_end = Some((i, secs));
-                break;
+                return None;
             }
-            if i > 1 {
+            let mins: u64 = m.parse().ok()?;
+            let secs: u64 = s.parse().ok()?;
+            (secs < 60).then(|| mins.saturating_mul(60).saturating_add(secs))
+        }
+        [h, m, s] => {
+            if h.is_empty()
+                || h.len() > 3
+                || m.len() != 2
+                || s.len() != 2
+                || !h.bytes().all(|b| b.is_ascii_digit())
+                || !m.bytes().all(|b| b.is_ascii_digit())
+                || !s.bytes().all(|b| b.is_ascii_digit())
+            {
+                return None;
+            }
+            let hrs: u64 = h.parse().ok()?;
+            let mins: u64 = m.parse().ok()?;
+            let secs: u64 = s.parse().ok()?;
+            (mins < 60 && secs < 60).then(|| {
+                hrs.saturating_mul(3600)
+                    .saturating_add(mins.saturating_mul(60))
+                    .saturating_add(secs)
+            })
+        }
+        _ => None,
+    }
+}
+
+pub fn chapters_from_description(desc: &str) -> Vec<Chapter> {
+    let mut candidates: Vec<(u64, String)> = Vec::new();
+    for line in desc.lines() {
+        let words: Vec<&str> = line.split_whitespace().collect();
+        if words.is_empty() {
+            continue;
+        }
+        let mut matched = None;
+        for (idx, word) in words.iter().enumerate().take(2) {
+            if let Some(secs) = parse_chapter_timestamp(word) {
+                matched = Some((idx, secs));
                 break;
             }
         }
-        if let Some((idx, secs)) = ts_end {
-            let title: String = line
-                .split_whitespace()
+        if matched.is_none() && words.len() > 2 {
+            let last_idx = words.len() - 1;
+            if let Some(secs) = parse_chapter_timestamp(words[last_idx]) {
+                matched = Some((last_idx, secs));
+            }
+        }
+        if let Some((idx, secs)) = matched {
+            let joined = words
+                .iter()
                 .enumerate()
                 .filter(|(i, _)| *i != idx)
-                .map(|(_, w)| w)
+                .map(|(_, w)| *w)
                 .collect::<Vec<_>>()
-                .join(" ")
-                .trim_start_matches(|c: char| {
-                    matches!(c, '-' | '–' | ':' | '|') || c.is_whitespace()
+                .join(" ");
+            let title = joined
+                .trim_matches(|c: char| {
+                    matches!(c, '-' | '–' | '—' | ':' | '|' | '•' | '·') || c.is_whitespace()
                 })
                 .to_string();
-            out.push(Chapter {
-                title,
-                start: secs as f64,
-                thumbnail: None,
-            });
+            candidates.push((secs, title));
         }
     }
-    if out.len() >= 3 && out[0].start == 0.0 {
-        out
-    } else {
-        Vec::new()
+
+    for start_idx in 0..candidates.len() {
+        if candidates[start_idx].0 != 0 {
+            continue;
+        }
+        let mut seq = vec![Chapter {
+            title: candidates[start_idx].1.clone(),
+            start: 0.0,
+            thumbnail: None,
+        }];
+        let mut last_secs = 0u64;
+        for &(secs, ref title) in &candidates[start_idx + 1..] {
+            if secs == 0 && seq.len() == 1 {
+                break;
+            }
+            if secs > last_secs {
+                last_secs = secs;
+                seq.push(Chapter {
+                    title: title.clone(),
+                    start: secs as f64,
+                    thumbnail: None,
+                });
+            }
+        }
+        if seq.len() >= 3 {
+            return seq;
+        }
     }
+    Vec::new()
 }
 
 fn comment_emojis(props: &Value) -> Vec<(String, String)> {
@@ -4396,6 +4557,67 @@ mod tests {
             parse_youtube_url("https://notyoutube.com/watch?v=dQw4w9WgXcQ"),
             None
         );
+        assert_eq!(
+            parse_youtube_url("https://www.youtube.com/v/dQw4w9WgXcQ"),
+            Some(ResolvedUrl::Video("dQw4w9WgXcQ".into()))
+        );
+        assert_eq!(
+            parse_youtube_url("https://www.youtube-nocookie.com/embed/dQw4w9WgXcQ?t=1:30"),
+            Some(ResolvedUrl::VideoAt {
+                video_id: "dQw4w9WgXcQ".into(),
+                playlist_id: None,
+                start_secs: Some(90),
+            })
+        );
+        assert_eq!(
+            parse_youtube_url("youtube-nocookie.com/v/dQw4w9WgXcQ?t=1:02:03"),
+            Some(ResolvedUrl::VideoAt {
+                video_id: "dQw4w9WgXcQ".into(),
+                playlist_id: None,
+                start_secs: Some(3723),
+            })
+        );
+        assert_eq!(
+            parse_youtube_url("https://youtu.be/dQw4w9WgXcQ?t=90.5"),
+            Some(ResolvedUrl::VideoAt {
+                video_id: "dQw4w9WgXcQ".into(),
+                playlist_id: None,
+                start_secs: Some(90),
+            })
+        );
+        assert_eq!(
+            parse_youtube_url("https://youtu.be/dQw4w9WgXcQ?t=90.5s"),
+            Some(ResolvedUrl::VideoAt {
+                video_id: "dQw4w9WgXcQ".into(),
+                playlist_id: None,
+                start_secs: Some(90),
+            })
+        );
+        assert_eq!(
+            parse_youtube_url("https://notyoutube-nocookie.com/embed/dQw4w9WgXcQ"),
+            None
+        );
+    }
+
+    #[test]
+    fn chapters_from_description_supports_trailing_and_pre_zero_promo() {
+        let desc = "\
+Check the highlight at 5:12!\n\
+Shot in 16:9 aspect ratio.\n\
+\n\
+Intro - 0:00\n\
+Chapter Name (1:23)\n\
+Out of order note 0:45\n\
+Deep Dive [4:56]\n\
+Flashback mention 2:10\n";
+        let chapters = chapters_from_description(desc);
+        assert_eq!(chapters.len(), 3);
+        assert_eq!(chapters[0].title, "Intro");
+        assert_eq!(chapters[0].start, 0.0);
+        assert_eq!(chapters[1].title, "Chapter Name");
+        assert_eq!(chapters[1].start, 83.0);
+        assert_eq!(chapters[2].title, "Deep Dive");
+        assert_eq!(chapters[2].start, 296.0);
     }
 
     #[test]

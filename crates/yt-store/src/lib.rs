@@ -74,6 +74,8 @@ pub struct Settings {
     pub auto_check_updates: bool,
     #[serde(default)]
     pub skipped_update_version: Option<String>,
+    #[serde(default)]
+    pub settings_updated_at: i64,
 }
 
 fn default_true() -> bool {
@@ -132,6 +134,7 @@ impl Default for Settings {
             infinite_scroll: true,
             auto_check_updates: true,
             skipped_update_version: None,
+            settings_updated_at: 0,
         }
     }
 }
@@ -179,6 +182,50 @@ pub fn settings_from_value(raw: serde_json::Value) -> Settings {
         }
     }
     serde_json::from_value(serde_json::Value::Object(merged)).unwrap_or_default()
+}
+
+fn next_settings_updated_at(prev: i64) -> i64 {
+    static LAST_TS: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+    let wall = chrono::Utc::now().timestamp_millis().max(1);
+    let mut cur = LAST_TS.load(std::sync::atomic::Ordering::Relaxed);
+    loop {
+        let candidate = wall.max(prev.saturating_add(1)).max(cur.saturating_add(1));
+        match LAST_TS.compare_exchange_weak(
+            cur,
+            candidate,
+            std::sync::atomic::Ordering::SeqCst,
+            std::sync::atomic::Ordering::Relaxed,
+        ) {
+            Ok(_) => return candidate,
+            Err(actual) => cur = actual,
+        }
+    }
+}
+
+pub(crate) fn strip_device_local_settings(s: &Settings) -> Settings {
+    let mut c = s.clone();
+    let d = Settings::default();
+    c.proxy = d.proxy;
+    c.ui_scale = d.ui_scale;
+    c.skipped_update_version = d.skipped_update_version;
+    c.window_width = d.window_width;
+    c.window_height = d.window_height;
+    c.window_x = d.window_x;
+    c.window_y = d.window_y;
+    c.window_maximized = d.window_maximized;
+    c.minimize_to_tray = d.minimize_to_tray;
+    c.settings_updated_at = 0;
+    c
+}
+
+pub(crate) fn syncable_settings_equal(a: &Settings, b: &Settings) -> bool {
+    strip_device_local_settings(a) == strip_device_local_settings(b)
+}
+
+pub(crate) fn is_default_syncable_settings(s: &Settings) -> bool {
+    let mut normalized = strip_device_local_settings(s);
+    normalized.sb_user_id.clear();
+    normalized == strip_device_local_settings(&Settings::default())
 }
 
 fn normalize_settings(s: &mut Settings) {
@@ -501,7 +548,7 @@ impl Store {
                  DROP TABLE IF EXISTS history;
                  DROP TABLE IF EXISTS search_history;
                  DROP TABLE IF EXISTS feed_cache;
-                 DELETE FROM kv WHERE key LIKE 'rating:%' OR key LIKE 'recommend%' OR key = 'sub_manager_whitelist';",
+                 DELETE FROM kv WHERE key LIKE 'rating:%' OR key LIKE 'recommend%';",
             )?;
             if had_legacy > 0 {
                 let _ = conn.execute_batch("VACUUM;");
@@ -612,9 +659,14 @@ impl Store {
 
     pub fn update_settings(&self, f: impl FnOnce(&mut Settings)) -> Result<Arc<Settings>> {
         let _guard = self.write_lock.lock();
-        let mut next = (*self.settings_snapshot()).clone();
+        let prev = (*self.settings_snapshot()).clone();
+        let prev_updated_at = prev.settings_updated_at;
+        let mut next = prev.clone();
         f(&mut next);
         normalize_settings(&mut next);
+        if !syncable_settings_equal(&prev, &next) && next.settings_updated_at == prev_updated_at {
+            next.settings_updated_at = next_settings_updated_at(prev_updated_at);
+        }
         write_settings_file(&self.data_dir.join("settings.json"), &next)?;
         {
             let conn = self.db.lock();
@@ -715,6 +767,35 @@ impl Store {
         let conn = self.db.lock();
         if let Err(err) = save_kv_json(&conn, "sub_manager_rules", rules) {
             tracing::warn!(error = %err, "failed to save subscription cleanup rules");
+        }
+    }
+
+    pub fn sub_manager_whitelist_load(&self, account_key: &str) -> HashSet<String> {
+        let key = format!("sub_manager_whitelist_v1:{}", account_key.trim());
+        let conn = self.db.lock();
+        load_kv_json::<Vec<String>>(&conn, &key)
+            .map(|items| {
+                items
+                    .into_iter()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    pub fn sub_manager_whitelist_save(&self, account_key: &str, ids: &HashSet<String>) {
+        let key = format!("sub_manager_whitelist_v1:{}", account_key.trim());
+        let mut sorted: Vec<String> = ids
+            .iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        sorted.sort();
+        sorted.dedup();
+        let conn = self.db.lock();
+        if let Err(err) = save_kv_json(&conn, &key, &sorted) {
+            tracing::warn!(key, error = %err, "failed to save subscription manager whitelist");
         }
     }
 
@@ -821,6 +902,10 @@ impl Store {
             }
             None => {
                 vault.active_id = None;
+                save_accounts_vault_conn(&conn, &vault);
+                save_studio_oauth_conn(&conn, studio_oauth);
+                *self.accounts_vault.write() = Some(vault.clone());
+                return vault;
             }
         }
         save_accounts_vault_conn(&conn, &vault);
@@ -1278,17 +1363,64 @@ fn sessions_match_same_account_impl(
     false
 }
 
+fn web_session_auth_score(w: &yt_core::WebCookieSession) -> (bool, usize) {
+    let has_sapisid = w.cookies.contains_key("SAPISID")
+        || w.cookies.contains_key("__Secure-3PAPISID")
+        || w.cookies.contains_key("__Secure-1PAPISID");
+    (has_sapisid, w.cookies.len())
+}
+
 pub(crate) fn merge_same_account_credentials(
     existing: &mut yt_core::AuthSession,
     existing_studio: &mut Option<yt_core::StudioOAuthTokens>,
     incoming: yt_core::AuthSession,
     incoming_studio: Option<yt_core::StudioOAuthTokens>,
 ) {
-    if incoming.web.is_some() {
-        existing.web = incoming.web;
+    if let Some(mut inc_web) = incoming.web {
+        match existing.web.take() {
+            None => existing.web = Some(inc_web),
+            Some(mut cur_web) => {
+                let cur_score = web_session_auth_score(&cur_web);
+                let inc_score = web_session_auth_score(&inc_web);
+                if (cur_score.0 && !inc_score.0)
+                    || (!cur_web.cookies.is_empty() && inc_web.cookies.is_empty())
+                {
+                    cur_web.user_session_id = cur_web.user_session_id.or(inc_web.user_session_id);
+                    cur_web.channel_syncid = cur_web.channel_syncid.or(inc_web.channel_syncid);
+                    existing.web = Some(cur_web);
+                } else {
+                    inc_web.user_session_id = inc_web.user_session_id.or(cur_web.user_session_id);
+                    inc_web.channel_syncid = inc_web.channel_syncid.or(cur_web.channel_syncid);
+                    existing.web = Some(inc_web);
+                }
+            }
+        }
     }
-    if incoming.tv.is_some() {
-        existing.tv = incoming.tv;
+    if let Some(mut inc_tv) = incoming.tv {
+        match existing.tv.take() {
+            None => existing.tv = Some(inc_tv),
+            Some(mut cur_tv) => {
+                let cur_has_access = !cur_tv.access_token.trim().is_empty();
+                let cur_has_refresh = !cur_tv.refresh_token.trim().is_empty();
+                let inc_has_access = !inc_tv.access_token.trim().is_empty();
+                let inc_has_refresh = !inc_tv.refresh_token.trim().is_empty();
+                let take_incoming = inc_tv.expires_at > cur_tv.expires_at
+                    || (inc_tv.expires_at == cur_tv.expires_at
+                        && ((!cur_has_access && inc_has_access)
+                            || (!cur_has_refresh && inc_has_refresh)));
+                if take_incoming {
+                    if !inc_has_refresh && cur_has_refresh {
+                        inc_tv.refresh_token = cur_tv.refresh_token;
+                    }
+                    existing.tv = Some(inc_tv);
+                } else {
+                    if !cur_has_refresh && inc_has_refresh {
+                        cur_tv.refresh_token = inc_tv.refresh_token;
+                    }
+                    existing.tv = Some(cur_tv);
+                }
+            }
+        }
     }
     if let Some(mut inc_acc) = incoming.account {
         if let Some(prev_acc) = existing.account.take() {
@@ -1307,8 +1439,47 @@ pub(crate) fn merge_same_account_credentials(
     if incoming.active_page_id.is_some() {
         existing.active_page_id = incoming.active_page_id;
     }
-    if incoming_studio.is_some() {
-        *existing_studio = incoming_studio;
+    if let Some(mut inc_studio) = incoming_studio {
+        match existing_studio.take() {
+            None => *existing_studio = Some(inc_studio),
+            Some(mut cur_studio) => {
+                let cur_has_access = !cur_studio.access_token.trim().is_empty();
+                let cur_has_refresh = !cur_studio.refresh_token.trim().is_empty();
+                let inc_has_access = !inc_studio.access_token.trim().is_empty();
+                let inc_has_refresh = !inc_studio.refresh_token.trim().is_empty();
+                let take_incoming = inc_studio.expires_at > cur_studio.expires_at
+                    || (inc_studio.expires_at == cur_studio.expires_at
+                        && ((!cur_has_access && inc_has_access)
+                            || (!cur_has_refresh && inc_has_refresh)));
+                if take_incoming {
+                    if inc_studio.refresh_token.trim().is_empty() && cur_has_refresh {
+                        inc_studio.refresh_token = cur_studio.refresh_token;
+                    }
+                    if inc_studio.client_id.trim().is_empty() {
+                        inc_studio.client_id = cur_studio.client_id;
+                    }
+                    if inc_studio.client_secret.trim().is_empty() {
+                        inc_studio.client_secret = cur_studio.client_secret;
+                    }
+                    inc_studio.channel_id = inc_studio.channel_id.or(cur_studio.channel_id);
+                    inc_studio.channel_title = inc_studio.channel_title.or(cur_studio.channel_title);
+                    inc_studio.uploads_playlist_id = inc_studio
+                        .uploads_playlist_id
+                        .or(cur_studio.uploads_playlist_id);
+                    *existing_studio = Some(inc_studio);
+                } else {
+                    if !cur_has_refresh && inc_has_refresh {
+                        cur_studio.refresh_token = inc_studio.refresh_token;
+                    }
+                    cur_studio.channel_id = cur_studio.channel_id.or(inc_studio.channel_id);
+                    cur_studio.channel_title = cur_studio.channel_title.or(inc_studio.channel_title);
+                    cur_studio.uploads_playlist_id = cur_studio
+                        .uploads_playlist_id
+                        .or(inc_studio.uploads_playlist_id);
+                    *existing_studio = Some(cur_studio);
+                }
+            }
+        }
     }
 }
 
@@ -1760,7 +1931,7 @@ pub(crate) mod tests {
 
         let legacy_kv: i64 = conn
             .query_row(
-                "SELECT COUNT(*) FROM kv WHERE key IN ('rating:abc','recommend_v1','sub_manager_whitelist')",
+                "SELECT COUNT(*) FROM kv WHERE key IN ('rating:abc','recommend_v1')",
                 [],
                 |r| r.get(0),
             )
@@ -1769,12 +1940,12 @@ pub(crate) mod tests {
 
         let kept_kv: i64 = conn
             .query_row(
-                "SELECT COUNT(*) FROM kv WHERE key IN ('settings','auth_accounts_v1','sub_manager_rules')",
+                "SELECT COUNT(*) FROM kv WHERE key IN ('settings','auth_accounts_v1','sub_manager_rules','sub_manager_whitelist')",
                 [],
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(kept_kv, 3);
+        assert_eq!(kept_kv, 4);
         drop(conn);
 
         assert_eq!(store.settings_snapshot().theme, "light");
@@ -2865,5 +3036,61 @@ pub(crate) mod tests {
             store.get_playback_progress("migrated_vid"),
             Some((88.5, 400.0))
         );
+    }
+
+    #[test]
+    fn account_sync_active_none_persists_standalone_studio_oauth() {
+        let dir = TempDir::new("standalone_studio_oauth");
+        let store = Store::open(dir.path().to_path_buf()).unwrap();
+        let studio = yt_core::StudioOAuthTokens {
+            client_id: "cid".into(),
+            client_secret: "csec".into(),
+            access_token: "standalone_acc".into(),
+            refresh_token: "standalone_ref".into(),
+            expires_at: 9_999_999_999,
+            channel_id: Some("UC_STUDIO".into()),
+            channel_title: Some("Creator".into()),
+            uploads_playlist_id: Some("UU_STUDIO".into()),
+        };
+
+        let vault = store.account_sync_active(None, Some(&studio));
+        assert!(vault.active_id.is_none());
+        assert!(store.auth_session_load().is_none());
+        assert_eq!(store.studio_oauth_load(), Some(studio.clone()));
+
+        drop(store);
+        let reopened = Store::open(dir.path().to_path_buf()).unwrap();
+        assert_eq!(reopened.studio_oauth_load(), Some(studio));
+
+        let _ = reopened.account_sync_active(None, None);
+        assert!(reopened.studio_oauth_load().is_none());
+    }
+
+    #[test]
+    fn sub_manager_whitelist_save_and_load_isolated_per_account() {
+        let dir = TempDir::new("sub_whitelist");
+        let store = Store::open(dir.path().to_path_buf()).unwrap();
+
+        assert!(store.sub_manager_whitelist_load("acc_1").is_empty());
+
+        let mut set_a = HashSet::new();
+        set_a.insert("UC_B".to_string());
+        set_a.insert("  UC_A  ".to_string());
+        set_a.insert(String::new());
+        store.sub_manager_whitelist_save("acc_1", &set_a);
+
+        let mut set_b = HashSet::new();
+        set_b.insert("UC_OTHER".to_string());
+        store.sub_manager_whitelist_save("acc_2", &set_b);
+
+        let loaded_a = store.sub_manager_whitelist_load("acc_1");
+        assert_eq!(loaded_a.len(), 2);
+        assert!(loaded_a.contains("UC_A"));
+        assert!(loaded_a.contains("UC_B"));
+
+        let loaded_b = store.sub_manager_whitelist_load("acc_2");
+        assert_eq!(loaded_b.len(), 1);
+        assert!(loaded_b.contains("UC_OTHER"));
+        assert!(store.sub_manager_whitelist_load("acc_unknown").is_empty());
     }
 }

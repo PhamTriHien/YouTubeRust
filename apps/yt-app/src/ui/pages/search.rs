@@ -69,9 +69,15 @@ pub fn SearchPage(query: String, initial_filter: SearchFilter) -> Element {
     let mut inf_epoch = use_signal(|| 0u64);
     let mut inf_triggered = use_signal(|| None::<String>);
     let mut last_fetch = use_signal(|| {
-        initial_snap
-            .as_ref()
-            .map(|_| (query.clone(), initial_filter, initial_reg, 0u64))
+        initial_snap.as_ref().map(|_| {
+            (
+                query.clone(),
+                initial_filter,
+                initial_reg,
+                initial_auth_ver,
+                0u64,
+            )
+        })
     });
 
     use_drop(|| {
@@ -83,8 +89,9 @@ pub fn SearchPage(query: String, initial_filter: SearchFilter) -> Element {
         let q = prop_query();
         let f = filter();
         let reg = search_region();
+        let auth_ver = *auth.version.read();
         let tick = *reload_tick.read();
-        let key = (q.clone(), f, reg.clone(), tick);
+        let key = (q.clone(), f, reg.clone(), auth_ver, tick);
         if last_fetch.peek().as_ref() == Some(&key) {
             return;
         }
@@ -103,7 +110,6 @@ pub fn SearchPage(query: String, initial_filter: SearchFilter) -> Element {
 
         let yt = ctx_effect.yt.clone();
         let ctx_save = ctx_effect.clone();
-        let auth_ver = *auth.version.peek();
         spawn(async move {
             match yt.search_in_region(&q, &f, &reg).await {
                 Ok(page) => {
@@ -267,6 +273,7 @@ pub fn SearchPage(query: String, initial_filter: SearchFilter) -> Element {
     let cur_filter = filter();
     let video_filters_disabled = matches!(cur_filter.kind, 2 | 3);
     let settings = nav.settings.read().clone();
+    let default_region = settings.region.clone();
     let ui_lang = settings.ui_language.clone();
     let raw_items = items.read().clone();
 
@@ -399,13 +406,16 @@ pub fn SearchPage(query: String, initial_filter: SearchFilter) -> Element {
                         }
                     }
                 }
-                if !cur_filter.is_default() || search_region() != yt_core::REGION_ALL {
+                if !cur_filter.is_default() || search_region() != default_region {
                     button {
                         class: "btn",
                         r#type: "button",
-                        onclick: move |_| {
-                            on_reset(SearchFilter::default());
-                            search_region.set(yt_core::REGION_ALL.to_string());
+                        onclick: {
+                            let default_reg = default_region.clone();
+                            move |_| {
+                                on_reset(SearchFilter::default());
+                                search_region.set(default_reg.clone());
+                            }
                         },
                         {crate::i18n::tr(&ui_lang, "Reset filters")}
                     }

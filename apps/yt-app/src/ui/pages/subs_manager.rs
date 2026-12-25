@@ -3,7 +3,7 @@ use crate::state::{AppContext, AuthState, NavState, Route};
 use crate::ui::icons::*;
 use dioxus::prelude::*;
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tokio::sync::Semaphore;
@@ -89,15 +89,17 @@ fn channel_initial(name: &str) -> String {
 }
 
 struct UnsubBatch {
+    ctx: AppContext,
     auth: AuthState,
     yt: yt_core::YtClient,
     ids: Vec<String>,
     audits_snapshot: HashMap<String, ChannelAudit>,
     subs_snapshot: HashMap<String, ChannelItem>,
     nav: NavState,
+    alive: Arc<AtomicBool>,
     removing: Signal<bool>,
     remove_progress: Signal<(usize, usize)>,
-    remove_cancel: Signal<Arc<AtomicBool>>,
+    remove_cancel_slot: Arc<Mutex<Arc<AtomicBool>>>,
     selected: Signal<HashSet<String>>,
     status_banner: Signal<Option<(bool, String)>>,
     recent_unsubscribed: Signal<Vec<ChannelItem>>,
@@ -107,15 +109,17 @@ struct UnsubBatch {
 
 fn execute_unsubscribe_batch(batch: UnsubBatch) {
     let UnsubBatch {
+        ctx,
         mut auth,
         yt,
         ids,
         audits_snapshot,
         subs_snapshot,
         mut nav,
+        alive,
         mut removing,
         mut remove_progress,
-        mut remove_cancel,
+        remove_cancel_slot,
         mut selected,
         mut status_banner,
         mut recent_unsubscribed,
@@ -125,8 +129,11 @@ fn execute_unsubscribe_batch(batch: UnsubBatch) {
     if ids.is_empty() || *removing.peek() || !*auth.signed_in.peek() {
         return;
     }
+    let auth_gen = yt.auth_generation();
     let cancel_flag = Arc::new(AtomicBool::new(false));
-    remove_cancel.set(Arc::clone(&cancel_flag));
+    if let Ok(mut guard) = remove_cancel_slot.lock() {
+        *guard = Arc::clone(&cancel_flag);
+    }
     removing.set(true);
     let total = ids.len();
     remove_progress.set((0, total));
@@ -138,8 +145,13 @@ fn execute_unsubscribe_batch(batch: UnsubBatch) {
         let mut last_err = String::new();
         let mut undone_candidates = Vec::new();
         let mut removed_ids = Vec::new();
+        let mut auth_changed = false;
 
         for (idx, cid) in ids.into_iter().enumerate() {
+            if yt.auth_generation() != auth_gen {
+                auth_changed = true;
+                break;
+            }
             if cancel_flag.load(Ordering::Relaxed) {
                 break;
             }
@@ -158,6 +170,11 @@ fn execute_unsubscribe_batch(batch: UnsubBatch) {
                     }
                 }
             };
+
+            if yt.auth_generation() != auth_gen {
+                auth_changed = true;
+                break;
+            }
 
             if succeeded {
                 if let Some(sub) = subs_snapshot.get(&cid) {
@@ -180,10 +197,29 @@ fn execute_unsubscribe_batch(batch: UnsubBatch) {
                 fail_count += 1;
             }
 
-            remove_progress.set((idx + 1, total));
-            if idx + 1 < total && !cancel_flag.load(Ordering::Relaxed) {
+            if alive.load(Ordering::SeqCst) {
+                remove_progress.set((idx + 1, total));
+            }
+            if idx + 1 < total
+                && !cancel_flag.load(Ordering::Relaxed)
+                && yt.auth_generation() == auth_gen
+            {
                 tokio::time::sleep(Duration::from_millis(150)).await;
             }
+        }
+
+        if !removed_ids.is_empty() && !auth_changed {
+            ctx.feed_snapshots.lock().remove("subscriptions");
+            nav.bump_subs();
+        }
+
+        if !alive.load(Ordering::SeqCst) {
+            return;
+        }
+
+        if auth_changed {
+            removing.set(false);
+            return;
         }
 
         if !removed_ids.is_empty() {
@@ -204,7 +240,6 @@ fn execute_unsubscribe_batch(batch: UnsubBatch) {
             rec.truncate(12);
         }
 
-        nav.bump_subs();
         removing.set(false);
 
         if fail_count > 0 {
@@ -238,9 +273,16 @@ pub fn SubscriptionsManager() -> Element {
     let mut auth = use_context::<AuthState>();
     let mut nav = use_context::<NavState>();
 
+    let initial_acc_key = auth
+        .active_account_id
+        .peek()
+        .clone()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "default".to_string());
     let mut interaction_stats = use_signal(HashMap::<String, ChannelInteractionStats>::new);
     let mut history_total = use_signal(|| 0usize);
-    let mut whitelist = use_signal(HashSet::<String>::new);
+    let mut whitelist = use_signal(|| ctx.store.sub_manager_whitelist_load(&initial_acc_key));
+    let mut loaded_wl_key = use_signal(|| initial_acc_key);
     let mut rules = use_signal(|| ctx.store.sub_cleanup_rules());
     let mut audits = use_signal(HashMap::<String, ChannelAudit>::new);
 
@@ -249,17 +291,64 @@ pub fn SubscriptionsManager() -> Element {
     let mut search_query = use_signal(String::new);
     let mut selected = use_signal(HashSet::<String>::new);
 
+    let alive = use_hook(|| Arc::new(AtomicBool::new(true)));
     let mut scanning = use_signal(|| false);
     let mut scan_progress = use_signal(|| (0usize, 0usize));
-    let mut scan_cancel = use_signal(|| Arc::new(AtomicBool::new(false)));
+    let scan_cancel_slot = use_hook(|| Arc::new(Mutex::new(Arc::new(AtomicBool::new(false)))));
 
     let removing = use_signal(|| false);
     let remove_progress = use_signal(|| (0usize, 0usize));
-    let remove_cancel = use_signal(|| Arc::new(AtomicBool::new(false)));
+    let remove_cancel_slot = use_hook(|| Arc::new(Mutex::new(Arc::new(AtomicBool::new(false)))));
 
     let mut confirm_batch = use_signal(|| None::<(String, Vec<String>)>);
     let mut status_banner = use_signal(|| None::<(bool, String)>);
     let mut recent_unsubscribed = use_signal(Vec::<ChannelItem>::new);
+
+    {
+        let alive_drop = Arc::clone(&alive);
+        let scan_drop = Arc::clone(&scan_cancel_slot);
+        let remove_drop = Arc::clone(&remove_cancel_slot);
+        use_drop(move || {
+            alive_drop.store(false, Ordering::SeqCst);
+            if let Ok(flag) = scan_drop.lock() {
+                flag.store(true, Ordering::SeqCst);
+            }
+            if let Ok(flag) = remove_drop.lock() {
+                flag.store(true, Ordering::SeqCst);
+            }
+        });
+    }
+
+    {
+        let store = ctx.store.clone();
+        let scan_cancel_eff = Arc::clone(&scan_cancel_slot);
+        let remove_cancel_eff = Arc::clone(&remove_cancel_slot);
+        use_effect(move || {
+            let _ver = *auth.version.read();
+            let acc_key = auth
+                .active_account_id
+                .read()
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| "default".to_string());
+            if *loaded_wl_key.peek() != acc_key {
+                loaded_wl_key.set(acc_key.clone());
+                whitelist.set(store.sub_manager_whitelist_load(&acc_key));
+                selected.write().clear();
+                audits.write().clear();
+                interaction_stats.write().clear();
+                history_total.set(0);
+                confirm_batch.set(None);
+                recent_unsubscribed.write().clear();
+                if let Ok(flag) = scan_cancel_eff.lock() {
+                    flag.store(true, Ordering::SeqCst);
+                }
+                if let Ok(flag) = remove_cancel_eff.lock() {
+                    flag.store(true, Ordering::SeqCst);
+                }
+            }
+        });
+    }
 
     let ui_lang = nav.settings.read().ui_language.clone();
     let signed_in = *auth.signed_in.read();
@@ -439,8 +528,13 @@ pub fn SubscriptionsManager() -> Element {
                         span { class: "card-sub", {format!("{s_done}/{s_total}")} }
                         button {
                             class: "btn btn-danger",
-                            onclick: move |_| {
-                                scan_cancel.peek().store(true, Ordering::Relaxed);
+                            onclick: {
+                                let slot = Arc::clone(&scan_cancel_slot);
+                                move |_| {
+                                    if let Ok(flag) = slot.lock() {
+                                        flag.store(true, Ordering::SeqCst);
+                                    }
+                                }
                             },
                             IconClose { size: 15 }
                             span { {tr(&ui_lang, "Stop")} }
@@ -452,25 +546,41 @@ pub fn SubscriptionsManager() -> Element {
                             onclick: {
                                 let yt = ctx.yt.clone();
                                 let lang = ui_lang.clone();
+                                let slot = Arc::clone(&scan_cancel_slot);
+                                let alive_scan = Arc::clone(&alive);
                                 move |_| {
                                     if *scanning.peek() || *removing.peek() {
                                         return;
                                     }
+                                    let scan_auth_gen = yt.auth_generation();
                                     let cancel_flag = Arc::new(AtomicBool::new(false));
-                                    scan_cancel.set(Arc::clone(&cancel_flag));
+                                    if let Ok(mut guard) = slot.lock() {
+                                        *guard = Arc::clone(&cancel_flag);
+                                    }
                                     scanning.set(true);
                                     status_banner.set(None);
                                     confirm_batch.set(None);
                                     let yt = yt.clone();
                                     let lang = lang.clone();
+                                    let alive_scan = Arc::clone(&alive_scan);
                                     spawn(async move {
                                         let mut refresh_err: Option<String> = None;
                                         let channels = match crate::playlist_sync::refresh_cloud_subscriptions(&yt, auth).await {
                                             Ok(list) => {
-                                                nav.bump_subs();
+                                                if yt.auth_generation() == scan_auth_gen {
+                                                    nav.bump_subs();
+                                                }
                                                 list
                                             }
                                             Err(e) => {
+                                                if !alive_scan.load(Ordering::SeqCst)
+                                                    || yt.auth_generation() != scan_auth_gen
+                                                {
+                                                    if alive_scan.load(Ordering::SeqCst) {
+                                                        scanning.set(false);
+                                                    }
+                                                    return;
+                                                }
                                                 let fallback = auth.cloud_subscriptions.peek().clone();
                                                 if fallback.is_empty() {
                                                     status_banner.set(Some((true, e)));
@@ -481,9 +591,25 @@ pub fn SubscriptionsManager() -> Element {
                                                 fallback
                                             }
                                         };
+                                        if !alive_scan.load(Ordering::SeqCst)
+                                            || yt.auth_generation() != scan_auth_gen
+                                        {
+                                            if alive_scan.load(Ordering::SeqCst) {
+                                                scanning.set(false);
+                                            }
+                                            return;
+                                        }
                                         if !cancel_flag.load(Ordering::Relaxed)
                                             && let Ok(hist) = yt.remote_history_pages(5).await
                                         {
+                                            if !alive_scan.load(Ordering::SeqCst)
+                                                || yt.auth_generation() != scan_auth_gen
+                                            {
+                                                if alive_scan.load(Ordering::SeqCst) {
+                                                    scanning.set(false);
+                                                }
+                                                return;
+                                            }
                                             interaction_stats.set(compute_cloud_interaction_stats(&channels, &hist));
                                             history_total.set(hist.len());
                                         }
@@ -506,13 +632,17 @@ pub fn SubscriptionsManager() -> Element {
                                             let cancel = Arc::clone(&cancel_flag);
                                             let cid = sub.id;
                                             set.spawn(async move {
-                                                if cancel.load(Ordering::Relaxed) {
+                                                if cancel.load(Ordering::Relaxed)
+                                                    || yt.auth_generation() != scan_auth_gen
+                                                {
                                                     return None;
                                                 }
                                                 let Ok(_permit) = sem.acquire_owned().await else {
                                                     return None;
                                                 };
-                                                if cancel.load(Ordering::Relaxed) {
+                                                if cancel.load(Ordering::Relaxed)
+                                                    || yt.auth_generation() != scan_auth_gen
+                                                {
                                                     return None;
                                                 }
                                                 Some(yt.audit_channel(&cid).await)
@@ -524,6 +654,15 @@ pub fn SubscriptionsManager() -> Element {
                                         let mut banned_cnt = 0usize;
                                         let mut err_cnt = 0usize;
                                         while let Some(res) = set.join_next().await {
+                                            if !alive_scan.load(Ordering::SeqCst)
+                                                || yt.auth_generation() != scan_auth_gen
+                                            {
+                                                set.abort_all();
+                                                if alive_scan.load(Ordering::SeqCst) {
+                                                    scanning.set(false);
+                                                }
+                                                return;
+                                            }
                                             done += 1;
                                             scan_progress.set((done, total));
                                             if let Ok(Some(audit)) = res {
@@ -533,15 +672,21 @@ pub fn SubscriptionsManager() -> Element {
                                                         if let Some(name) = audit.name.as_deref()
                                                             && !name.is_empty()
                                                         {
-                                                            auth.set_channel_subscribed(
-                                                                ChannelItem {
+                                                            let mut updated = auth
+                                                                .cloud_subscriptions
+                                                                .peek()
+                                                                .iter()
+                                                                .find(|c| c.id == audit.channel_id)
+                                                                .cloned()
+                                                                .unwrap_or_else(|| ChannelItem {
                                                                     id: audit.channel_id.clone(),
-                                                                    name: name.to_string(),
-                                                                    avatar: audit.avatar.clone(),
                                                                     ..Default::default()
-                                                                },
-                                                                true,
-                                                            );
+                                                                });
+                                                            updated.name = name.to_string();
+                                                            if audit.avatar.is_some() {
+                                                                updated.avatar = audit.avatar.clone();
+                                                            }
+                                                            auth.set_channel_subscribed(updated, true);
                                                         }
                                                     }
                                                     ChannelHealth::BannedOrDeleted { .. } => {
@@ -557,6 +702,14 @@ pub fn SubscriptionsManager() -> Element {
                                                 set.abort_all();
                                                 break;
                                             }
+                                        }
+                                        if !alive_scan.load(Ordering::SeqCst)
+                                            || yt.auth_generation() != scan_auth_gen
+                                        {
+                                            if alive_scan.load(Ordering::SeqCst) {
+                                                scanning.set(false);
+                                            }
+                                            return;
                                         }
                                         nav.bump_subs();
                                         scanning.set(false);
@@ -702,23 +855,38 @@ pub fn SubscriptionsManager() -> Element {
                         }
                         select {
                             class: "select-ctrl",
-                            value: "{cur_rules.inactive_watch_days}",
+                            value: "{cur_rules.min_watched_videos.max(1)}",
                             onchange: {
                                 let store = ctx.store.clone();
                                 move |e| {
-                                    if let Ok(days) = e.value().parse::<u32>() {
+                                    if let Ok(min_vids) = e.value().parse::<usize>() {
                                         let mut next = rules.peek().clone();
-                                        next.inactive_watch_days = days;
+                                        next.min_watched_videos = min_vids.max(1);
                                         store.save_sub_cleanup_rules(&next);
                                         rules.set(next);
                                     }
                                 }
                             },
-                            option { value: "30", {tr(&ui_lang, "30 days")} }
-                            option { value: "60", {tr(&ui_lang, "60 days")} }
-                            option { value: "90", {tr(&ui_lang, "90 days")} }
-                            option { value: "180", {tr(&ui_lang, "180 days")} }
-                            option { value: "365", {tr(&ui_lang, "365 days")} }
+                            option {
+                                value: "1",
+                                selected: cur_rules.min_watched_videos <= 1,
+                                {if ui_lang == "vi" { "< 1 video đã xem" } else { "< 1 watched video" }}
+                            }
+                            option {
+                                value: "2",
+                                selected: cur_rules.min_watched_videos == 2,
+                                {if ui_lang == "vi" { "< 2 video đã xem" } else { "< 2 watched videos" }}
+                            }
+                            option {
+                                value: "3",
+                                selected: cur_rules.min_watched_videos == 3,
+                                {if ui_lang == "vi" { "< 3 video đã xem" } else { "< 3 watched videos" }}
+                            }
+                            option {
+                                value: "5",
+                                selected: cur_rules.min_watched_videos >= 5,
+                                {if ui_lang == "vi" { "< 5 video đã xem" } else { "< 5 watched videos" }}
+                            }
                         }
                     }
                     div { class: "sub-mgr-rule-item",
@@ -772,7 +940,14 @@ pub fn SubscriptionsManager() -> Element {
                         span { class: "card-sub", {format!("{} {r_done}/{r_total}", tr(&ui_lang, "Unsubscribing..."))} }
                         button {
                             class: "btn btn-danger",
-                            onclick: move |_| remove_cancel.peek().store(true, Ordering::Relaxed),
+                            onclick: {
+                                let slot = Arc::clone(&remove_cancel_slot);
+                                move |_| {
+                                    if let Ok(flag) = slot.lock() {
+                                        flag.store(true, Ordering::SeqCst);
+                                    }
+                                }
+                            },
                             IconClose { size: 15 }
                             span { {tr(&ui_lang, "Stop")} }
                         }
@@ -835,22 +1010,27 @@ pub fn SubscriptionsManager() -> Element {
                             class: "btn btn-danger",
                             disabled: is_removing,
                             onclick: {
+                                let ctx_batch = ctx.clone();
                                 let yt = ctx.yt.clone();
                                 let aud_snap = aud_map.clone();
                                 let subs_snap = subs_by_id.clone();
                                 let lang = ui_lang.clone();
+                                let alive_batch = Arc::clone(&alive);
+                                let remove_slot = Arc::clone(&remove_cancel_slot);
                                 move |_| {
                                     confirm_batch.set(None);
                                     execute_unsubscribe_batch(UnsubBatch {
+                                        ctx: ctx_batch.clone(),
                                         auth,
                                         yt: yt.clone(),
                                         ids: pending_ids.clone(),
                                         audits_snapshot: aud_snap.clone(),
                                         subs_snapshot: subs_snap.clone(),
                                         nav,
+                                        alive: Arc::clone(&alive_batch),
                                         removing,
                                         remove_progress,
-                                        remove_cancel,
+                                        remove_cancel_slot: Arc::clone(&remove_slot),
                                         selected,
                                         status_banner,
                                         recent_unsubscribed,
@@ -1021,18 +1201,29 @@ pub fn SubscriptionsManager() -> Element {
                                         button {
                                             class: if is_protected { "btn btn-active" } else { "btn" },
                                             title: if is_protected { tr(&ui_lang, "Unprotect") } else { tr(&ui_lang, "Protect") },
-                                            onclick: move |_| {
-                                                let next_prot = !is_protected;
-                                                {
-                                                    let mut wl_w = whitelist.write();
+                                            onclick: {
+                                                let store = ctx.store.clone();
+                                                move |_| {
+                                                    let next_prot = !is_protected;
+                                                    let snapshot = {
+                                                        let mut wl_w = whitelist.write();
+                                                        if next_prot {
+                                                            wl_w.insert(cid_prot.clone());
+                                                        } else {
+                                                            wl_w.remove(&cid_prot);
+                                                        }
+                                                        wl_w.clone()
+                                                    };
+                                                    let acc_key = auth
+                                                        .active_account_id
+                                                        .peek()
+                                                        .clone()
+                                                        .filter(|s| !s.trim().is_empty())
+                                                        .unwrap_or_else(|| "default".to_string());
+                                                    store.sub_manager_whitelist_save(&acc_key, &snapshot);
                                                     if next_prot {
-                                                        wl_w.insert(cid_prot.clone());
-                                                    } else {
-                                                        wl_w.remove(&cid_prot);
+                                                        selected.write().remove(&cid_prot);
                                                     }
-                                                }
-                                                if next_prot {
-                                                    selected.write().remove(&cid_prot);
                                                 }
                                             },
                                             IconShield { size: 15 }

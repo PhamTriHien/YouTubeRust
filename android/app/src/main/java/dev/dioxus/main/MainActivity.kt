@@ -40,6 +40,7 @@ import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.Button
 import android.widget.LinearLayout
+import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.annotation.RequiresApi
@@ -64,6 +65,7 @@ class MainActivity : WryActivity() {
     private var notificationPermissionRequested = false
     private var pipReceiverRegistered = false
     private var pendingInstallApkPath: String? = null
+    private var awaitingUnknownSourcesResult = false
     private var connectivityManager: ConnectivityManager? = null
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
 
@@ -99,15 +101,8 @@ class MainActivity : WryActivity() {
 
     private val unknownSourcesLauncher =
         registerForActivityResult(ActivityResultContracts.StartActivityForResult()) {
-            val pending = pendingInstallApkPath
-            pendingInstallApkPath = null
-            if (!pending.isNullOrBlank() &&
-                !isFinishing &&
-                !isDestroyed &&
-                packageManager.canRequestPackageInstalls()
-            ) {
-                launchApkInstallIntent(File(pending))
-            }
+            awaitingUnknownSourcesResult = false
+            tryResumePendingApkInstall(clearIfNotGranted = true)
         }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -221,6 +216,11 @@ class MainActivity : WryActivity() {
         super.onStart()
         isActivityInForeground = true
         notifyBackgroundChanged(false)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        tryResumePendingApkInstall(clearIfNotGranted = !awaitingUnknownSourcesResult)
     }
 
     override fun onPause() {
@@ -852,38 +852,87 @@ class MainActivity : WryActivity() {
             !path.startsWith("/logout", ignoreCase = true)
     }
 
+    private fun setPendingInstallApkPath(path: String?) {
+        pendingInstallApkPath = path
+        val prefs = getSharedPreferences(UPDATER_PREFS_NAME, Context.MODE_PRIVATE)
+        if (path.isNullOrBlank()) {
+            prefs.edit().remove(KEY_PENDING_INSTALL_APK_PATH).apply()
+        } else {
+            prefs.edit().putString(KEY_PENDING_INSTALL_APK_PATH, path).apply()
+        }
+    }
+
+    private fun getPendingInstallApkPath(): String? {
+        val mem = pendingInstallApkPath
+        if (!mem.isNullOrBlank()) {
+            return mem
+        }
+        val persisted = getSharedPreferences(UPDATER_PREFS_NAME, Context.MODE_PRIVATE)
+            .getString(KEY_PENDING_INSTALL_APK_PATH, null)
+        if (!persisted.isNullOrBlank()) {
+            pendingInstallApkPath = persisted
+            return persisted
+        }
+        return null
+    }
+
+    private fun tryResumePendingApkInstall(clearIfNotGranted: Boolean) {
+        val pending = getPendingInstallApkPath()
+        if (pending.isNullOrBlank() || isFinishing || isDestroyed) {
+            return
+        }
+        if (packageManager.canRequestPackageInstalls()) {
+            awaitingUnknownSourcesResult = false
+            setPendingInstallApkPath(null)
+            launchApkInstallIntent(File(pending))
+        } else if (clearIfNotGranted) {
+            setPendingInstallApkPath(null)
+        }
+    }
+
     fun installApk(path: String) {
         runOnUiThread {
             if (isFinishing || isDestroyed) {
                 return@runOnUiThread
             }
             val apkFile = File(path)
-            if (!apkFile.isFile) {
+            if (!apkFile.exists() || !apkFile.isFile) {
                 Logger.warn("installApk: target APK does not exist: $path")
+                setPendingInstallApkPath(null)
+                Toast.makeText(this, "Update APK file not found", Toast.LENGTH_LONG).show()
                 return@runOnUiThread
             }
             try {
                 if (!packageManager.canRequestPackageInstalls()) {
-                    pendingInstallApkPath = path
+                    setPendingInstallApkPath(path)
+                    awaitingUnknownSourcesResult = true
                     val intent = Intent(
                         Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
                         Uri.parse("package:$packageName")
                     )
                     unknownSourcesLauncher.launch(intent)
                 } else {
+                    setPendingInstallApkPath(null)
                     launchApkInstallIntent(apkFile)
                 }
             } catch (ex: Exception) {
-                pendingInstallApkPath = null
+                awaitingUnknownSourcesResult = false
+                setPendingInstallApkPath(null)
                 Logger.error("Failed to start APK install flow: $path", ex)
+                Toast.makeText(
+                    this,
+                    "Unable to open APK installer: ${ex.localizedMessage ?: "unknown error"}",
+                    Toast.LENGTH_LONG
+                ).show()
             }
         }
     }
 
     private fun launchApkInstallIntent(apkFile: File) {
         try {
-            if (!apkFile.isFile) {
+            if (!apkFile.exists() || !apkFile.isFile) {
                 Logger.warn("launchApkInstallIntent: target APK does not exist: ${apkFile.absolutePath}")
+                Toast.makeText(this, "Update APK file not found", Toast.LENGTH_LONG).show()
                 return
             }
             val uri = FileProvider.getUriForFile(
@@ -898,6 +947,11 @@ class MainActivity : WryActivity() {
             startActivity(intent)
         } catch (ex: Exception) {
             Logger.error("Failed to launch APK installer: ${apkFile.absolutePath}", ex)
+            Toast.makeText(
+                this,
+                "Unable to launch APK installer: ${ex.localizedMessage ?: "unknown error"}",
+                Toast.LENGTH_LONG
+            ).show()
         }
     }
 
@@ -1138,6 +1192,8 @@ class MainActivity : WryActivity() {
         const val ACTION_PIP_PREV = "dev.dioxus.main.action.PIP_PREV"
         const val ACTION_PIP_TOGGLE = "dev.dioxus.main.action.PIP_TOGGLE"
         const val ACTION_PIP_NEXT = "dev.dioxus.main.action.PIP_NEXT"
+        private const val UPDATER_PREFS_NAME = "yt_updater_prefs"
+        private const val KEY_PENDING_INSTALL_APK_PATH = "pending_install_apk_path"
         private const val REQ_POST_NOTIFICATIONS = 4001
         private const val YOUTUBE_COOKIE_URL = "https://www.youtube.com"
         private const val GOOGLE_LOGIN_URL =

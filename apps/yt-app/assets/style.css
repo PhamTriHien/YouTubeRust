@@ -2037,9 +2037,84 @@ html:has(.app-shell.native-glass) body {
 }
 
 .time-label {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.4286rem;
     font-size: 0.8571rem;
     color: rgba(255, 255, 255, 0.92);
     font-variant-numeric: tabular-nums;
+}
+
+.live-edge-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.3571rem;
+    height: 1.5714rem;
+    padding: 0 0.5rem;
+    border-radius: 999px;
+    border: 1px solid rgba(255, 255, 255, 0.18);
+    background: rgba(255, 255, 255, 0.12);
+    color: #fff;
+    font-size: 0.7857rem;
+    font-weight: 700;
+    letter-spacing: 0.03em;
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+    cursor: pointer;
+    transition: background-color 0.14s var(--ease-out), border-color 0.14s var(--ease-out), opacity 0.14s var(--ease-out), transform var(--dur-press) var(--ease-snappy);
+}
+
+.live-edge-btn:active {
+    transform: scale(0.95);
+}
+
+@media (hover: hover) and (pointer: fine) {
+    .live-edge-btn:hover {
+        background: rgba(255, 255, 255, 0.22);
+        border-color: rgba(255, 255, 255, 0.32);
+    }
+}
+
+.live-edge-dot {
+    width: 0.4286rem;
+    height: 0.4286rem;
+    border-radius: 50%;
+    background: #ff2e4c;
+    box-shadow: 0 0 8px rgba(255, 46, 76, 0.85);
+    flex-shrink: 0;
+}
+
+.live-edge-btn.is-behind {
+    opacity: 0.76;
+    border-color: rgba(255, 255, 255, 0.14);
+    background: rgba(255, 255, 255, 0.08);
+}
+
+.live-edge-btn.is-behind .live-edge-dot {
+    background: rgba(255, 255, 255, 0.55);
+    box-shadow: none;
+}
+
+@media (hover: hover) and (pointer: fine) {
+    .live-edge-btn.is-behind:hover {
+        opacity: 1;
+    }
+}
+
+.mini-transport .live-edge-btn {
+    color: var(--text);
+    background: var(--glass-pill);
+    border-color: var(--glass-border);
+}
+
+@media (hover: hover) and (pointer: fine) {
+    .mini-transport .live-edge-btn:hover {
+        background: var(--glass-pill-hover);
+    }
+}
+
+.mini-transport .live-edge-btn.is-behind .live-edge-dot {
+    background: var(--text-muted);
 }
 
 .toast-banner {

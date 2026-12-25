@@ -2,6 +2,7 @@ use crate::{ServiceError, ServicesClient};
 use crc32fast::Hasher as Crc32Hasher;
 use flate2::read::{DeflateDecoder, GzDecoder};
 use futures_util::StreamExt;
+use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::cmp::Ordering;
@@ -10,7 +11,7 @@ use std::fs::File;
 use std::io::{BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::AsyncWriteExt;
 use url::Url;
 
@@ -31,6 +32,7 @@ const ZIP_METHOD_STORED: u16 = 0;
 const ZIP_METHOD_DEFLATE: u16 = 8;
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+static RELEASE_ETAG_CACHE: Mutex<Option<(String, UpdateCheckOutcome)>> = Mutex::new(None);
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 pub enum UpdateTarget {
@@ -373,33 +375,181 @@ fn encode_hex_lower(bytes: &[u8]) -> String {
     out
 }
 
+fn format_wait_secs(secs: u64) -> String {
+    if secs < 60 {
+        format!("{secs}s")
+    } else if secs < 3600 {
+        let mins = secs.div_ceil(60);
+        format!("{mins}m")
+    } else {
+        let hrs = secs / 3600;
+        let rem_mins = (secs % 3600).div_ceil(60);
+        if rem_mins == 0 {
+            format!("{hrs}h")
+        } else {
+            format!("{hrs}h {rem_mins}m")
+        }
+    }
+}
+
+fn parse_rate_limit_error(
+    status: u16,
+    headers: &reqwest::header::HeaderMap,
+    body: &str,
+) -> Option<String> {
+    let retry_after = headers
+        .get(reqwest::header::RETRY_AFTER)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let reset_ts = headers
+        .get("x-ratelimit-reset")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<u64>().ok());
+    let remaining_zero = headers
+        .get("x-ratelimit-remaining")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|s| s.trim() == "0");
+    let body_mentions_limit = body.to_ascii_lowercase().contains("rate limit");
+
+    if status != 429 && retry_after.is_none() && !remaining_zero && reset_ts.is_none() && !body_mentions_limit {
+        return None;
+    }
+
+    if let Some(ra) = retry_after {
+        if let Ok(secs) = ra.parse::<u64>() {
+            return Some(if secs == 0 {
+                "GitHub API rate limit exceeded. Try again shortly.".into()
+            } else {
+                format!(
+                    "GitHub API rate limit exceeded. Try again in {}.",
+                    format_wait_secs(secs)
+                )
+            });
+        }
+        return Some(format!(
+            "GitHub API rate limit exceeded. Try again after {ra}."
+        ));
+    }
+
+    if let Some(reset) = reset_ts {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let wait = reset.saturating_sub(now);
+        return Some(if wait == 0 {
+            "GitHub API rate limit exceeded. Try again shortly.".into()
+        } else {
+            format!(
+                "GitHub API rate limit exceeded. Try again in {}.",
+                format_wait_secs(wait)
+            )
+        });
+    }
+
+    Some(format!(
+        "GitHub API rate limit exceeded (HTTP {status}). Try again later."
+    ))
+}
+
+fn is_transient_http_status(status: u16) -> bool {
+    matches!(status, 408 | 429 | 500 | 502 | 503 | 504)
+}
+
+fn hash_file_sha256(path: &Path) -> std::io::Result<(String, u64)> {
+    let mut file = File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    let mut total = 0u64;
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        total += n as u64;
+    }
+    Ok((encode_hex_lower(&hasher.finalize()), total))
+}
+
+async fn hash_file_sha256_async(path: PathBuf) -> Option<(String, u64)> {
+    tokio::task::spawn_blocking(move || hash_file_sha256(&path))
+        .await
+        .ok()
+        .and_then(Result::ok)
+}
+
 impl ServicesClient {
     pub async fn check_for_update(&self) -> crate::Result<UpdateCheckOutcome> {
+        self.check_for_update_at(
+            LATEST_RELEASE_API_URL,
+            UpdateTarget::current_platform(),
+            CURRENT_VERSION,
+            &RELEASE_ETAG_CACHE,
+        )
+        .await
+    }
+
+    async fn check_for_update_at(
+        &self,
+        api_url: &str,
+        target: UpdateTarget,
+        current_version: &str,
+        cache: &Mutex<Option<(String, UpdateCheckOutcome)>>,
+    ) -> crate::Result<UpdateCheckOutcome> {
+        let cached_etag = cache.lock().as_ref().map(|(etag, _)| etag.clone());
         let client = self.http();
-        let resp = client
-            .get(LATEST_RELEASE_API_URL)
+        let mut req = client
+            .get(api_url)
             .timeout(Duration::from_secs(20))
             .header(
                 reqwest::header::USER_AGENT,
                 format!("YouTubeRust/{CURRENT_VERSION}"),
             )
             .header(reqwest::header::ACCEPT, "application/vnd.github+json")
-            .header("X-GitHub-Api-Version", "2022-11-28")
-            .send()
-            .await?;
-
+            .header("X-GitHub-Api-Version", "2022-11-28");
+        if let Some(ref etag) = cached_etag {
+            req = req.header(reqwest::header::IF_NONE_MATCH, etag);
+        }
+        let resp = req.send().await?;
         let status = resp.status();
+        let headers = resp.headers().clone();
+
+        if status == reqwest::StatusCode::NOT_MODIFIED {
+            if let Some((_, outcome)) = cache.lock().as_ref() {
+                return Ok(outcome.clone());
+            }
+            return Err(ServiceError::Update(
+                "GitHub API returned 304 Not Modified without a cached release".into(),
+            ));
+        }
+
         let body = resp.text().await?;
+        if matches!(status.as_u16(), 403 | 429)
+            && let Some(msg) = parse_rate_limit_error(status.as_u16(), &headers, &body)
+        {
+            return Err(ServiceError::Update(msg));
+        }
         if !status.is_success() {
             return Err(ServiceError::HttpStatus {
                 status: status.as_u16(),
-                url: LATEST_RELEASE_API_URL.to_string(),
+                url: api_url.to_string(),
                 body: body.chars().take(300).collect(),
             });
         }
 
         let gh: GitHubRelease = serde_json::from_str(&body)?;
-        parse_github_release_outcome(gh, UpdateTarget::current_platform(), CURRENT_VERSION)
+        let outcome = parse_github_release_outcome(gh, target, current_version)?;
+        if let Some(etag) = headers
+            .get(reqwest::header::ETAG)
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            *cache.lock() = Some((etag.to_string(), outcome.clone()));
+        }
+        Ok(outcome)
     }
 
     pub async fn download_and_verify_update<F>(
@@ -425,6 +575,16 @@ impl ServicesClient {
             .ok_or_else(|| {
                 ServiceError::InvalidInput("release asset download URL is missing".into())
             })?;
+        let checksums_url = release
+            .checksums_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                ServiceError::Update(
+                    "Release is missing SHA256SUMS.txt integrity manifest".into(),
+                )
+            })?;
 
         validate_safe_filename(asset_name)?;
         let parsed_url = Url::parse(asset_url)?;
@@ -434,24 +594,86 @@ impl ServicesClient {
                 parsed_url.scheme()
             )));
         }
+        let parsed_cs_url = Url::parse(checksums_url)?;
+        if !matches!(parsed_cs_url.scheme(), "http" | "https") {
+            return Err(ServiceError::InvalidInput(format!(
+                "unsupported checksums URL scheme: {}",
+                parsed_cs_url.scheme()
+            )));
+        }
 
         tokio::fs::create_dir_all(updates_dir).await?;
         let part_path = updates_dir.join(format!("{asset_name}.part"));
         let final_path = updates_dir.join(asset_name);
 
         let client = self.http();
-        if let Err(err) = stream_and_verify_part(
+        let expected_hex = fetch_expected_sha256(&client, &parsed_cs_url, asset_name).await?;
+
+        if final_path.is_file()
+            && let Some((existing_hex, existing_size)) = hash_file_sha256_async(final_path.clone()).await
+            && existing_hex == expected_hex
+        {
+            on_progress(UpdateProgress {
+                stage: UpdateStage::Verifying,
+                downloaded_bytes: existing_size,
+                total_bytes: Some(existing_size),
+            });
+            let _ = tokio::fs::remove_file(&part_path).await;
+            tracing::info!(
+                tag = %release.tag_name,
+                asset = %asset_name,
+                path = %final_path.display(),
+                "reusing verified cached update package"
+            );
+            return Ok(final_path);
+        }
+
+        if part_path.is_file()
+            && let Some((part_hex, part_size)) = hash_file_sha256_async(part_path.clone()).await
+            && part_hex == expected_hex
+        {
+            on_progress(UpdateProgress {
+                stage: UpdateStage::Verifying,
+                downloaded_bytes: part_size,
+                total_bytes: Some(part_size),
+            });
+            tokio::fs::rename(&part_path, &final_path).await?;
+            tracing::info!(
+                tag = %release.tag_name,
+                asset = %asset_name,
+                path = %final_path.display(),
+                "promoted verified partial update package"
+            );
+            return Ok(final_path);
+        }
+
+        let (actual_hex, downloaded_bytes, total_bytes) = match download_asset_part(
             &client,
-            asset_name,
-            parsed_url,
-            release,
+            &parsed_url,
+            release.asset_size,
             &part_path,
             &mut on_progress,
         )
         .await
         {
+            Ok(res) => res,
+            Err(err) => {
+                let _ = tokio::fs::remove_file(&part_path).await;
+                return Err(err);
+            }
+        };
+
+        on_progress(UpdateProgress {
+            stage: UpdateStage::Verifying,
+            downloaded_bytes,
+            total_bytes,
+        });
+
+        if actual_hex != expected_hex {
             let _ = tokio::fs::remove_file(&part_path).await;
-            return Err(err);
+            return Err(ServiceError::Update(format!(
+                "SHA-256 mismatch for {asset_name}: expected {expected_hex}, got {actual_hex}"
+            )));
         }
 
         if let Err(err) = tokio::fs::rename(&part_path, &final_path).await {
@@ -469,121 +691,169 @@ impl ServicesClient {
     }
 }
 
-async fn stream_and_verify_part<F>(
+async fn fetch_expected_sha256(
     client: &reqwest::Client,
+    cs_url: &Url,
     asset_name: &str,
-    asset_url: Url,
-    release: &ReleaseInfo,
-    part_path: &Path,
-    on_progress: &mut F,
-) -> crate::Result<()>
-where
-    F: FnMut(UpdateProgress) + Send,
-{
-    let url_str = asset_url.to_string();
-    let resp = client
-        .get(asset_url)
-        .timeout(Duration::from_secs(600))
-        .header(
-            reqwest::header::USER_AGENT,
-            format!("YouTubeRust/{CURRENT_VERSION}"),
-        )
-        .send()
-        .await?;
-
-    let status = resp.status();
-    if !status.is_success() {
-        let body = resp.text().await.unwrap_or_default();
-        return Err(ServiceError::HttpStatus {
-            status: status.as_u16(),
-            url: url_str,
-            body: body.chars().take(300).collect(),
-        });
-    }
-
-    let total_bytes = resp.content_length().or(release.asset_size);
-    let file = tokio::fs::File::create(part_path).await?;
-    let mut writer = tokio::io::BufWriter::with_capacity(256 * 1024, file);
-    let mut hasher = Sha256::new();
-    let mut downloaded_bytes: u64 = 0;
-    let mut last_reported_bytes: u64 = 0;
-
-    on_progress(UpdateProgress {
-        stage: UpdateStage::Downloading,
-        downloaded_bytes: 0,
-        total_bytes,
-    });
-
-    let mut stream = resp.bytes_stream();
-    while let Some(chunk_res) = stream.next().await {
-        let chunk = chunk_res?;
-        hasher.update(&chunk);
-        writer.write_all(&chunk).await?;
-        downloaded_bytes += chunk.len() as u64;
-
-        if downloaded_bytes - last_reported_bytes >= PROGRESS_NOTIFY_INTERVAL_BYTES {
-            last_reported_bytes = downloaded_bytes;
-            on_progress(UpdateProgress {
-                stage: UpdateStage::Downloading,
-                downloaded_bytes,
-                total_bytes,
-            });
-        }
-    }
-
-    if downloaded_bytes != last_reported_bytes {
-        on_progress(UpdateProgress {
-            stage: UpdateStage::Downloading,
-            downloaded_bytes,
-            total_bytes,
-        });
-    }
-
-    writer.flush().await?;
-    drop(writer);
-
-    on_progress(UpdateProgress {
-        stage: UpdateStage::Verifying,
-        downloaded_bytes,
-        total_bytes,
-    });
-
-    if let Some(checksums_url) = release.checksums_url.as_deref() {
-        let cs_url = Url::parse(checksums_url)?;
-        let cs_resp = client
-            .get(cs_url)
+) -> crate::Result<String> {
+    let url_str = cs_url.to_string();
+    for attempt in 0..2 {
+        let resp = match client
+            .get(cs_url.clone())
             .timeout(Duration::from_secs(30))
             .header(
                 reqwest::header::USER_AGENT,
                 format!("YouTubeRust/{CURRENT_VERSION}"),
             )
             .send()
-            .await?;
-        let cs_status = cs_resp.status();
-        let cs_body = cs_resp.text().await?;
+            .await
+        {
+            Ok(r) => r,
+            Err(e) if attempt == 0 && !e.is_builder() => {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                continue;
+            }
+            Err(e) => return Err(e.into()),
+        };
+        let cs_status = resp.status();
+        let cs_body = match resp.text().await {
+            Ok(t) => t,
+            Err(e) if attempt == 0 && !e.is_builder() => {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                continue;
+            }
+            Err(e) => return Err(e.into()),
+        };
         if !cs_status.is_success() {
+            if attempt == 0 && is_transient_http_status(cs_status.as_u16()) {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                continue;
+            }
             return Err(ServiceError::HttpStatus {
                 status: cs_status.as_u16(),
-                url: checksums_url.to_string(),
+                url: url_str,
                 body: cs_body.chars().take(300).collect(),
             });
         }
-
         let sums = parse_sha256sums(&cs_body);
         let expected_hex = sums.get(asset_name).ok_or_else(|| {
             ServiceError::Update(format!(
                 "SHA256SUMS.txt does not contain checksum for {asset_name}"
             ))
         })?;
-        let actual_hex = encode_hex_lower(&hasher.finalize());
-        if actual_hex != *expected_hex {
-            return Err(ServiceError::Update(format!(
-                "SHA-256 mismatch for {asset_name}: expected {expected_hex}, got {actual_hex}"
-            )));
-        }
+        return Ok(expected_hex.clone());
     }
+    Err(ServiceError::Update(
+        "failed to fetch SHA256SUMS.txt after retry".into(),
+    ))
+}
 
-    Ok(())
+async fn download_asset_part<F>(
+    client: &reqwest::Client,
+    asset_url: &Url,
+    fallback_size: Option<u64>,
+    part_path: &Path,
+    on_progress: &mut F,
+) -> crate::Result<(String, u64, Option<u64>)>
+where
+    F: FnMut(UpdateProgress) + Send,
+{
+    let url_str = asset_url.to_string();
+    for attempt in 0..2 {
+        let resp = match client
+            .get(asset_url.clone())
+            .timeout(Duration::from_secs(600))
+            .header(
+                reqwest::header::USER_AGENT,
+                format!("YouTubeRust/{CURRENT_VERSION}"),
+            )
+            .send()
+            .await
+        {
+            Ok(r) => r,
+            Err(e) if attempt == 0 && !e.is_builder() => {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                continue;
+            }
+            Err(e) => return Err(e.into()),
+        };
+
+        let status = resp.status();
+        if !status.is_success() {
+            let body = resp.text().await.unwrap_or_default();
+            if attempt == 0 && is_transient_http_status(status.as_u16()) {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                continue;
+            }
+            return Err(ServiceError::HttpStatus {
+                status: status.as_u16(),
+                url: url_str,
+                body: body.chars().take(300).collect(),
+            });
+        }
+
+        let total_bytes = resp.content_length().or(fallback_size);
+        let file = tokio::fs::File::create(part_path).await?;
+        let mut writer = tokio::io::BufWriter::with_capacity(256 * 1024, file);
+        let mut hasher = Sha256::new();
+        let mut downloaded_bytes: u64 = 0;
+        let mut last_reported_bytes: u64 = 0;
+
+        on_progress(UpdateProgress {
+            stage: UpdateStage::Downloading,
+            downloaded_bytes: 0,
+            total_bytes,
+        });
+
+        let mut stream = resp.bytes_stream();
+        let mut stream_err: Option<reqwest::Error> = None;
+        while let Some(chunk_res) = stream.next().await {
+            match chunk_res {
+                Ok(chunk) => {
+                    hasher.update(&chunk);
+                    writer.write_all(&chunk).await?;
+                    downloaded_bytes += chunk.len() as u64;
+                    if downloaded_bytes - last_reported_bytes >= PROGRESS_NOTIFY_INTERVAL_BYTES {
+                        last_reported_bytes = downloaded_bytes;
+                        on_progress(UpdateProgress {
+                            stage: UpdateStage::Downloading,
+                            downloaded_bytes,
+                            total_bytes,
+                        });
+                    }
+                }
+                Err(e) => {
+                    stream_err = Some(e);
+                    break;
+                }
+            }
+        }
+
+        if let Some(e) = stream_err {
+            drop(writer);
+            let _ = tokio::fs::remove_file(part_path).await;
+            if attempt == 0 && !e.is_builder() {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                continue;
+            }
+            return Err(e.into());
+        }
+
+        if downloaded_bytes != last_reported_bytes {
+            on_progress(UpdateProgress {
+                stage: UpdateStage::Downloading,
+                downloaded_bytes,
+                total_bytes,
+            });
+        }
+
+        writer.flush().await?;
+        drop(writer);
+        return Ok((encode_hex_lower(&hasher.finalize()), downloaded_bytes, total_bytes));
+    }
+    Err(ServiceError::Update(
+        "failed to download update asset after retry".into(),
+    ))
 }
 
 fn normalize_archive_entry_path(raw: &str) -> crate::Result<String> {
@@ -1113,15 +1383,34 @@ pub fn extract_tar_gz_entry(
     )))
 }
 
+#[cfg(any(target_os = "windows", target_os = "linux", test))]
+fn is_dir_writable(dir: &Path) -> bool {
+    let seq = TEMP_COUNTER.fetch_add(1, AtomicOrdering::Relaxed);
+    let probe = dir.join(format!(".youtuberust-write-check-{}-{seq}", std::process::id()));
+    match File::create(&probe) {
+        Ok(f) => {
+            drop(f);
+            let _ = std::fs::remove_file(&probe);
+            true
+        }
+        Err(_) => false,
+    }
+}
+
 #[cfg(target_os = "windows")]
-fn escape_cmd_path(path: &Path) -> crate::Result<String> {
+fn validate_cmd_arg_path(path: &Path) -> crate::Result<String> {
     let s = path.to_string_lossy();
     if s.contains(['\r', '\n', '"']) {
         return Err(ServiceError::InvalidInput(format!(
             "path contains invalid characters for update script: {s}"
         )));
     }
-    Ok(s.replace('%', "%%"))
+    Ok(s.into_owned())
+}
+
+#[cfg(target_os = "windows")]
+fn escape_cmd_path(path: &Path) -> crate::Result<String> {
+    Ok(validate_cmd_arg_path(path)?.replace('%', "%%"))
 }
 
 #[cfg(target_os = "windows")]
@@ -1154,13 +1443,14 @@ fn build_windows_swap_script(
          exit /b 1\r\n\
          :moved_old\r\n\
          move /Y \"%STAGED%\" \"%TARGET%\" >nul 2>&1\r\n\
-         if errorlevel 1 (\r\n\
-           if exist \"%BACKUP%\" move /Y \"%BACKUP%\" \"%TARGET%\" >nul 2>&1\r\n\
-           exit /b 1\r\n\
-         )\r\n\
+         if errorlevel 1 goto :rollback\r\n\
          del /F /Q \"%BACKUP%\" >nul 2>&1\r\n\
          del /F /Q \"%ARCHIVE%\" >nul 2>&1\r\n\
          start \"\" \"%TARGET%\"\r\n\
+         (goto) 2>nul & del /F /Q \"%~f0\"\r\n\
+         :rollback\r\n\
+         if exist \"%BACKUP%\" move /Y \"%BACKUP%\" \"%TARGET%\" >nul 2>&1\r\n\
+         if exist \"%TARGET%\" start \"\" \"%TARGET%\"\r\n\
          (goto) 2>nul & del /F /Q \"%~f0\"\r\n"
     ))
 }
@@ -1173,20 +1463,39 @@ fn apply_windows_update(
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
+    let target_exe = std::env::current_exe()?;
+    let Some(exe_dir) = target_exe.parent() else {
+        return Ok(InstalledAction::DownloadedFile {
+            path: downloaded_path.to_path_buf(),
+            needs_android_install: false,
+            open_with_os: false,
+        });
+    };
+    if !is_dir_writable(exe_dir) {
+        tracing::info!(
+            dir = %exe_dir.display(),
+            "install directory is not writable; returning archive for manual update"
+        );
+        return Ok(InstalledAction::DownloadedFile {
+            path: downloaded_path.to_path_buf(),
+            needs_android_install: false,
+            open_with_os: false,
+        });
+    }
+
     std::fs::create_dir_all(updates_dir)?;
     let staged_exe = updates_dir.join("staged-YouTubeRust.exe");
     extract_zip_entry(downloaded_path, "YouTubeRust.exe", &staged_exe)?;
 
-    let target_exe = std::env::current_exe()?;
     let script_path = updates_dir.join("apply_update.cmd");
     let script_content = build_windows_swap_script(&target_exe, &staged_exe, downloaded_path)?;
     std::fs::write(&script_path, script_content)?;
 
-    let quoted_script = escape_cmd_path(&script_path)?;
+    let raw_script = validate_cmd_arg_path(&script_path)?;
     std::process::Command::new("cmd.exe")
         .arg("/S")
         .arg("/C")
-        .raw_arg(format!("\"\"{quoted_script}\"\""))
+        .raw_arg(format!("\"\"{raw_script}\"\""))
         .creation_flags(CREATE_NO_WINDOW)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
@@ -1195,19 +1504,6 @@ fn apply_windows_update(
 
     tracing::info!(script = %script_path.display(), "scheduled Windows binary swap");
     Ok(InstalledAction::WindowsSwapScheduled { script_path })
-}
-
-#[cfg(target_os = "linux")]
-fn is_dir_writable(dir: &Path) -> bool {
-    let probe = dir.join(format!(".youtuberust-write-check-{}", std::process::id()));
-    match File::create(&probe) {
-        Ok(f) => {
-            drop(f);
-            let _ = std::fs::remove_file(&probe);
-            true
-        }
-        Err(_) => false,
-    }
 }
 
 #[cfg(target_os = "linux")]
@@ -1326,15 +1622,37 @@ pub fn apply_downloaded_update(
     }
 }
 
-pub fn cleanup_old_update_files(updates_dir: &Path) {
+fn extract_archive_version(filename: &str) -> Option<&str> {
+    let rest = filename.strip_prefix("YouTubeRust-")?;
+    if !rest.starts_with(['v', 'V']) {
+        return None;
+    }
+    let stem = [".tar.gz", ".apk", ".dmg", ".deb", ".zip"]
+        .iter()
+        .find_map(|ext| rest.strip_suffix(ext))?;
+    for marker in ["-windows-", "-linux-", "-macos-", "-android-", "-ios-"] {
+        if let Some((ver, _)) = stem.split_once(marker)
+            && parse_semver(ver).is_some()
+        {
+            return Some(ver);
+        }
+    }
+    let first = stem.split('-').next()?;
+    parse_semver(first).map(|_| first)
+}
+
+fn cleanup_old_update_files_for_version(updates_dir: &Path, current_version: &str) {
     if let Ok(entries) = std::fs::read_dir(updates_dir) {
         for entry in entries.flatten() {
             let name = entry.file_name();
             let s = name.to_string_lossy();
+            let is_stale_archive = extract_archive_version(&s)
+                .is_some_and(|ver| !is_newer_version(current_version, ver));
             if s.ends_with(".part")
                 || s == "apply_update.cmd"
                 || s.starts_with("staged-")
                 || s.ends_with(".tmp")
+                || is_stale_archive
             {
                 let _ = std::fs::remove_file(entry.path());
             }
@@ -1348,6 +1666,10 @@ pub fn cleanup_old_update_files(updates_dir: &Path) {
             let _ = std::fs::remove_file(old_exe);
         }
     }
+}
+
+pub fn cleanup_old_update_files(updates_dir: &Path) {
+    cleanup_old_update_files_for_version(updates_dir, CURRENT_VERSION);
 }
 
 #[cfg(test)]
@@ -1710,18 +2032,27 @@ mod tests {
         let part = dir.join("YouTubeRust.zip.part");
         let cmd = dir.join("apply_update.cmd");
         let staged = dir.join("staged-YouTubeRust.exe");
-        let keep = dir.join("YouTubeRust-v0.1.8-windows-x86_64.zip");
+        let old_zip = dir.join("YouTubeRust-v0.1.8-windows-x86_64.zip");
+        let cur_apk = dir.join("YouTubeRust-v0.1.17-android-arm64.apk");
+        let newer_zip = dir.join("YouTubeRust-v99.0.0-windows-x86_64.zip");
+        let unrelated = dir.join("notes.txt");
 
         std::fs::write(&part, b"partial").unwrap();
         std::fs::write(&cmd, b"@echo off").unwrap();
         std::fs::write(&staged, b"exe").unwrap();
-        std::fs::write(&keep, b"zip").unwrap();
+        std::fs::write(&old_zip, b"old").unwrap();
+        std::fs::write(&cur_apk, b"cur").unwrap();
+        std::fs::write(&newer_zip, b"new").unwrap();
+        std::fs::write(&unrelated, b"keep").unwrap();
 
-        cleanup_old_update_files(&dir);
+        cleanup_old_update_files_for_version(&dir, "0.1.17");
         assert!(!part.exists());
         assert!(!cmd.exists());
         assert!(!staged.exists());
-        assert!(keep.exists());
+        assert!(!old_zip.exists());
+        assert!(!cur_apk.exists());
+        assert!(newer_zip.exists());
+        assert!(unrelated.exists());
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1835,5 +2166,142 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&bad_dir);
+    }
+
+    #[tokio::test]
+    async fn download_rejects_missing_checksums_and_reuses_cached_verified_file() {
+        let dir = temp_test_dir("cached_reuse");
+        let payload = vec![b'Z'; 4096];
+        let digest = encode_hex_lower(&Sha256::digest(&payload));
+        let asset_name = "YouTubeRust-v99.0.0-windows-x86_64.zip";
+        let final_path = dir.join(asset_name);
+        std::fs::write(&final_path, &payload).unwrap();
+
+        let client = ServicesClient::new(reqwest::Client::new());
+        let missing_cs_release = ReleaseInfo {
+            tag_name: "v99.0.0".into(),
+            version: "99.0.0".into(),
+            name: "YouTubeRust v99.0.0".into(),
+            body: String::new(),
+            html_url: RELEASES_PAGE_URL.into(),
+            published_at: None,
+            asset_name: Some(asset_name.into()),
+            asset_url: Some("http://127.0.0.1:9/unreachable.zip".into()),
+            asset_size: Some(payload.len() as u64),
+            checksums_url: None,
+        };
+        let err = client
+            .download_and_verify_update(&missing_cs_release, &dir, |_| {})
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ServiceError::Update(ref m) if m.contains("SHA256SUMS.txt")));
+
+        let mut routes = HashMap::new();
+        routes.insert(
+            "/SHA256SUMS.txt".to_string(),
+            (200, format!("{digest}  {asset_name}\n").into_bytes()),
+        );
+        let base_url = serve_once_responses(routes, 1).await;
+        let cached_release = ReleaseInfo {
+            checksums_url: Some(format!("{base_url}/SHA256SUMS.txt")),
+            ..missing_cs_release
+        };
+        let mut stages = Vec::new();
+        let out = client
+            .download_and_verify_update(&cached_release, &dir, |p| stages.push(p))
+            .await
+            .unwrap();
+        assert_eq!(out, final_path);
+        assert!(stages.iter().all(|p| p.stage == UpdateStage::Verifying));
+        assert_eq!(stages.len(), 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn check_for_update_uses_etag_cache_and_parses_rate_limits() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt as _};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let body = serde_json::json!({
+            "tag_name": "v99.0.0",
+            "name": "YouTubeRust v99.0.0",
+            "body": "Notes",
+            "html_url": "https://github.com/PhamTriHien/YouTubeRust/releases/tag/v99.0.0",
+            "draft": false,
+            "prerelease": false,
+            "assets": [
+                {
+                    "name": "YouTubeRust-v99.0.0-windows-x86_64.zip",
+                    "browser_download_url": "https://example.com/app.zip",
+                    "size": 1024
+                },
+                {
+                    "name": "SHA256SUMS.txt",
+                    "browser_download_url": "https://example.com/SHA256SUMS.txt",
+                    "size": 128
+                }
+            ]
+        })
+        .to_string();
+
+        let srv = tokio::spawn(async move {
+            for step in 0..3 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let resp = match step {
+                    0 => format!(
+                        "HTTP/1.1 200 OK\r\nETag: W/\"rel-99\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    ),
+                    1 => {
+                        assert!(req.to_ascii_lowercase().contains("if-none-match: w/\"rel-99\""));
+                        "HTTP/1.1 304 Not Modified\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
+                    }
+                    _ => "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 120\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string(),
+                };
+                sock.write_all(resp.as_bytes()).await.unwrap();
+            }
+        });
+
+        let client = ServicesClient::new(reqwest::Client::new());
+        let cache = Mutex::new(None);
+        let url = format!("http://{addr}/releases/latest");
+        let first = client
+            .check_for_update_at(&url, UpdateTarget::WindowsX86_64, "0.1.17", &cache)
+            .await
+            .unwrap();
+        let second = client
+            .check_for_update_at(&url, UpdateTarget::WindowsX86_64, "0.1.17", &cache)
+            .await
+            .unwrap();
+        assert_eq!(first, second);
+        assert!(matches!(first, UpdateCheckOutcome::UpdateAvailable(_)));
+
+        let err = client
+            .check_for_update_at(&url, UpdateTarget::WindowsX86_64, "0.1.17", &cache)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ServiceError::Update(ref m) if m.contains("rate limit") && m.contains("2m")));
+        srv.await.unwrap();
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_swap_script_escapes_percent_inside_body_and_relaunches_on_rollback() {
+        let target = Path::new(r"C:\Users\100%User\YouTubeRust.exe");
+        let staged = Path::new(r"C:\Users\100%User\updates\staged-YouTubeRust.exe");
+        let archive = Path::new(r"C:\Users\100%User\updates\YouTubeRust-v0.1.18-windows-x86_64.zip");
+        let script = build_windows_swap_script(target, staged, archive).unwrap();
+        assert!(script.contains(r#"set "TARGET=C:\Users\100%%User\YouTubeRust.exe""#));
+        assert!(script.contains("if errorlevel 1 goto :rollback"));
+        assert!(script.contains(":rollback\r\n"));
+        assert!(script.contains("if exist \"%TARGET%\" start \"\" \"%TARGET%\""));
+        assert_eq!(
+            validate_cmd_arg_path(Path::new(r"C:\Users\100%User\apply_update.cmd")).unwrap(),
+            r"C:\Users\100%User\apply_update.cmd"
+        );
     }
 }

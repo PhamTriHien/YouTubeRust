@@ -47,7 +47,21 @@ pub fn import_settings_bytes(store: &Store, raw: &[u8]) -> Result<()> {
     };
 
     let parsed = settings_from_value(settings_val);
-    store.update_settings(|s| *s = parsed)?;
+    store.update_settings(|s| {
+        let window_width = s.window_width;
+        let window_height = s.window_height;
+        let window_x = s.window_x;
+        let window_y = s.window_y;
+        let window_maximized = s.window_maximized;
+        let minimize_to_tray = s.minimize_to_tray;
+        *s = parsed;
+        s.window_width = window_width;
+        s.window_height = window_height;
+        s.window_x = window_x;
+        s.window_y = window_y;
+        s.window_maximized = window_maximized;
+        s.minimize_to_tray = minimize_to_tray;
+    })?;
     Ok(())
 }
 
@@ -143,5 +157,47 @@ mod tests {
         assert!(import_settings_bytes(&store, b"{\"subscriptions\": []}").is_err());
         assert!(import_settings_bytes(&store, b"{\"settings\": []}").is_err());
         assert!(import_settings_bytes(&store, &[0xFF, 0xFE]).is_err());
+    }
+
+    #[test]
+    fn import_preserves_local_window_geometry_and_tray_setting() {
+        let dir = TempDir::new("port_preserve_geom");
+        let store = Store::open(dir.path().to_path_buf()).unwrap();
+        store
+            .update_settings(|s| {
+                s.window_width = 1720;
+                s.window_height = 980;
+                s.window_x = Some(80);
+                s.window_y = Some(40);
+                s.window_maximized = true;
+                s.minimize_to_tray = true;
+            })
+            .unwrap();
+
+        let incoming = json!({
+            "youtuberust": 3,
+            "settings": {
+                "theme": "light",
+                "language": "fr",
+                "window_width": 800,
+                "window_height": 600,
+                "window_x": 0,
+                "window_y": 0,
+                "window_maximized": false,
+                "minimize_to_tray": false
+            }
+        });
+        let raw = serde_json::to_vec(&incoming).unwrap();
+        import_settings_bytes(&store, &raw).unwrap();
+
+        let snap = store.settings_snapshot();
+        assert_eq!(snap.theme, "light");
+        assert_eq!(snap.language, "fr");
+        assert_eq!(snap.window_width, 1720);
+        assert_eq!(snap.window_height, 980);
+        assert_eq!(snap.window_x, Some(80));
+        assert_eq!(snap.window_y, Some(40));
+        assert!(snap.window_maximized);
+        assert!(snap.minimize_to_tray);
     }
 }

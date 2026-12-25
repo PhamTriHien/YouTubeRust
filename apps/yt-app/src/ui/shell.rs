@@ -132,31 +132,66 @@ pub(crate) fn observe_infinite_sentinel(sentinel_id: &str) -> document::Eval {
     ))
 }
 
-fn is_schemeless_yt_domain(trimmed: &str) -> bool {
-    let host = trimmed
-        .split(['/', '?', '#'])
+fn is_youtube_host(host: &str) -> bool {
+    let h = host.to_ascii_lowercase();
+    h == "youtube.com"
+        || h == "youtu.be"
+        || h == "youtube-nocookie.com"
+        || h.ends_with(".youtube.com")
+        || h.ends_with(".youtube-nocookie.com")
+}
+
+fn extract_http_host(raw: &str) -> Option<&str> {
+    let after_scheme = if raw
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case("http://"))
+    {
+        raw.get(7..)?
+    } else if raw
+        .get(..8)
+        .is_some_and(|p| p.eq_ignore_ascii_case("https://"))
+    {
+        raw.get(8..)?
+    } else {
+        return None;
+    };
+    let authority = after_scheme.split(['/', '?', '#']).next()?;
+    let host_port = authority.rsplit('@').next().unwrap_or(authority);
+    let host = host_port
+        .split(':')
         .next()
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    matches!(
-        host.as_str(),
-        "youtube.com"
-            | "www.youtube.com"
-            | "m.youtube.com"
-            | "music.youtube.com"
-            | "studio.youtube.com"
-            | "youtu.be"
-    )
+        .unwrap_or(host_port)
+        .trim_end_matches('.');
+    (!host.is_empty() && !host.contains(char::is_whitespace)).then_some(host)
+}
+
+fn is_schemeless_yt_domain(trimmed: &str) -> bool {
+    if trimmed.contains(char::is_whitespace) {
+        return false;
+    }
+    let authority = trimmed.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.contains('@') {
+        return false;
+    }
+    let host = authority
+        .split(':')
+        .next()
+        .unwrap_or(authority)
+        .trim_end_matches('.');
+    is_youtube_host(host)
 }
 
 fn normalize_youtube_input(trimmed: &str) -> Option<String> {
-    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
-        return Some(trimmed.to_string());
+    if trimmed.contains(char::is_whitespace) {
+        return None;
+    }
+    if let Some(host) = extract_http_host(trimmed) {
+        return is_youtube_host(host).then(|| trimmed.to_string());
     }
     if is_schemeless_yt_domain(trimmed) {
         return Some(format!("https://{trimmed}"));
     }
-    if trimmed.starts_with('@') && trimmed.len() > 1 && !trimmed.contains(char::is_whitespace) {
+    if trimmed.starts_with('@') && trimmed.len() > 1 {
         return Some(format!("https://www.youtube.com/{trimmed}"));
     }
     None
@@ -300,6 +335,7 @@ pub fn TopBar() -> Element {
             && *query.peek() != *q
         {
             query.set(q.clone());
+            suggests.write().clear();
         }
         let next_seq = *seq.peek() + 1;
         seq.set(next_seq);
@@ -844,21 +880,59 @@ pub fn TopBar() -> Element {
                                         onclick: {
                                             let yt = ctx.yt.clone();
                                             move |_| {
-                                                let mut params_list = Vec::new();
-                                                for entry in notifs.write().iter_mut() {
+                                                let prev_unseen = *auth.unseen_notifs.peek();
+                                                let nseq = *notif_req_seq.peek();
+                                                let expected_gen = yt.auth_generation();
+                                                let mut targets: Vec<(usize, String, String)> = Vec::new();
+                                                for (idx, entry) in notifs.write().iter_mut().enumerate() {
                                                     if !entry.is_read {
                                                         entry.is_read = true;
                                                         if let Some(p) = entry.record_click_params.clone() {
-                                                            params_list.push(p);
+                                                            targets.push((idx, entry.id.clone(), p));
                                                         }
                                                     }
                                                 }
                                                 auth.unseen_notifs.set(0);
-                                                if !params_list.is_empty() {
+                                                notifs_error.set(None);
+                                                if !targets.is_empty() {
                                                     let yt = yt.clone();
+                                                    let mut nav_toast = nav;
                                                     spawn(async move {
-                                                        for params in params_list {
-                                                            let _ = yt.mark_notification_read(&params).await;
+                                                        let mut failed: Vec<(usize, String)> = Vec::new();
+                                                        let mut succeeded = 0u64;
+                                                        let mut last_err: Option<String> = None;
+                                                        for (idx, id, params) in targets {
+                                                            match yt.mark_notification_read(&params).await {
+                                                                Ok(()) => succeeded += 1,
+                                                                Err(err) => {
+                                                                    failed.push((idx, id));
+                                                                    last_err = Some(err.to_string());
+                                                                }
+                                                            }
+                                                        }
+                                                        if let Some(err_msg) = last_err
+                                                            && yt.auth_generation() == expected_gen
+                                                        {
+                                                            let failed_count = failed.len() as u64;
+                                                            if *notif_req_seq.peek() == nseq {
+                                                                let mut list = notifs.write();
+                                                                for (idx, id) in failed {
+                                                                    if !id.is_empty() {
+                                                                        if let Some(entry) = list.iter_mut().find(|n| n.id == id) {
+                                                                            entry.is_read = false;
+                                                                        }
+                                                                    } else if let Some(entry) = list.get_mut(idx) {
+                                                                        entry.is_read = false;
+                                                                    }
+                                                                }
+                                                                notifs_error.set(Some(err_msg.clone()));
+                                                            }
+                                                            auth.unseen_notifs.set(
+                                                                prev_unseen
+                                                                    .saturating_sub(succeeded)
+                                                                    .max(failed_count),
+                                                            );
+                                                            nav_toast.show_toast(err_msg, true);
                                                         }
                                                     });
                                                 }
@@ -941,7 +1015,11 @@ pub fn TopBar() -> Element {
                                                         });
                                                     }
                                                     Some(NotificationTarget::Url(url)) => {
-                                                        open_external_url(&url);
+                                                        if let Some(resolved) = parse_youtube_url(&url) {
+                                                            navigate_resolved(&mut nav, resolved);
+                                                        } else {
+                                                            open_external_url(&url);
+                                                        }
                                                     }
                                                     None => {
                                                         if let Some(vid) = fallback_vid.clone() {
@@ -1570,10 +1648,21 @@ pub fn TopBar() -> Element {
                                             if let Some(id) = active_id {
                                                 crate::account_ops::sign_out_account(&ctx_out, auth, nav, &id).await;
                                             } else {
+                                                ctx_out.uploads.on_account_changed(None);
+                                                for job in ctx_out.uploads.snapshot() {
+                                                    if matches!(
+                                                        job.status,
+                                                        yt_store::uploads::UploadStatus::Queued
+                                                            | yt_store::uploads::UploadStatus::Uploading
+                                                    ) {
+                                                        ctx_out.uploads.pause(&job.id);
+                                                    }
+                                                }
                                                 let _ = ctx_out.yt.sign_out().await;
                                                 ctx_out.yt.clear_stream_cache();
                                                 ctx_out.store.clear_caches();
                                                 ctx_out.proxy.clear_remote_entries();
+                                                auth.active_uploads.set(ctx_out.uploads.active_count());
                                                 auth.sync_status.set(None);
                                                 auth.clear_cloud_data();
                                                 auth.refresh_from_client(&ctx_out.yt, &ctx_out.store);

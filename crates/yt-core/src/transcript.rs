@@ -5,7 +5,12 @@ use serde_json::Value;
 use std::fmt::Write;
 
 pub fn build_timedtext_url(base_url: &str, fmt: &str, tlang: Option<&str>) -> String {
+    build_timedtext_url_opt(base_url, Some(fmt), tlang)
+}
+
+fn build_timedtext_url_opt(base_url: &str, fmt: Option<&str>, tlang: Option<&str>) -> String {
     let drop_tlang = tlang.is_some();
+    let fmt_clean = fmt.map(str::trim).filter(|f| !f.is_empty());
     let tlang_clean = tlang.map(str::trim).filter(|l| !l.is_empty());
 
     if let Ok(mut parsed) = url::Url::parse(base_url) {
@@ -15,12 +20,14 @@ pub fn build_timedtext_url(base_url: &str, fmt: &str, tlang: Option<&str>) -> St
             .map(|(k, v)| (k.into_owned(), v.into_owned()))
             .collect();
         parsed.set_query(None);
-        {
+        if !retained.is_empty() || fmt_clean.is_some() || tlang_clean.is_some() {
             let mut qp = parsed.query_pairs_mut();
             for (k, v) in retained {
                 qp.append_pair(&k, &v);
             }
-            qp.append_pair("fmt", fmt);
+            if let Some(f) = fmt_clean {
+                qp.append_pair("fmt", f);
+            }
             if let Some(lang) = tlang_clean {
                 qp.append_pair("tlang", lang);
             }
@@ -45,11 +52,17 @@ pub fn build_timedtext_url(base_url: &str, fmt: &str, tlang: Option<&str>) -> St
     let enc = |s: &str| -> String {
         url::form_urlencoded::byte_serialize(s.as_bytes()).collect()
     };
-    pairs.push(format!("fmt={}", enc(fmt)));
+    if let Some(f) = fmt_clean {
+        pairs.push(format!("fmt={}", enc(f)));
+    }
     if let Some(lang) = tlang_clean {
         pairs.push(format!("tlang={}", enc(lang)));
     }
-    let mut out = format!("{path}?{}", pairs.join("&"));
+    let mut out = if pairs.is_empty() {
+        path.to_string()
+    } else {
+        format!("{path}?{}", pairs.join("&"))
+    };
     if let Some(f) = frag {
         out.push('#');
         out.push_str(f);
@@ -222,6 +235,14 @@ fn strip_vtt_tags(input: &str) -> String {
 }
 
 fn parse_xml(body: &str) -> Vec<TranscriptCue> {
+    let legacy = parse_xml_text_cues(body);
+    if !legacy.is_empty() {
+        return legacy;
+    }
+    parse_xml_srv3_cues(body)
+}
+
+fn parse_xml_text_cues(body: &str) -> Vec<TranscriptCue> {
     let mut cues = Vec::new();
     let mut rest = body;
     while let Some(pos) = rest.find("<text") {
@@ -265,6 +286,66 @@ fn parse_xml(body: &str) -> Vec<TranscriptCue> {
             });
         }
         rest = &content[close + 7..];
+    }
+    cues
+}
+
+fn parse_xml_srv3_cues(body: &str) -> Vec<TranscriptCue> {
+    let scope = if let Some(b_start) = body.find("<body") {
+        let after_body = &body[b_start + 5..];
+        if let Some(gt) = after_body.find('>') {
+            let inner = &after_body[gt + 1..];
+            match inner.find("</body>") {
+                Some(end) => &inner[..end],
+                None => inner,
+            }
+        } else {
+            body
+        }
+    } else {
+        body
+    };
+
+    let mut cues = Vec::new();
+    let mut rest = scope;
+    while let Some(pos) = rest.find("<p") {
+        let after = &rest[pos + 2..];
+        let Some(first) = after.chars().next() else {
+            break;
+        };
+        if first != '>' && !first.is_whitespace() {
+            rest = after;
+            continue;
+        }
+        let Some(gt) = after.find('>') else {
+            break;
+        };
+        let attrs = &after[..gt];
+        if attrs.trim_end().ends_with('/') {
+            rest = &after[gt + 1..];
+            continue;
+        }
+        let content = &after[gt + 1..];
+        let Some(close) = content.find("</p>") else {
+            break;
+        };
+        if let Some(start_ms) = extract_xml_attr(attrs, "t").and_then(|s| s.parse::<u64>().ok()) {
+            let dur_ms = extract_xml_attr(attrs, "d")
+                .and_then(|d| d.parse::<u64>().ok())
+                .unwrap_or(0);
+            let end_ms = start_ms.saturating_add(dur_ms);
+            let stripped = strip_vtt_tags(&content[..close]);
+            let decoded = decode_html_entities(&stripped);
+            let text = normalize_whitespace(&decoded);
+            if !text.is_empty() {
+                cues.push(TranscriptCue {
+                    start_ms,
+                    end_ms,
+                    text,
+                });
+            }
+        }
+        rest = &content[close + 4..];
     }
     cues
 }
@@ -341,19 +422,23 @@ fn format_timestamp(ms: u64, sep: char) -> String {
 }
 
 impl Transcript {
+    fn effective_cue_end_ms(&self, idx: usize, cue: &TranscriptCue) -> u64 {
+        if cue.end_ms <= cue.start_ms {
+            match self.cues.get(idx + 1) {
+                Some(next) if next.start_ms > cue.start_ms => {
+                    next.start_ms.min(cue.start_ms.saturating_add(2500))
+                }
+                _ => cue.start_ms.saturating_add(2000),
+            }
+        } else {
+            cue.end_ms
+        }
+    }
+
     pub fn to_vtt(&self) -> String {
         let mut out = String::from("WEBVTT\n\n");
         for (idx, cue) in self.cues.iter().enumerate() {
-            let end_ms = if cue.end_ms <= cue.start_ms {
-                match self.cues.get(idx + 1) {
-                    Some(next) if next.start_ms > cue.start_ms => {
-                        next.start_ms.min(cue.start_ms.saturating_add(2500))
-                    }
-                    _ => cue.start_ms.saturating_add(2000),
-                }
-            } else {
-                cue.end_ms
-            };
+            let end_ms = self.effective_cue_end_ms(idx, cue);
             let _ = writeln!(out, "{}", idx + 1);
             let _ = writeln!(
                 out,
@@ -369,12 +454,13 @@ impl Transcript {
     pub fn to_srt(&self) -> String {
         let mut out = String::new();
         for (idx, cue) in self.cues.iter().enumerate() {
+            let end_ms = self.effective_cue_end_ms(idx, cue);
             let _ = writeln!(out, "{}", idx + 1);
             let _ = writeln!(
                 out,
                 "{} --> {}",
                 format_timestamp(cue.start_ms, ','),
-                format_timestamp(cue.end_ms, ',')
+                format_timestamp(end_ms, ',')
             );
             let _ = writeln!(out, "{}\n", cue.text.trim());
         }
@@ -407,31 +493,79 @@ impl YtClient {
                 "caption track has no URL".into(),
             ));
         }
-        let url = build_timedtext_url(raw_url, "json3", translate_lang);
-        let mut req = self.http_client().get(&url);
-        if let Some(cookie) = self.web_cookie_header() {
-            req = req.header("Cookie", cookie);
-        }
-        let resp = req.send().await?;
-        let status = resp.status().as_u16();
-        let body = resp.text().await?;
-        if status >= 400 {
-            return Err(YtError::HttpStatus {
-                status,
-                url,
-                body: body.chars().take(300).collect(),
-            });
-        }
-        let cues = parse_transcript(&body);
         let lang = translate_lang
             .map(str::trim)
             .filter(|l| !l.is_empty())
             .unwrap_or(&track.lang)
             .to_string();
+        let cookie = self.web_cookie_header();
+        let formats: [Option<&str>; 4] = [Some("json3"), Some("vtt"), Some("srv3"), None];
+        let mut saw_ok_empty = false;
+        let mut last_http_err: Option<YtError> = None;
+
+        for fmt in formats {
+            let url = build_timedtext_url_opt(raw_url, fmt, translate_lang);
+            let mut req = self.http_client().get(&url);
+            if let Some(ref c) = cookie {
+                req = req.header("Cookie", c);
+            }
+            let resp = match req.send().await {
+                Ok(r) => r,
+                Err(e) if saw_ok_empty => {
+                    tracing::debug!(?fmt, error = %e, "timedtext fallback request failed");
+                    continue;
+                }
+                Err(e) => return Err(e.into()),
+            };
+            let status = resp.status().as_u16();
+            let body = match resp.text().await {
+                Ok(b) => b,
+                Err(e) if saw_ok_empty => {
+                    tracing::debug!(?fmt, error = %e, "timedtext fallback body read failed");
+                    continue;
+                }
+                Err(e) => return Err(e.into()),
+            };
+            if status >= 400 {
+                let err = YtError::HttpStatus {
+                    status,
+                    url,
+                    body: body.chars().take(300).collect(),
+                };
+                if matches!(status, 400 | 404) {
+                    last_http_err = Some(err);
+                    continue;
+                }
+                if saw_ok_empty {
+                    continue;
+                }
+                return Err(err);
+            }
+            saw_ok_empty = true;
+            let cues = parse_transcript(&body);
+            if !cues.is_empty() {
+                return Ok(Transcript {
+                    lang,
+                    name: track.name.clone(),
+                    cues,
+                });
+            }
+        }
+
+        if saw_ok_empty {
+            return Ok(Transcript {
+                lang,
+                name: track.name.clone(),
+                cues: Vec::new(),
+            });
+        }
+        if let Some(err) = last_http_err {
+            return Err(err);
+        }
         Ok(Transcript {
             lang,
             name: track.name.clone(),
-            cues,
+            cues: Vec::new(),
         })
     }
 }
@@ -577,5 +711,97 @@ Second &lt;line&gt;
         assert!(vtt.contains("00:00:01.000 --> 00:00:02.500\nFirst zero"));
         assert!(vtt.contains("00:00:02.500 --> 00:00:05.000\nSecond zero"));
         assert!(vtt.contains("00:00:10.000 --> 00:00:12.000\nLast inverted"));
+
+        let srt = t.to_srt();
+        assert!(srt.contains("00:00:01,000 --> 00:00:02,500\nFirst zero"));
+        assert!(srt.contains("00:00:02,500 --> 00:00:05,000\nSecond zero"));
+        assert!(srt.contains("00:00:10,000 --> 00:00:12,000\nLast inverted"));
+    }
+
+    #[test]
+    fn parses_srv3_xml_with_nested_segments_and_direct_text() {
+        let srv3 = r#"<?xml version="1.0" encoding="utf-8" ?>
+<timedtext format="3">
+<head><pen id="0" /><ws id="0" /></head>
+<body>
+<p t="1200" d="2300" w="1"><s ac="0">Hello</s><s t="400" ac="0"> &amp; &lt;world&gt;!</s></p>
+<p t="4000" d="1500">Direct &quot;line&quot; &#39;2&#39;</p>
+<p t="5500" d="500" />
+<p t="6000"><s>Zero dur</s></p>
+<p w="1">No timestamp</p>
+</body>
+</timedtext>"#;
+        let cues = parse_transcript(srv3);
+        assert_eq!(cues.len(), 3);
+        assert_eq!(
+            cues[0],
+            TranscriptCue {
+                start_ms: 1200,
+                end_ms: 3500,
+                text: "Hello & <world>!".into(),
+            }
+        );
+        assert_eq!(
+            cues[1],
+            TranscriptCue {
+                start_ms: 4000,
+                end_ms: 5500,
+                text: "Direct \"line\" '2'".into(),
+            }
+        );
+        assert_eq!(
+            cues[2],
+            TranscriptCue {
+                start_ms: 6000,
+                end_ms: 6000,
+                text: "Zero dur".into(),
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn fetch_transcript_falls_back_from_empty_json3_to_vtt_and_srv3() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            for _ in 0..3 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 2048];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let line = req.lines().next().unwrap_or("");
+                let body = if line.contains("fmt=json3") {
+                    r#"{"events":[]}"#.to_string()
+                } else if line.contains("fmt=vtt") {
+                    String::new()
+                } else {
+                    r#"<timedtext format="3"><body><p t="500" d="1000"><s>Fallback ok</s></p></body></timedtext>"#.to_string()
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                sock.write_all(resp.as_bytes()).await.unwrap();
+            }
+        });
+
+        let client = YtClient::new(Default::default()).unwrap();
+        let track = CaptionTrack {
+            lang: "en".into(),
+            name: "English".into(),
+            base_url: format!("http://{addr}/api/timedtext?v=dQw4w9WgXcQ&lang=en"),
+            url: String::new(),
+            auto: false,
+            is_translatable: false,
+        };
+        let tr = client.fetch_transcript(&track, None).await.unwrap();
+        assert_eq!(tr.cues.len(), 1);
+        assert_eq!(tr.cues[0].text, "Fallback ok");
+        assert_eq!(tr.cues[0].start_ms, 500);
+        assert_eq!(tr.cues[0].end_ms, 1500);
+        srv.await.unwrap();
     }
 }

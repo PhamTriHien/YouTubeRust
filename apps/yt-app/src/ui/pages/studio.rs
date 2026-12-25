@@ -655,7 +655,7 @@ pub fn StudioPage(initial_tab: String) -> Element {
     let mut videos_loading_more = use_signal(|| false);
     let mut videos_err = use_signal(|| None::<String>);
     let mut videos_more_err = use_signal(|| None::<String>);
-    let videos_reload_tick = use_signal(|| 0u64);
+    let mut videos_reload_tick = use_signal(|| 0u64);
     let mut videos_load_seq = use_signal(|| 0u64);
     let mut last_videos_key = use_signal(|| None::<(u64, u64, bool, bool)>);
     let mut confirm_delete_id = use_signal(|| None::<String>);
@@ -717,17 +717,35 @@ pub fn StudioPage(initial_tab: String) -> Element {
         use_hook(move || {
             spawn(async move {
                 let mut rx = uploads_poll.subscribe();
+                let mut completed_ids: HashSet<String> = uploads_poll
+                    .snapshot()
+                    .into_iter()
+                    .filter(|j| j.status == UploadStatus::Completed)
+                    .map(|j| j.id)
+                    .collect();
                 loop {
                     if !alive_poll.load(Ordering::SeqCst) {
                         break;
                     }
                     let snap = uploads_poll.snapshot();
                     let cnt = uploads_poll.active_count();
+                    let newly_completed = snap.iter().any(|j| {
+                        j.status == UploadStatus::Completed && !completed_ids.contains(&j.id)
+                    });
+                    completed_ids = snap
+                        .iter()
+                        .filter(|j| j.status == UploadStatus::Completed)
+                        .map(|j| j.id.clone())
+                        .collect();
                     if *upload_jobs.peek() != snap {
                         upload_jobs.set(snap);
                     }
                     if *auth.active_uploads.peek() != cnt {
                         auth.active_uploads.set(cnt);
+                    }
+                    if newly_completed {
+                        let next = *videos_reload_tick.peek() + 1;
+                        videos_reload_tick.set(next);
                     }
                     if rx.changed().await.is_err() {
                         break;
@@ -1203,6 +1221,7 @@ fn UploadTab(
                 onclick: {
                     let yt = ctx.yt.clone();
                     let store = Arc::clone(&ctx.store);
+                    let uploads = Arc::clone(&ctx.uploads);
                     let tracker = staged_tracker.clone();
                     let alive = Arc::clone(&alive);
                     move |_| {
@@ -1212,11 +1231,22 @@ fn UploadTab(
                         disconnecting.set(true);
                         let yt = yt.clone();
                         let store = Arc::clone(&store);
+                        let uploads = Arc::clone(&uploads);
                         let tracker = tracker.clone();
                         let alive = Arc::clone(&alive);
                         spawn(async move {
+                            for job in uploads.snapshot() {
+                                if matches!(
+                                    job.status,
+                                    UploadStatus::Queued | UploadStatus::Uploading
+                                ) {
+                                    uploads.pause(&job.id);
+                                }
+                            }
                             yt.disconnect_studio_oauth().await;
                             if alive.load(Ordering::SeqCst) {
+                                upload_jobs.set(uploads.snapshot());
+                                auth.active_uploads.set(uploads.active_count());
                                 picked_video.set(None);
                                 picked_thumb.set(None);
                                 thumb_preview_uri.set(None);
@@ -1739,15 +1769,13 @@ fn QueueTab(
                                                 let rt = Arc::clone(&ctx.rt);
                                                 let id = jid.clone();
                                                 move |_| {
-                                                    let ok = {
+                                                    let res = {
                                                         let _g = rt.enter();
-                                                        uploads.resume(&id)
+                                                        uploads.resume_checked(&id)
                                                     };
-                                                    if !ok {
-                                                        studio_banner.set(Some((
-                                                            true,
-                                                            "Unable to resume upload; verify account connection and source file.".to_string(),
-                                                        )));
+                                                    match res {
+                                                        Ok(()) => studio_banner.set(None),
+                                                        Err(err) => studio_banner.set(Some((true, err))),
                                                     }
                                                     upload_jobs.set(uploads.snapshot());
                                                     auth.active_uploads.set(uploads.active_count());
@@ -1767,15 +1795,13 @@ fn QueueTab(
                                                 let rt = Arc::clone(&ctx.rt);
                                                 let id = jid.clone();
                                                 move |_| {
-                                                    let ok = {
+                                                    let res = {
                                                         let _g = rt.enter();
-                                                        uploads.retry(&id)
+                                                        uploads.retry_checked(&id)
                                                     };
-                                                    if !ok {
-                                                        studio_banner.set(Some((
-                                                            true,
-                                                            "Unable to retry upload; verify account connection and source file.".to_string(),
-                                                        )));
+                                                    match res {
+                                                        Ok(()) => studio_banner.set(None),
+                                                        Err(err) => studio_banner.set(Some((true, err))),
                                                     }
                                                     upload_jobs.set(uploads.snapshot());
                                                     auth.active_uploads.set(uploads.active_count());

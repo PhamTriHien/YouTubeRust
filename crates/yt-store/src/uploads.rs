@@ -315,9 +315,7 @@ impl UploadManager {
             let mut jobs = self.jobs.write();
             let now = yt_core::json::now_unix();
             jobs.values_mut()
-                .filter(|entry| {
-                    !entry.snapshot.account_id.is_empty() && entry.snapshot.account_id != next_id
-                })
+                .filter(|entry| entry.snapshot.account_id != next_id)
                 .filter_map(|entry| pause_entry_locked(entry, now))
                 .collect()
         };
@@ -386,8 +384,17 @@ impl UploadManager {
         let cancel = Arc::new(AtomicBool::new(false));
         let paused = Arc::new(AtomicBool::new(false));
 
+        let req_canon = canonical_or_raw(&req.file_path);
         let (id, snapshot, rec) = {
             let mut jobs = self.jobs.write();
+            let has_duplicate = jobs.values().any(|entry| {
+                (entry.snapshot.status.is_active() || entry.snapshot.status == UploadStatus::Paused)
+                    && entry.snapshot.account_id == account_id
+                    && canonical_or_raw(&entry.file_path) == req_canon
+            });
+            if has_duplicate {
+                return Err("This video file is already in the upload queue".to_string());
+            }
             let id = generate_unique_upload_id(now, &jobs);
             let snapshot = UploadJobSnapshot {
                 id: id.clone(),
@@ -944,7 +951,7 @@ impl UploadManager {
         });
 
         let post_upload_note = if let Some(ref tp) = params.thumbnail_path {
-            self.upload_thumbnail(&video_id, tp).await
+            self.upload_thumbnail(&video_id, tp, &cancel, &paused).await
         } else {
             None
         };
@@ -1059,6 +1066,7 @@ impl UploadManager {
             };
 
         let mut ewma_speed = 0.0_f64;
+        let mut session_restarted = false;
 
         while offset < file_size && completed_video_id.is_none() {
             if paused.load(Ordering::SeqCst) || cancel.load(Ordering::SeqCst) {
@@ -1075,6 +1083,7 @@ impl UploadManager {
 
             let chunk_started = Instant::now();
             let mut chunk_result = None;
+            let mut expired_err: Option<YtError> = None;
             for attempt in 0..=MAX_CHUNK_RETRIES {
                 if paused.load(Ordering::SeqCst) || cancel.load(Ordering::SeqCst) {
                     return Err("Upload interrupted".to_string());
@@ -1098,6 +1107,27 @@ impl UploadManager {
                         if paused.load(Ordering::SeqCst) || cancel.load(Ordering::SeqCst) {
                             return Err("Upload interrupted".to_string());
                         }
+                        match self
+                            .yt
+                            .data_api_query_upload_offset(&session_uri, file_size)
+                            .await
+                        {
+                            Ok(StudioChunkResult::Completed { video_id }) => {
+                                chunk_result = Some(StudioChunkResult::Completed { video_id });
+                                break;
+                            }
+                            Ok(StudioChunkResult::Uploading { uploaded_bytes })
+                                if uploaded_bytes > offset =>
+                            {
+                                chunk_result = Some(StudioChunkResult::Uploading { uploaded_bytes });
+                                break;
+                            }
+                            Err(q_err) if is_session_expired_error(&q_err) => {
+                                expired_err = Some(q_err);
+                                break;
+                            }
+                            _ => {}
+                        }
                         let delay_ms = RETRY_BASE_MS.saturating_mul(1u64 << attempt);
                         tokio::time::sleep(Duration::from_millis(delay_ms)).await;
                         if paused.load(Ordering::SeqCst) || cancel.load(Ordering::SeqCst) {
@@ -1105,14 +1135,40 @@ impl UploadManager {
                         }
                     }
                     Err(err) if is_session_expired_error(&err) => {
-                        session_uri.clear();
-                        self.update_job(id, cancel, |e| {
-                            e.session_uri = None;
-                        });
-                        return Err(err.to_string());
+                        expired_err = Some(err);
+                        break;
                     }
                     Err(err) => return Err(err.to_string()),
                 }
+            }
+
+            if let Some(err) = expired_err {
+                session_uri.clear();
+                self.update_job(id, cancel, |e| {
+                    e.session_uri = None;
+                    e.snapshot.uploaded_bytes = 0;
+                    e.snapshot.progress = 0.0;
+                    e.snapshot.speed_bps = 0;
+                });
+                if session_restarted {
+                    return Err(err.to_string());
+                }
+                if paused.load(Ordering::SeqCst) || cancel.load(Ordering::SeqCst) {
+                    return Err("Upload interrupted".to_string());
+                }
+                session_restarted = true;
+                let fresh_uri = self
+                    .yt
+                    .data_api_start_resumable_upload(&params.init)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                session_uri = fresh_uri;
+                offset = 0;
+                ewma_speed = 0.0;
+                self.update_job(id, cancel, |e| {
+                    e.session_uri = Some(session_uri.clone());
+                });
+                continue;
             }
 
             let Some(res) = chunk_result else {
@@ -1164,7 +1220,14 @@ impl UploadManager {
         }
     }
 
-    async fn upload_thumbnail(&self, video_id: &str, thumb_path: &Path) -> Option<String> {
+    async fn upload_thumbnail(
+        &self,
+        video_id: &str,
+        thumb_path: &Path,
+        cancel: &AtomicBool,
+        paused: &AtomicBool,
+    ) -> Option<String> {
+        const THUMB_RETRY_BACKOFF_MS: [u64; 2] = [1000, 2000];
         if !thumb_path.is_file() {
             return Some("Uploaded video, thumbnail file not found".to_string());
         }
@@ -1185,13 +1248,24 @@ impl UploadManager {
             Err(err) => return Some(format!("Uploaded video, thumbnail failed: {err}")),
         };
         let thumb_mime = yt_core::studio::guess_media_mime_from_ext(&thumb_path.to_string_lossy());
-        match self
-            .yt
-            .data_api_set_thumbnail(video_id, bytes, &thumb_mime)
-            .await
-        {
-            Ok(_) => None,
-            Err(err) => Some(format!("Uploaded video, thumbnail failed: {err}")),
+        let mut backoff = THUMB_RETRY_BACKOFF_MS.iter().copied();
+        loop {
+            if paused.load(Ordering::SeqCst) || cancel.load(Ordering::SeqCst) {
+                return None;
+            }
+            match self
+                .yt
+                .data_api_set_thumbnail(video_id, bytes.clone(), &thumb_mime)
+                .await
+            {
+                Ok(_) => return None,
+                Err(err) => match backoff.next() {
+                    Some(delay_ms) if is_transient_error(&err) => {
+                        tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                    }
+                    _ => return Some(format!("Uploaded video, thumbnail failed: {err}")),
+                },
+            }
         }
     }
 }
@@ -2095,5 +2169,205 @@ mod tests {
         assert!(mgr2.pause(&active_rec.id));
 
         server.abort();
+    }
+
+    #[test]
+    fn duplicate_enqueue_is_rejected_and_standalone_pauses_on_account_switch() {
+        let dir = TempDir::new("upload_dup_and_standalone");
+        let store = Store::open(dir.path().to_path_buf()).unwrap();
+        let src_file = dir.path().join("dup.mp4");
+        std::fs::write(&src_file, b"video-bytes-123456").unwrap();
+
+        let mgr = UploadManager::new(Arc::clone(&store), authed_yt_client());
+        let first = mgr
+            .enqueue(UploadRequest {
+                file_path: src_file.clone(),
+                staged_file: false,
+                file_name: "dup.mp4".into(),
+                mime_type: "video/mp4".into(),
+                thumbnail_path: None,
+                thumbnail_staged: false,
+                title: "Standalone".into(),
+                description: String::new(),
+                tags: vec![],
+                category_id: "22".into(),
+                privacy: StudioPrivacy::Private,
+                made_for_kids: false,
+                publish_at: None,
+            })
+            .unwrap();
+        assert_eq!(first.account_id, "");
+
+        let dup_err = mgr
+            .enqueue(UploadRequest {
+                file_path: src_file.clone(),
+                staged_file: false,
+                file_name: "dup.mp4".into(),
+                mime_type: "video/mp4".into(),
+                thumbnail_path: None,
+                thumbnail_staged: false,
+                title: "Duplicate".into(),
+                description: String::new(),
+                tags: vec![],
+                category_id: "22".into(),
+                privacy: StudioPrivacy::Private,
+                made_for_kids: false,
+                publish_at: None,
+            })
+            .unwrap_err();
+        assert!(dup_err.to_ascii_lowercase().contains("already"));
+
+        mgr.on_account_changed(Some("acc_signed_in"));
+        let snap = mgr
+            .snapshot()
+            .into_iter()
+            .find(|s| s.id == first.id)
+            .unwrap();
+        assert_eq!(snap.status, UploadStatus::Paused);
+
+        let other_acc = mgr
+            .enqueue(UploadRequest {
+                file_path: src_file,
+                staged_file: false,
+                file_name: "dup.mp4".into(),
+                mime_type: "video/mp4".into(),
+                thumbnail_path: None,
+                thumbnail_staged: false,
+                title: "Other Account".into(),
+                description: String::new(),
+                tags: vec![],
+                category_id: "22".into(),
+                privacy: StudioPrivacy::Private,
+                made_for_kids: false,
+                publish_at: None,
+            })
+            .unwrap();
+        assert_eq!(other_acc.account_id, "acc_signed_in");
+        let _ = mgr.cancel(&first.id);
+        let _ = mgr.cancel(&other_acc.id);
+    }
+
+    #[tokio::test]
+    async fn transient_chunk_retry_queries_server_offset_and_advances() {
+        let dir = TempDir::new("upload_offset_advance");
+        let store = Store::open(dir.path().to_path_buf()).unwrap();
+        let total_size = UPLOAD_CHUNK_BYTES + 1024;
+        let payload: Vec<u8> = (0..total_size).map(|i| (i % 199) as u8).collect();
+        let src_file = dir.path().join("advance.mp4");
+        std::fs::write(&src_file, &payload).unwrap();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let expected_payload = payload.clone();
+        let server = tokio::spawn(async move {
+            let mut uploaded = vec![0u8; expected_payload.len()];
+            let mut confirmed = 0usize;
+            let mut simulated_commit_then_503 = false;
+            let mut put_chunks_seen = 0usize;
+
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut raw = Vec::new();
+                let mut tmp = [0u8; 8192];
+                let header_end = loop {
+                    let n = sock.read(&mut tmp).await.unwrap();
+                    assert!(n > 0);
+                    raw.extend_from_slice(&tmp[..n]);
+                    if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break pos + 4;
+                    }
+                };
+                let headers_str = String::from_utf8_lossy(&raw[..header_end]);
+                let mut content_length = 0usize;
+                let mut content_range = String::new();
+                for line in headers_str.lines() {
+                    let lower = line.to_ascii_lowercase();
+                    if let Some(v) = lower.strip_prefix("content-length:") {
+                        content_length = v.trim().parse().unwrap_or(0);
+                    } else if let Some(v) = lower.strip_prefix("content-range:") {
+                        content_range = v.trim().to_string();
+                    }
+                }
+                while raw.len() < header_end + content_length {
+                    let n = sock.read(&mut tmp).await.unwrap();
+                    assert!(n > 0);
+                    raw.extend_from_slice(&tmp[..n]);
+                }
+                let body = &raw[header_end..header_end + content_length];
+
+                if content_range.starts_with("bytes */") {
+                    let resp = if confirmed == 0 {
+                        "HTTP/1.1 308 Resume Incomplete\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
+                    } else {
+                        format!(
+                            "HTTP/1.1 308 Resume Incomplete\r\nRange: bytes=0-{}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            confirmed - 1
+                        )
+                    };
+                    sock.write_all(resp.as_bytes()).await.unwrap();
+                    continue;
+                }
+
+                put_chunks_seen += 1;
+                let range_part = content_range
+                    .strip_prefix("bytes ")
+                    .unwrap()
+                    .split('/')
+                    .next()
+                    .unwrap();
+                let (s_str, e_str) = range_part.split_once('-').unwrap();
+                let start: usize = s_str.parse().unwrap();
+                let end: usize = e_str.parse().unwrap();
+                assert_eq!(start, confirmed, "client must not re-PUT already committed chunk");
+                uploaded[start..=end].copy_from_slice(body);
+                confirmed = end + 1;
+
+                if !simulated_commit_then_503 {
+                    simulated_commit_then_503 = true;
+                    let resp = "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    sock.write_all(resp.as_bytes()).await.unwrap();
+                    continue;
+                }
+
+                if confirmed >= expected_payload.len() {
+                    assert_eq!(uploaded, expected_payload);
+                    assert_eq!(put_chunks_seen, 2);
+                    let json = r#"{"id":"vid_advanced_ok"}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{json}",
+                        json.len()
+                    );
+                    sock.write_all(resp.as_bytes()).await.unwrap();
+                    break;
+                }
+            }
+        });
+
+        let mut rec = make_upload_record("up_adv", &src_file, "paused");
+        rec.file_size = total_size as u64;
+        rec.session_uri = Some(format!("http://{addr}/upload/session/adv"));
+        store.upload_upsert(&rec);
+
+        let mgr = UploadManager::new(Arc::clone(&store), authed_yt_client());
+        assert!(mgr.resume("up_adv"));
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let done = loop {
+            let snap = mgr.snapshot().into_iter().find(|s| s.id == "up_adv").unwrap();
+            match snap.status {
+                UploadStatus::Completed => break snap,
+                UploadStatus::Failed | UploadStatus::Cancelled => {
+                    panic!("unexpected failure: {:?} {:?}", snap.status, snap.error);
+                }
+                _ => {
+                    assert!(tokio::time::Instant::now() < deadline);
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+            }
+        };
+        assert_eq!(done.video_id.as_deref(), Some("vid_advanced_ok"));
+        server.await.unwrap();
     }
 }

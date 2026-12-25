@@ -21,7 +21,7 @@ pub fn ChannelPage(channel_id: String) -> Element {
     let ctx = use_context::<AppContext>();
     let mut auth = use_context::<AuthState>();
     let mut nav = use_context::<NavState>();
-    let player = use_context::<PlayerState>();
+    let mut player = use_context::<PlayerState>();
 
     let mut active_params = use_signal(|| None::<String>);
     let mut search_draft = use_signal(String::new);
@@ -39,6 +39,7 @@ pub fn ChannelPage(channel_id: String) -> Element {
     let mut load_more_error = use_signal(|| None::<String>);
     let mut action_err = use_signal(|| None::<String>);
     let mut subscribed = use_signal(|| *auth.signed_in.peek() && auth.is_channel_subscribed(&channel_id));
+    let mut sub_busy = use_signal(|| false);
     let mut notif_pref = use_signal(|| None::<ChannelNotificationPref>);
     let mut show_notif_menu = use_signal(|| false);
     let mut notif_busy = use_signal(|| false);
@@ -360,6 +361,18 @@ pub fn ChannelPage(channel_id: String) -> Element {
         Vec::new()
     };
 
+    let tab_videos: Vec<VideoItem> = if !show_shelves && !is_shorts_tab {
+        grid_items
+            .iter()
+            .filter_map(|it| match it {
+                Item::Video(v) if !v.is_short => Some(v.clone()),
+                _ => None,
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+
     let has_visible = if show_shelves {
         !visible_shelves.is_empty()
     } else {
@@ -424,7 +437,7 @@ pub fn ChannelPage(channel_id: String) -> Element {
                                     div {
                                         class: if desc_expanded() { "" } else { "channel-desc-clamped" },
                                         style: "white-space: pre-wrap;",
-                                        {super::render_rich_text(desc, player, nav, ctx.yt.clone())}
+                                        {crate::ui::pages::render_rich_text_opts(desc, player, nav, ctx.yt.clone(), false)}
                                     }
                                     if needs_toggle {
                                         button {
@@ -461,7 +474,9 @@ pub fn ChannelPage(channel_id: String) -> Element {
                 }
                 button {
                     class: if subscribed() { "btn" } else { "btn btn-primary" },
+                    disabled: sub_busy(),
                     onclick: {
+                        let ctx_sub = ctx.clone();
                         let yt = ctx.yt.clone();
                         let info = ch.info.clone();
                         move |_| {
@@ -469,21 +484,69 @@ pub fn ChannelPage(channel_id: String) -> Element {
                                 auth.open_add_account();
                                 return;
                             }
+                            if *sub_busy.peek() {
+                                return;
+                            }
+                            sub_busy.set(true);
                             let prev = *subscribed.peek();
                             let next = !prev;
                             subscribed.set(next);
+                            if !next {
+                                show_notif_menu.set(false);
+                            }
                             action_err.set(None);
                             auth.set_channel_subscribed(info.clone(), next);
+                            if !next {
+                                ctx_sub.feed_snapshots.lock().remove("subscriptions");
+                            }
                             nav.bump_subs();
                             let yt = yt.clone();
                             let info = info.clone();
+                            let expected_gen = yt.auth_generation();
+                            let seq = *load_seq.peek();
+                            let req_params = active_params.peek().clone();
                             spawn(async move {
-                                if let Err(e) = yt.set_subscribed(&info.id, next).await {
-                                    subscribed.set(prev);
-                                    auth.set_channel_subscribed(info, prev);
-                                    nav.bump_subs();
-                                    action_err.set(Some(e.to_string()));
+                                match yt.set_subscribed(&info.id, next).await {
+                                    Ok(()) => {
+                                        if next
+                                            && yt.has_web_auth()
+                                            && yt.auth_generation() == expected_gen
+                                            && *load_seq.peek() == seq
+                                        {
+                                            yt.clear_page_cache();
+                                            if let Ok(refreshed) =
+                                                yt.channel(&info.id, req_params.as_deref()).await
+                                                && yt.auth_generation() == expected_gen
+                                                && *load_seq.peek() == seq
+                                            {
+                                                notif_pref.set(refreshed.notification_pref);
+                                                if let Some(cur_ch) = channel_data.write().as_mut() {
+                                                    cur_ch.is_subscribed = true;
+                                                    cur_ch.notification_pref =
+                                                        refreshed.notification_pref;
+                                                    cur_ch.notification_pref_all_params =
+                                                        refreshed.notification_pref_all_params;
+                                                    cur_ch.notification_pref_personalized_params =
+                                                        refreshed
+                                                            .notification_pref_personalized_params;
+                                                    cur_ch.notification_pref_none_params =
+                                                        refreshed.notification_pref_none_params;
+                                                }
+                                            }
+                                        }
+                                    }
+                                    Err(e) => {
+                                        if yt.auth_generation() == expected_gen {
+                                            subscribed.set(prev);
+                                            auth.set_channel_subscribed(info, prev);
+                                            nav.bump_subs();
+                                            let msg = e.to_string();
+                                            action_err.set(Some(msg.clone()));
+                                            nav.show_toast(msg, true);
+                                        }
+                                    }
                                 }
+                                sub_busy.set(false);
                             });
                         }
                     },
@@ -633,7 +696,7 @@ pub fn ChannelPage(channel_id: String) -> Element {
                     div {
                         style: "max-height: 45vh; overflow-y: auto; white-space: pre-wrap; word-break: break-word; font-size: 13.5px; padding: 10px 12px; border-radius: 10px; background: var(--bg-card); border: 1px solid var(--border); margin-bottom: 14px;",
                         if let Some(desc) = ch.info.description.as_deref().filter(|d| !d.trim().is_empty()) {
-                            {super::render_rich_text(desc, player, nav, ctx.yt.clone())}
+                            {crate::ui::pages::render_rich_text_opts(desc, player, nav, ctx.yt.clone(), false)}
                         } else {
                             span { class: "card-sub", {crate::i18n::tr(&ui_lang, "No channel description.")} }
                         }
@@ -987,6 +1050,42 @@ pub fn ChannelPage(channel_id: String) -> Element {
                                 on_open: move |vid: VideoItem| nav.navigate(Route::Shorts {
                                     video_id: Some(vid.id),
                                 }),
+                            }
+                        }
+                    }
+                }
+
+                if !tab_videos.is_empty() {
+                    {
+                        let list_all = std::rc::Rc::new(tab_videos);
+                        let first_id = list_all[0].id.clone();
+                        let list_play = std::rc::Rc::clone(&list_all);
+                        let list_shuf = std::rc::Rc::clone(&list_all);
+                        rsx! {
+                            div { class: "row-gap", style: "margin-bottom: 12px;",
+                                button {
+                                    class: "btn btn-primary",
+                                    r#type: "button",
+                                    onclick: move |_| {
+                                        player.set_queue_and_play((*list_play).clone(), 0, None);
+                                        nav.navigate(Route::watch(first_id.clone(), None));
+                                    },
+                                    IconPlay { size: 16 }
+                                    span { {crate::i18n::tr(&ui_lang, "Play All")} }
+                                }
+                                button {
+                                    class: "btn",
+                                    r#type: "button",
+                                    onclick: move |_| {
+                                        if let Some(first_vid) =
+                                            player.start_shuffled_queue((*list_shuf).clone(), None)
+                                        {
+                                            nav.navigate(Route::watch(first_vid.id, None));
+                                        }
+                                    },
+                                    IconShuffle { size: 16 }
+                                    span { {crate::i18n::tr(&ui_lang, "Shuffle")} }
+                                }
                             }
                         }
                     }

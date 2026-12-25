@@ -1,9 +1,9 @@
 use crate::state::{AppContext, AuthState, NavState, PlayerState, Route};
 use crate::ui::icons::*;
 use dioxus::prelude::*;
+use std::collections::HashSet;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::Duration;
 use yt_core::{ChannelItem, PlaylistItem, PostItem, PostPollChoice, VideoItem};
 use yt_services::dearrow_thumbnail_url;
 use yt_store::downloads::DownloadRequest;
@@ -113,8 +113,8 @@ pub fn VideoCard(
     let mut mem_loading = use_signal(|| false);
     let mut mem_auth_ver = use_signal(|| *auth.version.peek());
     let mut wl_remote_in = use_signal(|| None::<bool>);
-    let mut wl_added = use_signal(|| false);
-    let mut wl_seq = use_signal(|| 0u64);
+    let mut wl_busy = use_signal(|| false);
+    let mut pl_busy = use_signal(HashSet::<String>::new);
     let mut preview_failed = use_signal(|| false);
 
     if *track_id.peek() != video_rc.id {
@@ -124,7 +124,8 @@ pub fn VideoCard(
         show_pl_sub.set(false);
         menu_feedback.set(None);
         wl_remote_in.set(None);
-        wl_added.set(false);
+        wl_busy.set(false);
+        pl_busy.write().clear();
         memberships.set(None);
         mem_loading.set(false);
         preview_failed.set(false);
@@ -142,7 +143,8 @@ pub fn VideoCard(
         memberships.set(None);
         mem_loading.set(false);
         wl_remote_in.set(None);
-        wl_added.set(false);
+        wl_busy.set(false);
+        pl_busy.write().clear();
         menu_feedback.set(None);
     }
 
@@ -219,7 +221,7 @@ pub fn VideoCard(
 
     let has_web = *auth.has_web.read();
     let signed_in = *auth.signed_in.read();
-    let in_wl = has_web && (wl_remote_in() == Some(true) || wl_added());
+    let in_wl = has_web && wl_remote_in() == Some(true);
 
     let vid_open = Rc::clone(&video_rc);
     let vid_next = Rc::clone(&video_rc);
@@ -292,13 +294,18 @@ pub fn VideoCard(
                     button {
                         class: "thumb-mini-btn",
                         r#type: "button",
+                        disabled: wl_busy(),
                         style: "display: inline-flex; align-items: center; justify-content: center;",
-                        title: if wl_added() {
-                            crate::i18n::tr(&ui_lang, "Saved to Watch Later")
+                        title: if in_wl {
+                            crate::i18n::tr(&ui_lang, "Remove from Watch Later")
                         } else {
                             crate::i18n::tr(&ui_lang, "Watch Later")
                         },
-                        aria_label: crate::i18n::tr(&ui_lang, "Watch Later"),
+                        aria_label: if in_wl {
+                            crate::i18n::tr(&ui_lang, "Remove from Watch Later")
+                        } else {
+                            crate::i18n::tr(&ui_lang, "Watch Later")
+                        },
                         onclick: {
                             let yt = ctx.yt.clone();
                             move |e: MouseEvent| {
@@ -311,49 +318,50 @@ pub fn VideoCard(
                                     }
                                     return;
                                 }
+                                if *wl_busy.peek() {
+                                    return;
+                                }
+                                let currently_in = *wl_remote_in.peek() == Some(true);
+                                wl_busy.set(true);
+                                menu_feedback.set(None);
                                 let yt = yt.clone();
                                 let vid_id = vid_wl.id.clone();
                                 let req_auth_ver = *mem_auth_ver.peek();
                                 spawn(async move {
-                                    match yt.playlist_add_videos("WL", &[vid_id.as_str()]).await {
+                                    let res = if currently_in {
+                                        yt.playlist_remove_video_by_id("WL", &vid_id).await
+                                    } else {
+                                        yt.playlist_add_videos("WL", &[vid_id.as_str()]).await
+                                    };
+                                    if *track_id.peek() != vid_id
+                                        || *mem_auth_ver.peek() != req_auth_ver
+                                    {
+                                        return;
+                                    }
+                                    wl_busy.set(false);
+                                    match res {
                                         Ok(()) => {
-                                            if *track_id.peek() != vid_id
-                                                || *mem_auth_ver.peek() != req_auth_ver
-                                            {
-                                                return;
-                                            }
-                                            wl_remote_in.set(Some(true));
+                                            let next_state = !currently_in;
+                                            wl_remote_in.set(Some(next_state));
                                             let lang = nav.settings.peek().ui_language.clone();
-                                            nav.show_toast(
-                                                crate::i18n::tr(&lang, "Saved to Watch Later"),
-                                                false,
-                                            );
-                                            let next_seq = *wl_seq.peek() + 1;
-                                            wl_seq.set(next_seq);
-                                            wl_added.set(true);
-                                            spawn(async move {
-                                                tokio::time::sleep(Duration::from_millis(1400))
-                                                    .await;
-                                                if *wl_seq.peek() == next_seq {
-                                                    wl_added.set(false);
-                                                }
-                                            });
+                                            let msg = if next_state {
+                                                crate::i18n::tr(&lang, "Saved to Watch Later")
+                                            } else {
+                                                crate::i18n::tr(&lang, "Removed from playlist")
+                                            };
+                                            nav.show_toast(msg, false);
                                         }
                                         Err(e) => {
-                                            tracing::warn!(video_id = %vid_id, error = %e, "Watch Later add failed");
-                                            if *track_id.peek() == vid_id
-                                                && *mem_auth_ver.peek() == req_auth_ver
-                                            {
-                                                let msg = e.to_string();
-                                                nav.show_toast(msg.clone(), true);
-                                                menu_feedback.set(Some(msg));
-                                            }
+                                            tracing::warn!(video_id = %vid_id, error = %e, "Watch Later toggle failed");
+                                            let msg = e.to_string();
+                                            nav.show_toast(msg.clone(), true);
+                                            menu_feedback.set(Some(msg));
                                         }
                                     }
                                 });
                             }
                         },
-                        if wl_added() {
+                        if in_wl {
                             IconCheck { size: 14 }
                         } else {
                             IconWatchLater { size: 14 }
@@ -516,6 +524,7 @@ pub fn VideoCard(
                             button {
                                 class: "popover-item",
                                 r#type: "button",
+                                disabled: wl_busy(),
                                 onclick: {
                                     let yt = ctx.yt.clone();
                                     let vid = vid_menu_wl.clone();
@@ -530,7 +539,11 @@ pub fn VideoCard(
                                             }
                                             return;
                                         }
-                                        let currently_in = in_wl;
+                                        if *wl_busy.peek() {
+                                            return;
+                                        }
+                                        let currently_in = *wl_remote_in.peek() == Some(true);
+                                        wl_busy.set(true);
                                         menu_feedback.set(None);
                                         let yt = yt.clone();
                                         let video_id = vid.id.clone();
@@ -548,6 +561,7 @@ pub fn VideoCard(
                                             {
                                                 return;
                                             }
+                                            wl_busy.set(false);
                                             match res {
                                                 Ok(()) => {
                                                     let next_state = !currently_in;
@@ -559,18 +573,6 @@ pub fn VideoCard(
                                                         crate::i18n::tr(&lang, "Removed from playlist")
                                                     };
                                                     nav.show_toast(msg, false);
-                                                    if !next_state {
-                                                        wl_added.set(false);
-                                                    }
-                                                    if let Some(Ok(list)) =
-                                                        memberships.write().as_mut()
-                                                    {
-                                                        for (pid, _, sel) in list.iter_mut() {
-                                                            if pid == "WL" {
-                                                                *sel = next_state;
-                                                            }
-                                                        }
-                                                    }
                                                 }
                                                 Err(e) => {
                                                     tracing::warn!(video_id = %video_id, error = %e, "Watch Later toggle failed");
@@ -681,16 +683,23 @@ pub fn VideoCard(
                                                                 let yt_pl = ctx.yt.clone();
                                                                 let vid_id = vid_menu_pl.id.clone();
                                                                 let pid_btn = pid.clone();
+                                                                let pname_btn = pname.clone();
+                                                                let is_pl_busy = pl_busy.read().contains(&pid);
                                                                 rsx! {
                                                                     button {
                                                                         class: "popover-item",
                                                                         key: "card-pl-{pid}",
                                                                         r#type: "button",
+                                                                        disabled: is_pl_busy,
                                                                         style: "font-size: 0.78125rem; padding: 0.3125rem 0.5rem;",
                                                                         onclick: move |_| {
+                                                                            if pl_busy.peek().contains(&pid_btn) {
+                                                                                return;
+                                                                            }
                                                                             menu_feedback.set(None);
                                                                             let yt = yt_pl.clone();
                                                                             let pid_req = pid_btn.clone();
+                                                                            let pname_toast = pname_btn.clone();
                                                                             let vid_req = vid_id.clone();
                                                                             let req_auth_ver = *mem_auth_ver.peek();
                                                                             let currently_selected = memberships
@@ -703,6 +712,17 @@ pub fn VideoCard(
                                                                                         .map(|(_, _, sel)| *sel)
                                                                                 })
                                                                                 .unwrap_or(selected);
+                                                                            let next_selected = !currently_selected;
+                                                                            pl_busy.write().insert(pid_req.clone());
+                                                                            if let Some(Ok(list)) =
+                                                                                memberships.write().as_mut()
+                                                                            {
+                                                                                for (id, _, sel) in list.iter_mut() {
+                                                                                    if id == &pid_req {
+                                                                                        *sel = next_selected;
+                                                                                    }
+                                                                                }
+                                                                            }
                                                                             spawn(async move {
                                                                                 let res = if currently_selected {
                                                                                     yt.playlist_remove_video_by_id(&pid_req, &vid_req).await
@@ -714,20 +734,30 @@ pub fn VideoCard(
                                                                                 {
                                                                                     return;
                                                                                 }
+                                                                                pl_busy.write().remove(&pid_req);
+                                                                                let lang = nav.settings.peek().ui_language.clone();
                                                                                 match res {
                                                                                     Ok(()) => {
+                                                                                        let prefix = if next_selected {
+                                                                                            crate::i18n::tr(&lang, "Saved to YouTube playlist")
+                                                                                        } else {
+                                                                                            crate::i18n::tr(&lang, "Removed from playlist")
+                                                                                        };
+                                                                                        nav.show_toast(format!("{prefix}: {pname_toast}"), false);
+                                                                                    }
+                                                                                    Err(e) => {
                                                                                         if let Some(Ok(list)) =
                                                                                             memberships.write().as_mut()
                                                                                         {
                                                                                             for (id, _, sel) in list.iter_mut() {
                                                                                                 if id == &pid_req {
-                                                                                                    *sel = !currently_selected;
+                                                                                                    *sel = currently_selected;
                                                                                                 }
                                                                                             }
                                                                                         }
-                                                                                    }
-                                                                                    Err(e) => {
-                                                                                        menu_feedback.set(Some(e.to_string()));
+                                                                                        let msg = e.to_string();
+                                                                                        menu_feedback.set(Some(msg.clone()));
+                                                                                        nav.show_toast(msg, true);
                                                                                     }
                                                                                 }
                                                                             });
@@ -1017,6 +1047,12 @@ pub fn ChannelCard(channel: ChannelItem, on_open: EventHandler<String>) -> Eleme
     let subscribed = signed_in && auth.is_channel_subscribed(&channel.id);
 
     let cid = channel.id.clone();
+    let mut sub_busy = use_signal(|| false);
+    let mut prev_cid = use_signal(|| channel.id.clone());
+    if *prev_cid.peek() != channel.id {
+        prev_cid.set(channel.id.clone());
+        sub_busy.set(false);
+    }
     let mut avatar_failed = use_signal(|| false);
     let mut prev_avatar = use_signal(|| channel.avatar.clone());
     if *prev_avatar.peek() != channel.avatar {
@@ -1083,8 +1119,10 @@ pub fn ChannelCard(channel: ChannelItem, on_open: EventHandler<String>) -> Eleme
             button {
                 class: if subscribed { "btn" } else { "btn btn-primary" },
                 r#type: "button",
+                disabled: sub_busy(),
                 style: "flex-shrink: 0;",
                 onclick: {
+                    let ctx_sub = ctx.clone();
                     let yt = ctx.yt.clone();
                     let ch_sub = channel.clone();
                     move |e: MouseEvent| {
@@ -1093,19 +1131,31 @@ pub fn ChannelCard(channel: ChannelItem, on_open: EventHandler<String>) -> Eleme
                             auth.open_add_account();
                             return;
                         }
+                        if *sub_busy.peek() {
+                            return;
+                        }
+                        sub_busy.set(true);
                         let prev = auth.is_channel_subscribed(&ch_sub.id);
                         let next = !prev;
                         auth.set_channel_subscribed(ch_sub.clone(), next);
+                        if !next {
+                            ctx_sub.feed_snapshots.lock().remove("subscriptions");
+                        }
                         nav.bump_subs();
                         let yt = yt.clone();
                         let ch_roll = ch_sub.clone();
                         let expected_gen = yt.auth_generation();
                         spawn(async move {
-                            if yt.set_subscribed(&ch_roll.id, next).await.is_err()
+                            let res = yt.set_subscribed(&ch_roll.id, next).await;
+                            if *prev_cid.peek() == ch_roll.id {
+                                sub_busy.set(false);
+                            }
+                            if let Err(err) = res
                                 && yt.auth_generation() == expected_gen
                             {
                                 auth.set_channel_subscribed(ch_roll, prev);
                                 nav.bump_subs();
+                                nav.show_toast(err.to_string(), true);
                             }
                         });
                     }
@@ -1320,7 +1370,7 @@ pub fn PostCard(post: PostItem, on_channel: EventHandler<String>) -> Element {
 
             if !post.content.trim().is_empty() {
                 div { style: "white-space: pre-wrap; word-break: break-word; font-size: 0.875rem;",
-                    {super::pages::render_rich_text(&post.content, use_context::<PlayerState>(), nav, ctx.yt.clone())}
+                    {crate::ui::pages::render_rich_text_opts(&post.content, use_context::<PlayerState>(), nav, ctx.yt.clone(), false)}
                 }
             }
 

@@ -77,7 +77,16 @@ fn ActiveChaptersPanel(chapters: Vec<Chapter>) -> Element {
 
     let total = chapters.len();
     let show_all = expanded() || total <= 8;
-    let visible_end = if show_all { total } else { 8 };
+    let (visible_start, visible_end) = if show_all {
+        (0, total)
+    } else if let Some(ai) = cur_active_idx
+        && ai >= 8
+    {
+        let start = ai.saturating_sub(3).min(total - 8);
+        (start, start + 8)
+    } else {
+        (0, 8)
+    };
 
     rsx! {
         div { class: "panel-card",
@@ -93,7 +102,12 @@ fn ActiveChaptersPanel(chapters: Vec<Chapter>) -> Element {
                     }
                 }
             }
-            for (idx, ch) in chapters.iter().take(visible_end).enumerate() {
+            for (idx, ch) in chapters
+                .iter()
+                .enumerate()
+                .skip(visible_start)
+                .take(visible_end - visible_start)
+            {
                 {
                     let start = ch.start;
                     let ctitle = ch.title.clone();
@@ -125,6 +139,58 @@ fn ActiveChaptersPanel(chapters: Vec<Chapter>) -> Element {
     }
 }
 
+fn pick_default_caption_track(
+    captions: &[CaptionTrack],
+    captions_lang: &str,
+    ui_lang: &str,
+) -> usize {
+    let match_lang = |pref: &str| -> Option<usize> {
+        let p = pref.trim();
+        if p.is_empty() {
+            return None;
+        }
+        captions
+            .iter()
+            .position(|c| c.lang.eq_ignore_ascii_case(p))
+            .or_else(|| {
+                let base = p.split(['-', '_']).next().unwrap_or(p);
+                captions.iter().position(|c| {
+                    c.lang
+                        .split(['-', '_'])
+                        .next()
+                        .is_some_and(|cl| cl.eq_ignore_ascii_case(base))
+                })
+            })
+    };
+    match_lang(captions_lang)
+        .or_else(|| match_lang(ui_lang))
+        .unwrap_or(0)
+}
+
+fn find_active_cue_idx(cues: &[yt_core::TranscriptCue], now_ms: u64) -> Option<usize> {
+    if cues.is_empty() {
+        return None;
+    }
+    let pos = cues.partition_point(|c| c.start_ms <= now_ms);
+    if pos == 0 {
+        return None;
+    }
+    let i = pos - 1;
+    let c = &cues[i];
+    let next_start = cues.get(i + 1).map(|n| n.start_ms);
+    let eff_end = match (c.end_ms > c.start_ms, next_start) {
+        (true, Some(ns)) => Some(c.end_ms.min(ns)),
+        (true, None) => Some(c.end_ms),
+        (false, Some(ns)) => Some(ns),
+        (false, None) => None,
+    };
+    if eff_end.is_none_or(|end| now_ms < end) {
+        Some(i)
+    } else {
+        None
+    }
+}
+
 #[component]
 fn TranscriptSidebarPanel(
     video_id: String,
@@ -137,20 +203,11 @@ fn TranscriptSidebarPanel(
 
     let mut prop_vid = use_signal(|| video_id.clone());
     let mut prop_captions = use_signal(|| captions.clone());
-    if *prop_vid.peek() != video_id {
-        prop_vid.set(video_id.clone());
-    }
-    if *prop_captions.peek() != captions {
-        prop_captions.set(captions.clone());
-    }
-
     let mut transcript_track_idx = use_signal(|| {
-        let want_lang = nav.settings.peek().captions_lang.clone();
-        captions
-            .iter()
-            .position(|c| c.lang.starts_with(&want_lang))
-            .unwrap_or(0)
+        let st = nav.settings.peek();
+        pick_default_caption_track(&captions, &st.captions_lang, &st.ui_language)
     });
+    let mut track_initialized_for = use_signal(|| (!captions.is_empty()).then(|| video_id.clone()));
     let mut transcript_tlang = use_signal(String::new);
     let mut transcript_filter = use_signal(String::new);
     let mut transcript_data = use_signal(|| None::<Transcript>);
@@ -162,6 +219,35 @@ fn TranscriptSidebarPanel(
     let mut last_scrolled_cue = use_signal(|| None::<usize>);
     let mut visible_limit = use_signal(|| 120usize);
     let mut limit_reset_key = use_signal(|| (String::new(), 0usize, String::new(), String::new()));
+
+    if *prop_vid.peek() != video_id {
+        prop_vid.set(video_id.clone());
+        let default_idx = {
+            let st = nav.settings.peek();
+            pick_default_caption_track(&captions, &st.captions_lang, &st.ui_language)
+        };
+        transcript_track_idx.set(default_idx);
+        track_initialized_for.set((!captions.is_empty()).then(|| video_id.clone()));
+        transcript_tlang.set(String::new());
+        transcript_filter.set(String::new());
+        transcript_data.set(None);
+        transcript_error.set(None);
+        transcript_fetched_key.set(None);
+        last_scrolled_cue.set(None);
+    }
+    if *prop_captions.peek() != captions {
+        prop_captions.set(captions.clone());
+        if !captions.is_empty()
+            && track_initialized_for.peek().as_deref() != Some(video_id.as_str())
+        {
+            let default_idx = {
+                let st = nav.settings.peek();
+                pick_default_caption_track(&captions, &st.captions_lang, &st.ui_language)
+            };
+            transcript_track_idx.set(default_idx);
+            track_initialized_for.set(Some(video_id.clone()));
+        }
+    }
 
     let ctx_tr = ctx.clone();
     use_effect(move || {
@@ -226,19 +312,7 @@ fn TranscriptSidebarPanel(
         let now_ms = (*player.current_time.read() * 1000.0).max(0.0) as u64;
         let tr_guard = transcript_data.read();
         let tr = tr_guard.as_ref()?;
-        for (i, c) in tr.cues.iter().enumerate() {
-            let next_start = tr.cues.get(i + 1).map(|nx| nx.start_ms);
-            let is_active = now_ms >= c.start_ms
-                && if c.end_ms > c.start_ms {
-                    now_ms < c.end_ms
-                } else {
-                    next_start.is_none_or(|ns| now_ms < ns)
-                };
-            if is_active {
-                return Some(i);
-            }
-        }
-        None
+        find_active_cue_idx(&tr.cues, now_ms)
     });
 
     use_effect(move || {
@@ -601,10 +675,13 @@ pub fn WatchPage(
     let mut chat_messages = use_signal(Vec::<ChatMessage>::new);
     let mut chat_seen_ids = use_signal(HashSet::<String>::new);
     let mut chat_error = use_signal(|| None::<String>);
+    let mut chat_send_error = use_signal(|| None::<String>);
+    let mut chat_ended = use_signal(|| false);
     let mut chat_epoch = use_signal(|| 0u64);
     let mut chat_retry_tick = use_signal(|| 0u64);
     let mut chat_at_bottom = use_signal(|| true);
-    let mut active_chat_key = use_signal(|| None::<(String, bool, bool, u64)>);
+    let mut chat_scroll_eval_seq = use_signal(|| 0u64);
+    let mut active_chat_key = use_signal(|| None::<(String, bool, bool, u64, u64)>);
     let mut chat_draft = use_signal(String::new);
     let mut chat_sending = use_signal(|| false);
     let mut chat_send_params = use_signal(|| None::<String>);
@@ -615,7 +692,6 @@ pub fn WatchPage(
     let mut last_escape_tick = use_signal(|| *nav.escape_tick.peek());
 
     let mut dl_snapshot = use_signal(|| ctx.downloads.snapshot());
-    let mut last_chat_scroll_check = use_signal(|| None::<Instant>);
     let mut desc_source = use_signal(|| (String::new(), String::new()));
 
     let mut prop_start = use_signal(|| start_secs);
@@ -623,12 +699,16 @@ pub fn WatchPage(
         prop_start.set(start_secs);
     }
     let mut last_applied_start = use_signal(|| None::<f64>);
+    let mut last_retrigger_tick = use_signal(|| *nav.nav_retrigger_tick.peek());
 
     let alive = use_hook(|| Arc::new(AtomicBool::new(true)));
+    let chat_cancel = use_hook(|| Arc::new(tokio::sync::Notify::new()));
     {
         let alive_drop = Arc::clone(&alive);
+        let chat_cancel_drop = Arc::clone(&chat_cancel);
         use_drop(move || {
             alive_drop.store(false, Ordering::SeqCst);
+            chat_cancel_drop.notify_waiters();
             crate::ui::shell::stop_infinite_observer("yt-inf-watch-related");
         });
     }
@@ -734,6 +814,7 @@ pub fn WatchPage(
     let alive_sync = Arc::clone(&alive);
     use_effect(move || {
         let req_start = prop_start();
+        let retrigger = *nav.nav_retrigger_tick.read();
         player.loop_playback.set(false);
         if *player.keep_mini_once.peek() {
             player.keep_mini_once.set(false);
@@ -753,6 +834,7 @@ pub fn WatchPage(
             .is_some_and(|(id, _, _, _)| id == &vid_sync);
         if !active_matches_vid {
             last_applied_start.set(req_start);
+            last_retrigger_tick.set(retrigger);
             let offline_hit = if *player.is_offline_session.peek() {
                 player
                     .offline_map
@@ -764,16 +846,26 @@ pub fn WatchPage(
                 None
             };
             if let Some((path, is_hls_bundle, sub)) = offline_hit {
-                player.open_offline(
-                    VideoItem {
+                let meta = ctx_sync
+                    .downloads
+                    .snapshot()
+                    .into_iter()
+                    .find(|j| j.video.id == vid_sync)
+                    .map(|j| j.video)
+                    .or_else(|| {
+                        player
+                            .queue
+                            .peek()
+                            .iter()
+                            .find(|v| v.id == vid_sync)
+                            .cloned()
+                    })
+                    .unwrap_or_else(|| VideoItem {
                         id: vid_sync.clone(),
                         thumbnail: default_thumb(&vid_sync),
                         ..Default::default()
-                    },
-                    path,
-                    is_hls_bundle,
-                    sub,
-                );
+                    });
+                player.open_offline_at(meta, path, is_hls_bundle, sub, req_start);
             } else {
                 player.open_video_at(
                     VideoItem {
@@ -811,7 +903,20 @@ pub fn WatchPage(
                         if let Some(pl) = &fresh.playlist
                             && !pl.items.is_empty()
                         {
-                            player.sync_playlist_queue(pl.items.clone(), &vid);
+                            let already_from_pl = player
+                                .queue_source_playlist_id
+                                .peek()
+                                .as_deref()
+                                == Some(pl.id.as_str());
+                            let user_modified = *player.queue_user_modified.peek();
+                            if already_from_pl {
+                                if !user_modified {
+                                    player.append_unseen_playlist_items(pl.items.clone());
+                                }
+                            } else if !user_modified {
+                                player.sync_playlist_queue(pl.items.clone(), &vid);
+                                player.queue_source_playlist_id.set(Some(pl.id.clone()));
+                            }
                         }
                         if let Some(a) = player.active.write().as_mut()
                             && a.video.id == vid
@@ -822,9 +927,12 @@ pub fn WatchPage(
                     }
                 });
             }
-            if req_start != *last_applied_start.peek() {
+            let start_changed = req_start != *last_applied_start.peek();
+            let retriggered = retrigger != *last_retrigger_tick.peek();
+            if start_changed || retriggered {
                 last_applied_start.set(req_start);
-                if let Some(secs) = req_start.filter(|s| *s > 0.5) {
+                last_retrigger_tick.set(retrigger);
+                if let Some(secs) = req_start.filter(|s| s.is_finite() && *s >= 0.0) {
                     player.request_seek(secs);
                 }
             }
@@ -922,13 +1030,26 @@ pub fn WatchPage(
             if let Some(pl) = &w.playlist
                 && !pl.items.is_empty()
             {
-                let q = player.queue.peek();
-                let same_source = !q.is_empty()
-                    && q.iter().all(|qv| pl.items.iter().any(|pv| pv.id == qv.id));
-                let has_custom_queue = pl_meta.is_none() && q.len() > 1 && !same_source;
-                drop(q);
-                if !has_custom_queue {
-                    player.sync_playlist_queue(pl.items.clone(), &vid_meta);
+                let already_from_pl = player
+                    .queue_source_playlist_id
+                    .peek()
+                    .as_deref()
+                    == Some(pl.id.as_str());
+                let user_modified = *player.queue_user_modified.peek();
+                if already_from_pl {
+                    if !user_modified {
+                        player.append_unseen_playlist_items(pl.items.clone());
+                    }
+                } else if !user_modified {
+                    let q = player.queue.peek();
+                    let same_source = !q.is_empty()
+                        && q.iter().all(|qv| pl.items.iter().any(|pv| pv.id == qv.id));
+                    let has_custom_queue = pl_meta.is_none() && q.len() > 1 && !same_source;
+                    drop(q);
+                    if !has_custom_queue {
+                        player.sync_playlist_queue(pl.items.clone(), &vid_meta);
+                        player.queue_source_playlist_id.set(Some(pl.id.clone()));
+                    }
                 }
             }
         }
@@ -1029,14 +1150,15 @@ pub fn WatchPage(
         });
     }
 
-    // Live chat background polling loop (cancelled cleanly on video switch, tab switch, or unmount).
     let vid_chat = video_id.clone();
     let ctx_chat = ctx.clone();
     let alive_chat = Arc::clone(&alive);
+    let chat_cancel_eff = Arc::clone(&chat_cancel);
     use_effect(move || {
         let cur_tab = side_tab();
         let all_mode = chat_mode_all();
         let retry_tick = chat_retry_tick();
+        let auth_ver = *auth.version.read();
         let (live_chat, is_replay) = player
             .active
             .read()
@@ -1051,6 +1173,7 @@ pub fn WatchPage(
                 active_chat_key.set(None);
                 let next_ep = *chat_epoch.peek() + 1;
                 chat_epoch.set(next_ep);
+                chat_cancel_eff.notify_waiters();
             }
             return;
         }
@@ -1059,44 +1182,104 @@ pub fn WatchPage(
             return;
         };
 
-        let key = (vid_chat.clone(), all_mode, is_replay, retry_tick);
+        let key = (vid_chat.clone(), all_mode, is_replay, retry_tick, auth_ver);
         if active_chat_key.peek().as_ref() == Some(&key) {
             return;
         }
         active_chat_key.set(Some(key));
         let epoch = *chat_epoch.peek() + 1;
         chat_epoch.set(epoch);
+        chat_cancel_eff.notify_waiters();
         chat_messages.set(Vec::new());
         chat_seen_ids.set(HashSet::new());
         chat_error.set(None);
+        chat_send_error.set(None);
+        chat_ended.set(false);
         chat_send_params.set(None);
+        let seq_reset = chat_scroll_eval_seq.peek().wrapping_add(1);
+        chat_scroll_eval_seq.set(seq_reset);
         chat_at_bottom.set(true);
 
-        let mut tok = if all_mode { all_tok } else { top_tok };
+        let initial_tok = if all_mode { all_tok } else { top_tok };
+        let mut tok = initial_tok.clone();
         let yt = ctx_chat.yt.clone();
+        let mut net_rx = ctx_chat.network_gen.subscribe();
+        let _ = net_rx.borrow_and_update();
         let alive_flag = Arc::clone(&alive_chat);
+        let cancel = Arc::clone(&chat_cancel_eff);
         spawn(async move {
             let mut err_retries = 0u32;
             let mut first_poll = true;
+            let mut force_resync = false;
+            let mut last_replay_sync: Option<(u64, Instant)> = None;
             loop {
                 if !alive_flag.load(Ordering::SeqCst) || *chat_epoch.peek() != epoch {
                     break;
                 }
-                let offset_ms = if is_replay && first_poll {
-                    let secs = (*player.current_time.peek()).max(0.0);
-                    (secs > 0.5).then_some((secs * 1000.0) as u64)
+                let cur_ms = ((*player.current_time.peek()).max(0.0) * 1000.0) as u64;
+                let is_playing = *player.playing.peek();
+                let rate = (*player.playback_rate.peek()).clamp(0.25, 4.0);
+                let expected_ms = last_replay_sync.map(|(prev_ms, prev_at)| {
+                    if is_playing {
+                        prev_ms.saturating_add(
+                            (prev_at.elapsed().as_secs_f64() * rate * 1000.0) as u64,
+                        )
+                    } else {
+                        prev_ms
+                    }
+                });
+                let seeked = is_replay
+                    && (force_resync
+                        || expected_ms.is_some_and(|exp| cur_ms.abs_diff(exp) > 8_000));
+                force_resync = false;
+
+                if is_replay && !first_poll && !seeked && !is_playing {
+                    last_replay_sync = Some((cur_ms, Instant::now()));
+                    tokio::select! {
+                        _ = cancel.notified() => break,
+                        _ = tokio::time::sleep(Duration::from_millis(500)) => continue,
+                    }
+                }
+
+                let offset_ms = if is_replay && (first_poll || seeked) {
+                    if seeked {
+                        tok = initial_tok.clone();
+                        chat_messages.set(Vec::new());
+                        chat_seen_ids.set(HashSet::new());
+                        chat_ended.set(false);
+                        let seq_bump = chat_scroll_eval_seq.peek().wrapping_add(1);
+                        chat_scroll_eval_seq.set(seq_bump);
+                        chat_at_bottom.set(true);
+                    }
+                    if seeked || cur_ms > 500 {
+                        Some(cur_ms)
+                    } else {
+                        None
+                    }
                 } else {
                     None
                 };
                 first_poll = false;
-                match yt.live_chat_at(&tok, is_replay, offset_ms).await {
+                let batch_res = tokio::select! {
+                    _ = cancel.notified() => break,
+                    res = yt.live_chat_at(&tok, is_replay, offset_ms) => res,
+                };
+                match batch_res {
                     Ok(batch) => {
                         if !alive_flag.load(Ordering::SeqCst) || *chat_epoch.peek() != epoch {
                             break;
                         }
                         err_retries = 0;
+                        if is_replay {
+                            let after_ms =
+                                ((*player.current_time.peek()).max(0.0) * 1000.0) as u64;
+                            last_replay_sync = Some((after_ms, Instant::now()));
+                        }
                         if chat_error.peek().is_some() {
                             chat_error.set(None);
+                        }
+                        if *chat_ended.peek() {
+                            chat_ended.set(false);
                         }
                         if batch.send_params.is_some() {
                             chat_send_params.set(batch.send_params.clone());
@@ -1124,29 +1307,120 @@ pub fn WatchPage(
                             }
                         }
                         if added && *chat_at_bottom.peek() {
+                            let seq_bump = chat_scroll_eval_seq.peek().wrapping_add(1);
+                            chat_scroll_eval_seq.set(seq_bump);
                             let _ = document::eval(
                                 "requestAnimationFrame(() => { const el = document.querySelector('.chat-messages'); if (el) el.scrollTop = el.scrollHeight; });",
                             );
                         }
                         let Some(next_tok) = batch.next else {
-                            break;
+                            chat_ended.set(true);
+                            if !is_replay {
+                                break;
+                            }
+                            loop {
+                                tokio::select! {
+                                    _ = cancel.notified() => break,
+                                    _ = tokio::time::sleep(Duration::from_millis(500)) => {}
+                                }
+                                if !alive_flag.load(Ordering::SeqCst) || *chat_epoch.peek() != epoch {
+                                    break;
+                                }
+                                let now_ms =
+                                    ((*player.current_time.peek()).max(0.0) * 1000.0) as u64;
+                                if last_replay_sync
+                                    .is_some_and(|(prev_ms, _)| now_ms.abs_diff(prev_ms) > 8_000)
+                                {
+                                    chat_ended.set(false);
+                                    force_resync = true;
+                                    break;
+                                }
+                            }
+                            if !alive_flag.load(Ordering::SeqCst) || *chat_epoch.peek() != epoch {
+                                break;
+                            }
+                            continue;
                         };
                         tok = next_tok;
                         let wait_ms = batch.timeout_ms.max(1500);
-                        tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+                        if is_replay {
+                            let mut remaining_ms = wait_ms;
+                            while remaining_ms > 0 {
+                                let step_ms = remaining_ms.min(500);
+                                tokio::select! {
+                                    _ = cancel.notified() => break,
+                                    _ = tokio::time::sleep(Duration::from_millis(step_ms)) => {}
+                                }
+                                if !alive_flag.load(Ordering::SeqCst)
+                                    || *chat_epoch.peek() != epoch
+                                {
+                                    break;
+                                }
+                                let step_cur_ms =
+                                    ((*player.current_time.peek()).max(0.0) * 1000.0) as u64;
+                                let step_playing = *player.playing.peek();
+                                let step_rate = (*player.playback_rate.peek()).clamp(0.25, 4.0);
+                                let step_exp = last_replay_sync.map(|(prev_ms, prev_at)| {
+                                    if step_playing {
+                                        prev_ms.saturating_add(
+                                            (prev_at.elapsed().as_secs_f64() * step_rate * 1000.0)
+                                                as u64,
+                                        )
+                                    } else {
+                                        prev_ms
+                                    }
+                                });
+                                if step_exp.is_some_and(|exp| step_cur_ms.abs_diff(exp) > 8_000) {
+                                    force_resync = true;
+                                    break;
+                                }
+                                last_replay_sync = Some((step_cur_ms, Instant::now()));
+                                if step_playing {
+                                    remaining_ms = remaining_ms.saturating_sub(step_ms);
+                                }
+                            }
+                        } else {
+                            tokio::select! {
+                                _ = cancel.notified() => break,
+                                _ = tokio::time::sleep(Duration::from_millis(wait_ms)) => {}
+                            }
+                        }
                     }
                     Err(e) => {
                         if !alive_flag.load(Ordering::SeqCst) || *chat_epoch.peek() != epoch {
                             break;
                         }
-                        if err_retries < 2 {
+                        if err_retries < 6 {
                             err_retries += 1;
-                            let delay_secs = 3u64 * (1 << (err_retries - 1));
-                            tokio::time::sleep(Duration::from_secs(delay_secs)).await;
+                            let delay_secs = (2u64 << (err_retries - 1)).min(60);
+                            tokio::select! {
+                                _ = cancel.notified() => break,
+                                _ = tokio::time::sleep(Duration::from_secs(delay_secs)) => {}
+                                res = net_rx.changed() => {
+                                    if res.is_ok() {
+                                        err_retries = 0;
+                                    }
+                                }
+                            }
                             continue;
                         }
                         chat_error.set(Some(e.to_string()));
-                        break;
+                        let reconnected = tokio::select! {
+                            _ = cancel.notified() => false,
+                            res = net_rx.changed() => res.is_ok(),
+                        };
+                        if !reconnected
+                            || !alive_flag.load(Ordering::SeqCst)
+                            || *chat_epoch.peek() != epoch
+                        {
+                            break;
+                        }
+                        chat_error.set(None);
+                        err_retries = 0;
+                        tok = initial_tok.clone();
+                        if is_replay {
+                            force_resync = true;
+                        }
                     }
                 }
             }
@@ -1228,6 +1502,9 @@ pub fn WatchPage(
         None
     };
 
+    let is_live = watch.as_ref().is_some_and(|w| w.is_live)
+        || stream.as_ref().is_some_and(|s| s.is_live);
+
     let current_video_item = VideoItem {
         id: video_id.clone(),
         title: title.clone(),
@@ -1242,7 +1519,7 @@ pub fn WatchPage(
             .map(|s| format_duration(s.length_secs)),
         views_text: watch.as_ref().map(|w| w.views_text.clone()),
         published_text: watch.as_ref().map(|w| w.date_text.clone()),
-        is_live: watch.as_ref().is_some_and(|w| w.is_live),
+        is_live,
         ..Default::default()
     };
 
@@ -1805,7 +2082,7 @@ pub fn WatchPage(
                     }
                 }
 
-                if !is_offline {
+                if !is_offline && !is_live {
                     {
                         let (dl_btn_class, dl_btn_label, dl_is_done) = match &video_dl_job {
                             Some(j) if j.status == DownloadStatus::Downloading => {
@@ -2075,6 +2352,25 @@ pub fn WatchPage(
                                 }
                             }
                         }
+                    }
+                } else if is_offline {
+                    button {
+                        class: "btn btn-primary",
+                        r#type: "button",
+                        onclick: {
+                            let vid_item = current_video_item.clone();
+                            let pl_id = playlist_id.clone();
+                            move |_| {
+                                let cur_t = *player.current_time.peek();
+                                synced_watch_for.set(None);
+                                player.open_video(vid_item.clone(), pl_id.clone());
+                                if cur_t > 0.5 {
+                                    player.initial_seek.set(Some(cur_t));
+                                }
+                            }
+                        },
+                        IconPlay { size: 16 }
+                        {tr(&ui_lang, "Watch Online")}
                     }
                 }
 
@@ -2450,19 +2746,19 @@ pub fn WatchPage(
                     div {
                         class: "chat-messages",
                         onscroll: move |_| {
-                            let now = Instant::now();
-                            if last_chat_scroll_check
-                                .peek()
-                                .is_some_and(|prev| now.duration_since(prev) < Duration::from_millis(150))
-                            {
-                                return;
-                            }
-                            last_chat_scroll_check.set(Some(now));
+                            let seq = chat_scroll_eval_seq.peek().wrapping_add(1);
+                            chat_scroll_eval_seq.set(seq);
                             spawn(async move {
+                                tokio::time::sleep(Duration::from_millis(120)).await;
+                                if *chat_scroll_eval_seq.peek() != seq {
+                                    return;
+                                }
                                 let mut eval = document::eval(
                                     "const el = document.querySelector('.chat-messages'); dioxus.send(el ? (el.scrollHeight - el.scrollTop - el.clientHeight <= 60) : true);",
                                 );
-                                if let Ok(at_bottom) = eval.recv::<bool>().await {
+                                if let Ok(at_bottom) = eval.recv::<bool>().await
+                                    && *chat_scroll_eval_seq.peek() == seq
+                                {
                                     chat_at_bottom.set(at_bottom);
                                 }
                             });
@@ -2476,6 +2772,7 @@ pub fn WatchPage(
                                     r#type: "button",
                                     onclick: move |_| {
                                         chat_error.set(None);
+                                        chat_ended.set(false);
                                         active_chat_key.set(None);
                                         let next_tick = *chat_retry_tick.peek() + 1;
                                         chat_retry_tick.set(next_tick);
@@ -2484,7 +2781,7 @@ pub fn WatchPage(
                                 }
                             }
                         }
-                        if chat_messages.read().is_empty() && chat_error().is_none() {
+                        if chat_messages.read().is_empty() && chat_error().is_none() && !chat_ended() {
                             div { class: "card-sub", {tr(&ui_lang, "Waiting for chat messages...")} }
                         }
                         for (midx, m) in chat_messages.read().iter().enumerate() {
@@ -2554,6 +2851,26 @@ pub fn WatchPage(
                             }
                         }
                     }
+                    if chat_ended() && chat_error().is_none() {
+                        div {
+                            class: "status-box status-box-compact",
+                            style: "margin: 0.25rem 0.5rem; display: flex; align-items: center; justify-content: space-between; gap: 0.5rem;",
+                            span { {tr(&ui_lang, "Live chat ended")} }
+                            button {
+                                class: "btn",
+                                style: "padding: 0.1875rem 0.625rem; font-size: 0.75rem;",
+                                r#type: "button",
+                                onclick: move |_| {
+                                    chat_ended.set(false);
+                                    chat_error.set(None);
+                                    active_chat_key.set(None);
+                                    let next_tick = *chat_retry_tick.peek() + 1;
+                                    chat_retry_tick.set(next_tick);
+                                },
+                                {tr(&ui_lang, "Reconnect")}
+                            }
+                        }
+                    }
                     if !chat_at_bottom() {
                         div { style: "display: flex; justify-content: center; padding: 0.25rem; border-top: 1px solid var(--border);",
                             button {
@@ -2561,6 +2878,8 @@ pub fn WatchPage(
                                 style: "padding: 0.1875rem 0.75rem; font-size: 0.75rem;",
                                 r#type: "button",
                                 onclick: move |_| {
+                                    let seq = chat_scroll_eval_seq.peek().wrapping_add(1);
+                                    chat_scroll_eval_seq.set(seq);
                                     chat_at_bottom.set(true);
                                     let _ = document::eval(
                                         "const el = document.querySelector('.chat-messages'); if (el) el.scrollTop = el.scrollHeight;",
@@ -2571,6 +2890,21 @@ pub fn WatchPage(
                         }
                     }
                     if !watch.as_ref().is_some_and(|w| w.live_chat_is_replay) {
+                        if let Some(err) = chat_send_error() {
+                            div {
+                                class: "status-box status-err status-box-compact",
+                                style: "margin: 0.25rem 0.5rem 0; display: flex; align-items: center; justify-content: space-between; gap: 0.5rem;",
+                                span { "{err}" }
+                                button {
+                                    class: "icon-btn",
+                                    style: "width: 1.5rem; height: 1.5rem; flex-shrink: 0;",
+                                    r#type: "button",
+                                    title: tr(&ui_lang, "Close"),
+                                    onclick: move |_| chat_send_error.set(None),
+                                    IconClose { size: 13 }
+                                }
+                            }
+                        }
                         if *auth.signed_in.read() {
                             form {
                                 class: "chat-form",
@@ -2585,7 +2919,7 @@ pub fn WatchPage(
                                             return;
                                         }
                                         chat_sending.set(true);
-                                        chat_error.set(None);
+                                        chat_send_error.set(None);
                                         let yt = yt.clone();
                                         let cid = cid.clone();
                                         let vid = vid.clone();
@@ -2597,7 +2931,7 @@ pub fn WatchPage(
                                                     chat_draft.set(String::new());
                                                 }
                                                 Err(e) => {
-                                                    chat_error.set(Some(e.to_string()));
+                                                    chat_send_error.set(Some(e.to_string()));
                                                 }
                                             }
                                             chat_sending.set(false);
@@ -2609,7 +2943,12 @@ pub fn WatchPage(
                                     style: "min-width: 0; flex: 1;",
                                     placeholder: tr(&ui_lang, "Say something..."),
                                     value: "{chat_draft()}",
-                                    oninput: move |e| chat_draft.set(e.value()),
+                                    oninput: move |e| {
+                                        chat_draft.set(e.value());
+                                        if chat_send_error.peek().is_some() {
+                                            chat_send_error.set(None);
+                                        }
+                                    },
                                 }
                                 button {
                                     class: "btn btn-primary",
@@ -2632,6 +2971,7 @@ pub fn WatchPage(
                 }
             } else if effective_side_tab == "transcript" && has_transcript {
                 TranscriptSidebarPanel {
+                    key: "transcript-{video_id}",
                     video_id: video_id.clone(),
                     captions,
                     action_status,
@@ -2966,5 +3306,65 @@ pub fn WatchPage(
             }
             {sidebar_panel}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use yt_core::TranscriptCue;
+
+    fn cue(start_ms: u64, end_ms: u64) -> TranscriptCue {
+        TranscriptCue {
+            start_ms,
+            end_ms,
+            text: String::new(),
+        }
+    }
+
+    #[test]
+    fn find_active_cue_clamps_overlapping_end_to_next_start() {
+        let cues = vec![cue(0, 5000), cue(2500, 7500), cue(5000, 10000)];
+        assert_eq!(find_active_cue_idx(&cues, 0), Some(0));
+        assert_eq!(find_active_cue_idx(&cues, 2499), Some(0));
+        assert_eq!(find_active_cue_idx(&cues, 2500), Some(1));
+        assert_eq!(find_active_cue_idx(&cues, 4000), Some(1));
+        assert_eq!(find_active_cue_idx(&cues, 5000), Some(2));
+        assert_eq!(find_active_cue_idx(&cues, 9999), Some(2));
+        assert_eq!(find_active_cue_idx(&cues, 10000), None);
+    }
+
+    #[test]
+    fn find_active_cue_handles_gaps_and_point_cues() {
+        let cues = vec![cue(1000, 2000), cue(5000, 0), cue(8000, 0)];
+        assert_eq!(find_active_cue_idx(&cues, 500), None);
+        assert_eq!(find_active_cue_idx(&cues, 1500), Some(0));
+        assert_eq!(find_active_cue_idx(&cues, 3000), None);
+        assert_eq!(find_active_cue_idx(&cues, 6000), Some(1));
+        assert_eq!(find_active_cue_idx(&cues, 9500), Some(2));
+    }
+
+    #[test]
+    fn pick_default_caption_track_prefers_caption_lang_then_ui_lang() {
+        let tracks = vec![
+            CaptionTrack {
+                lang: "ja".into(),
+                name: "Japanese".into(),
+                ..Default::default()
+            },
+            CaptionTrack {
+                lang: "en-US".into(),
+                name: "English".into(),
+                ..Default::default()
+            },
+            CaptionTrack {
+                lang: "vi".into(),
+                name: "Vietnamese".into(),
+                ..Default::default()
+            },
+        ];
+        assert_eq!(pick_default_caption_track(&tracks, "vi", "en"), 2);
+        assert_eq!(pick_default_caption_track(&tracks, "", "en"), 1);
+        assert_eq!(pick_default_caption_track(&tracks, "fr", "de"), 0);
     }
 }

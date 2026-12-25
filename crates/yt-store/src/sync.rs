@@ -1,13 +1,13 @@
 use crate::{
     AccountsVault, Result, SavedAccount, Settings, Store, StoreError, SubCleanupRules,
-    load_kv_json, merge_same_account_credentials, monotonic_now_ms, next_account_id, qr,
-    save_kv_json, session_has_credentials,
+    is_default_syncable_settings, load_kv_json, merge_same_account_credentials, monotonic_now_ms,
+    next_account_id, qr, save_kv_json, session_has_credentials, syncable_settings_equal,
 };
 use rand::Rng;
 use serde::{Deserialize, Serialize};
 use std::io::ErrorKind;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -141,6 +141,7 @@ fn merge_sync_auth(store: &Store, incoming: &SyncPayload) -> bool {
         let was_signed_in = vault.active_id.is_some();
         let mut auth_updated = false;
         let mut mapped_active_id: Option<String> = None;
+        let mut first_imported_id: Option<String> = None;
 
         for inc_acc in &inc_vault.accounts {
             if inc_acc.id.trim().is_empty() || !session_has_credentials(&inc_acc.session) {
@@ -177,12 +178,17 @@ fn merge_sync_auth(store: &Store, incoming: &SyncPayload) -> bool {
                 auth_updated = true;
                 id
             };
+            if first_imported_id.is_none() {
+                first_imported_id = Some(local_id.clone());
+            }
             if inc_vault.active_id.as_deref() == Some(inc_acc.id.as_str()) {
                 mapped_active_id = Some(local_id);
             }
         }
 
-        if !was_signed_in && let Some(new_active) = mapped_active_id {
+        if !was_signed_in
+            && let Some(new_active) = mapped_active_id.or(first_imported_id)
+        {
             vault.active_id = Some(new_active);
             auth_updated = true;
         }
@@ -289,28 +295,45 @@ impl Store {
         };
 
         let before = self.settings_snapshot();
-        match self.update_settings(|cur| {
-            let window_width = cur.window_width;
-            let window_height = cur.window_height;
-            let window_x = cur.window_x;
-            let window_y = cur.window_y;
-            let window_maximized = cur.window_maximized;
-            let minimize_to_tray = cur.minimize_to_tray;
-            *cur = incoming.settings.clone();
-            cur.window_width = window_width;
-            cur.window_height = window_height;
-            cur.window_x = window_x;
-            cur.window_y = window_y;
-            cur.window_maximized = window_maximized;
-            cur.minimize_to_tray = minimize_to_tray;
-        }) {
-            Ok(after) => {
-                stats.settings_updated = rules_updated || *after != *before;
+        let should_apply_settings = incoming.settings.settings_updated_at > before.settings_updated_at
+            || (incoming.settings.settings_updated_at == 0
+                && before.settings_updated_at == 0
+                && !is_default_syncable_settings(&incoming.settings)
+                && is_default_syncable_settings(&before));
+
+        if should_apply_settings {
+            match self.update_settings(|cur| {
+                let proxy = cur.proxy.clone();
+                let ui_scale = cur.ui_scale;
+                let skipped_update_version = cur.skipped_update_version.clone();
+                let window_width = cur.window_width;
+                let window_height = cur.window_height;
+                let window_x = cur.window_x;
+                let window_y = cur.window_y;
+                let window_maximized = cur.window_maximized;
+                let minimize_to_tray = cur.minimize_to_tray;
+                *cur = incoming.settings.clone();
+                cur.proxy = proxy;
+                cur.ui_scale = ui_scale;
+                cur.skipped_update_version = skipped_update_version;
+                cur.window_width = window_width;
+                cur.window_height = window_height;
+                cur.window_x = window_x;
+                cur.window_y = window_y;
+                cur.window_maximized = window_maximized;
+                cur.minimize_to_tray = minimize_to_tray;
+            }) {
+                Ok(after) => {
+                    stats.settings_updated =
+                        rules_updated || !syncable_settings_equal(&before, &after);
+                }
+                Err(err) => {
+                    tracing::warn!(error = %err, "failed to persist synced settings");
+                    stats.settings_updated = rules_updated;
+                }
             }
-            Err(err) => {
-                tracing::warn!(error = %err, "failed to persist synced settings");
-                stats.settings_updated = rules_updated;
-            }
+        } else {
+            stats.settings_updated = rules_updated;
         }
 
         let auth_updated = if accept_auth {
@@ -323,9 +346,18 @@ impl Store {
     }
 }
 
+struct ResetRunningOnDrop(Arc<AtomicBool>);
+
+impl Drop for ResetRunningOnDrop {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
 pub struct LanSyncHost {
     info: LanSyncInfo,
     stop_tx: watch::Sender<bool>,
+    running: Arc<AtomicBool>,
     task: Option<JoinHandle<()>>,
 }
 
@@ -334,7 +366,12 @@ impl LanSyncHost {
         &self.info
     }
 
+    pub fn is_running(&self) -> bool {
+        self.running.load(Ordering::Acquire)
+    }
+
     pub fn stop(&mut self) {
+        self.running.store(false, Ordering::Release);
         let _ = self.stop_tx.send(true);
         if let Some(handle) = self.task.take() {
             handle.abort();
@@ -362,8 +399,11 @@ impl LanSyncHost {
 
         let (stop_tx, mut stop_rx) = watch::channel(false);
         let failed_attempts = Arc::new(AtomicU32::new(0));
+        let running = Arc::new(AtomicBool::new(true));
+        let running_task = Arc::clone(&running);
 
         let task = tokio::spawn(async move {
+            let _guard = ResetRunningOnDrop(running_task);
             let deadline = tokio::time::sleep(Duration::from_secs(HOST_AUTO_STOP_SECS));
             tokio::pin!(deadline);
 
@@ -402,6 +442,7 @@ impl LanSyncHost {
         Ok(Self {
             info,
             stop_tx,
+            running,
             task: Some(task),
         })
     }
@@ -647,7 +688,7 @@ async fn handle_connection(
 }
 
 pub async fn lan_sync_exchange(
-    http: &reqwest::Client,
+    _http: &reqwest::Client,
     store: &Store,
     target: &str,
     pin_override: Option<&str>,
@@ -661,9 +702,16 @@ pub async fn lan_sync_exchange(
         .or(parsed.pin)
         .ok_or_else(|| sync_err(ErrorKind::InvalidInput, "missing sync PIN"))?;
 
+    let direct_http = reqwest::Client::builder()
+        .no_proxy()
+        .connect_timeout(Duration::from_secs(5))
+        .timeout(Duration::from_secs(20))
+        .build()
+        .map_err(|e| sync_err(ErrorKind::Other, format!("failed to build LAN sync client: {e}")))?;
+
     let payload = store.export_sync_payload(include_auth);
     let url = format!("{}/sync/exchange", parsed.base_url);
-    let resp = http
+    let resp = direct_http
         .post(&url)
         .header("X-Sync-Pin", &pin)
         .json(&payload)
@@ -1055,5 +1103,191 @@ mod tests {
         assert_eq!(vault_2.accounts.len(), 2);
         assert_eq!(vault_2.active_id.as_deref(), Some(first_active.as_str()));
         assert!(legacy_dst.auth_session_load().unwrap().tv.is_none());
+    }
+
+    #[tokio::test]
+    async fn fresh_client_does_not_clobber_configured_host_and_preserves_device_local() {
+        let dir_host = TempDir::new("sync_fresh_host");
+        let host_store = Store::open(dir_host.path().to_path_buf()).unwrap();
+        let dir_mobile = TempDir::new("sync_fresh_mobile");
+        let mobile_store = Store::open(dir_mobile.path().to_path_buf()).unwrap();
+
+        host_store
+            .update_settings(|s| {
+                s.theme = "light".into();
+                s.language = "ja".into();
+                s.default_quality = 2160;
+                s.proxy = "socks5://127.0.0.1:1080".into();
+                s.ui_scale = 125;
+                s.skipped_update_version = Some("0.1.99".into());
+                s.window_width = 1920;
+                s.window_height = 1080;
+                s.window_x = Some(12);
+                s.window_y = Some(24);
+                s.window_maximized = true;
+                s.minimize_to_tray = true;
+            })
+            .unwrap();
+        assert!(host_store.settings_snapshot().settings_updated_at > 0);
+
+        mobile_store
+            .update_settings(|s| {
+                s.proxy = "http://10.0.0.2:8080".into();
+                s.ui_scale = 90;
+                s.skipped_update_version = Some("0.1.50".into());
+            })
+            .unwrap();
+        assert_eq!(mobile_store.settings_snapshot().settings_updated_at, 0);
+
+        let mut host = LanSyncHost::start(Arc::clone(&host_store), false, Arc::new(|_, _| {}))
+            .await
+            .unwrap();
+        assert!(host.is_running());
+        let info = host.info().clone();
+        let http = reqwest::Client::new();
+        let target = format!("yt-sync://127.0.0.1:{}/{}", info.port, info.pin);
+
+        let (mobile_stats, _) = lan_sync_exchange(&http, &mobile_store, &target, None, false)
+            .await
+            .unwrap();
+        assert!(mobile_stats.settings_updated);
+
+        let host_after = host_store.settings_snapshot();
+        assert_eq!(host_after.theme, "light");
+        assert_eq!(host_after.language, "ja");
+        assert_eq!(host_after.default_quality, 2160);
+        assert_eq!(host_after.proxy, "socks5://127.0.0.1:1080");
+        assert_eq!(host_after.ui_scale, 125);
+        assert_eq!(host_after.skipped_update_version.as_deref(), Some("0.1.99"));
+        assert_eq!(host_after.window_width, 1920);
+        assert_eq!(host_after.window_height, 1080);
+        assert_eq!(host_after.window_x, Some(12));
+        assert_eq!(host_after.window_y, Some(24));
+        assert!(host_after.window_maximized);
+        assert!(host_after.minimize_to_tray);
+
+        let mobile_after = mobile_store.settings_snapshot();
+        assert_eq!(mobile_after.theme, "light");
+        assert_eq!(mobile_after.language, "ja");
+        assert_eq!(mobile_after.default_quality, 2160);
+        assert_eq!(mobile_after.proxy, "http://10.0.0.2:8080");
+        assert_eq!(mobile_after.ui_scale, 90);
+        assert_eq!(mobile_after.skipped_update_version.as_deref(), Some("0.1.50"));
+
+        host.stop();
+        assert!(!host.is_running());
+    }
+
+    #[test]
+    fn merge_sync_prefers_fresher_tokens_and_activates_first_valid_account() {
+        let dir = TempDir::new("sync_fresh_tokens");
+        let store = Store::open(dir.path().to_path_buf()).unwrap();
+
+        let mut cookies = BTreeMap::new();
+        cookies.insert("SAPISID".into(), "fresh_sapisid".into());
+        let fresh_session = AuthSession {
+            tv: Some(TvOAuthTokens {
+                access_token: "fresh_tv".into(),
+                refresh_token: "fresh_tv_ref".into(),
+                expires_at: 2_000_000,
+            }),
+            web: Some(WebCookieSession {
+                cookies,
+                user_session_id: Some("uid_1".into()),
+                channel_syncid: None,
+                session_index: 0,
+            }),
+            account: Some(yt_core::AccountInfo {
+                name: "User".into(),
+                email: Some("user@example.com".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let fresh_studio = yt_core::StudioOAuthTokens {
+            client_id: "cid".into(),
+            client_secret: "sec".into(),
+            access_token: "fresh_studio".into(),
+            refresh_token: "fresh_studio_ref".into(),
+            expires_at: 3_000_000,
+            ..Default::default()
+        };
+        let (acc_id, _) = store.account_upsert_and_activate(fresh_session, Some(fresh_studio), false);
+
+        let stale_payload = SyncPayload {
+            accounts_vault: Some(AccountsVault {
+                active_id: Some("remote_1".into()),
+                accounts: vec![SavedAccount {
+                    id: "remote_1".into(),
+                    session: AuthSession {
+                        tv: Some(TvOAuthTokens {
+                            access_token: "stale_tv".into(),
+                            refresh_token: "stale_tv_ref".into(),
+                            expires_at: 100,
+                        }),
+                        web: Some(WebCookieSession {
+                            cookies: BTreeMap::new(),
+                            user_session_id: Some("uid_1".into()),
+                            channel_syncid: None,
+                            session_index: 0,
+                        }),
+                        account: Some(yt_core::AccountInfo {
+                            name: "User".into(),
+                            email: Some("user@example.com".into()),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    },
+                    studio_oauth: Some(yt_core::StudioOAuthTokens {
+                        client_id: "cid".into(),
+                        client_secret: "sec".into(),
+                        access_token: "stale_studio".into(),
+                        refresh_token: "stale_studio_ref".into(),
+                        expires_at: 100,
+                        ..Default::default()
+                    }),
+                    added_at: 1,
+                    last_used_at: 1,
+                }],
+            }),
+            ..Default::default()
+        };
+        let _ = store.merge_sync_payload(&stale_payload, true);
+        let vault = store.accounts_vault_load();
+        let acc = vault.accounts.iter().find(|a| a.id == acc_id).unwrap();
+        assert_eq!(acc.session.tv.as_ref().unwrap().access_token, "fresh_tv");
+        assert_eq!(acc.studio_oauth.as_ref().unwrap().access_token, "fresh_studio");
+        assert_eq!(
+            acc.session.web.as_ref().unwrap().cookies.get("SAPISID").map(String::as_str),
+            Some("fresh_sapisid")
+        );
+
+        let dir_out = TempDir::new("sync_fallback_active");
+        let out_store = Store::open(dir_out.path().to_path_buf()).unwrap();
+        let dangling_payload = SyncPayload {
+            accounts_vault: Some(AccountsVault {
+                active_id: Some("non_existent_id".into()),
+                accounts: vec![SavedAccount {
+                    id: "valid_first".into(),
+                    session: AuthSession {
+                        tv: Some(TvOAuthTokens {
+                            access_token: "tok".into(),
+                            refresh_token: "ref".into(),
+                            expires_at: 999,
+                        }),
+                        ..Default::default()
+                    },
+                    studio_oauth: None,
+                    added_at: 1,
+                    last_used_at: 1,
+                }],
+            }),
+            ..Default::default()
+        };
+        let (_, auth_updated) = out_store.merge_sync_payload(&dangling_payload, true);
+        assert!(auth_updated);
+        let out_vault = out_store.accounts_vault_load();
+        assert_eq!(out_vault.accounts.len(), 1);
+        assert_eq!(out_vault.active_id.as_deref(), Some(out_vault.accounts[0].id.as_str()));
     }
 }

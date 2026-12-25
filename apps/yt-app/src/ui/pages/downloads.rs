@@ -1,6 +1,7 @@
 use crate::state::{AppContext, NavState, OfflineEntryMeta, PlayerState, Route};
 use crate::ui::icons::*;
 use dioxus::prelude::*;
+use std::collections::HashSet;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -33,6 +34,22 @@ fn status_label(job: &DownloadJobSnapshot, ui_lang: &str) -> String {
             }
             _ => crate::i18n::tr(ui_lang, "Failed").into(),
         },
+    }
+}
+
+#[cfg(target_os = "android")]
+fn infer_media_mime(path: &Path) -> &'static str {
+    match path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("m4a") => "audio/mp4",
+        Some("aac") => "audio/aac",
+        Some("webm") => "video/webm",
+        Some("mp3") => "audio/mpeg",
+        _ => "video/mp4",
     }
 }
 
@@ -116,22 +133,27 @@ pub fn DownloadsPage() -> Element {
         .into_iter()
         .filter(|j| j.status == DownloadStatus::Completed)
         .collect();
-    let offline_entries: std::rc::Rc<Vec<(VideoItem, OfflineEntryMeta)>> = std::rc::Rc::new(
-        completed_jobs
-            .iter()
-            .filter_map(|j| {
-                j.path.as_ref().filter(|p| !p.is_empty()).map(|p| {
+    let offline_entries: std::rc::Rc<Vec<(VideoItem, OfflineEntryMeta)>> = {
+        let mut seen_ids = HashSet::new();
+        std::rc::Rc::new(
+            completed_jobs
+                .iter()
+                .filter_map(|j| {
+                    let p = j.path.as_ref().filter(|p| !p.is_empty())?;
+                    if !seen_ids.insert(j.video.id.clone()) {
+                        return None;
+                    }
                     let sub = j.subtitle_path.as_ref().filter(|sp| !sp.is_empty()).map(|sp| {
                         (
                             sp.clone(),
                             j.subtitle_lang.clone().unwrap_or_else(|| "en".into()),
                         )
                     });
-                    (j.video.clone(), (p.clone(), j.is_hls_bundle, sub))
+                    Some((j.video.clone(), (p.clone(), j.is_hls_bundle, sub)))
                 })
-            })
-            .collect(),
-    );
+                .collect(),
+        )
+    };
     let ui_lang = nav.settings.read().ui_language.clone();
     let downloads_dir = ctx.store.downloads_dir();
     let downloads_dir_display = downloads_dir.display().to_string();
@@ -443,7 +465,8 @@ pub fn DownloadsPage() -> Element {
                                                             class: "btn",
                                                             title: "{share_lbl}",
                                                             onclick: move |_| {
-                                                                crate::android::share_file(Path::new(&dl_path), "video/mp4");
+                                                                let dl_p = Path::new(&dl_path);
+                                                                crate::android::share_file(dl_p, infer_media_mime(dl_p));
                                                             },
                                                             IconShare { size: 15 }
                                                             span { "{share_lbl}" }
@@ -468,11 +491,22 @@ pub fn DownloadsPage() -> Element {
                                                                 }
                                                                 offline_err.set(None);
                                                                 let vid = video.id.clone();
-                                                                let idx = entries
-                                                                    .iter()
-                                                                    .position(|(v, _)| v.id == vid)
-                                                                    .unwrap_or(0);
-                                                                player.set_offline_queue((*entries).clone(), idx);
+                                                                let clicked_meta: OfflineEntryMeta = (
+                                                                    path.clone(),
+                                                                    is_hls_bundle,
+                                                                    sub.clone(),
+                                                                );
+                                                                let mut queue_entries = (*entries).clone();
+                                                                let idx = if let Some(pos) =
+                                                                    queue_entries.iter().position(|(v, _)| v.id == vid)
+                                                                {
+                                                                    queue_entries[pos] = (video.clone(), clicked_meta);
+                                                                    pos
+                                                                } else {
+                                                                    queue_entries.push((video.clone(), clicked_meta));
+                                                                    queue_entries.len() - 1
+                                                                };
+                                                                player.set_offline_queue(queue_entries, idx);
                                                                 player.open_offline(
                                                                     video.clone(),
                                                                     path.clone(),

@@ -212,6 +212,7 @@ pub struct NavState {
     pub escape_tick: Signal<u64>,
     pub toast: Signal<Option<ToastMessage>>,
     pub toast_seq: Signal<u64>,
+    pub nav_retrigger_tick: Signal<u64>,
 }
 
 impl NavState {
@@ -275,6 +276,10 @@ impl NavState {
 
     pub fn navigate(&mut self, route: Route) {
         if self.current() == route {
+            if matches!(route, Route::Watch { start_secs: Some(_), .. }) {
+                let next = self.nav_retrigger_tick.peek().wrapping_add(1);
+                self.nav_retrigger_tick.set(next);
+            }
             return;
         }
         let idx = *self.index.read();
@@ -464,6 +469,7 @@ pub struct UpdateState {
     pub status_message: Signal<Option<String>>,
     pub error: Signal<Option<String>>,
     pub last_checked: Signal<Option<String>>,
+    pub pending_force_banner: Signal<bool>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -520,6 +526,8 @@ pub struct PlayerState {
     pub volume: Signal<f64>,
     pub playback_rate: Signal<f64>,
     pub queue_detached: Signal<bool>,
+    pub queue_source_playlist_id: Signal<Option<String>>,
+    pub queue_user_modified: Signal<bool>,
 }
 
 pub fn set_native_fullscreen(enabled: bool) {
@@ -692,6 +700,60 @@ fn shuffle_place_at_end(order: &mut Vec<usize>, shuffle_pos: &mut usize, idx: us
     *shuffle_pos = order.len().saturating_sub(1);
 }
 
+fn shuffle_move_pos(order: &mut [usize], pos: &mut usize, from_spos: usize, to_spos: usize) {
+    if from_spos >= order.len() || to_spos >= order.len() || from_spos == to_spos {
+        return;
+    }
+    if from_spos < to_spos {
+        order[from_spos..=to_spos].rotate_left(1);
+        if *pos == from_spos {
+            *pos = to_spos;
+        } else if *pos > from_spos && *pos <= to_spos {
+            *pos -= 1;
+        }
+    } else {
+        order[to_spos..=from_spos].rotate_right(1);
+        if *pos == from_spos {
+            *pos = to_spos;
+        } else if *pos >= to_spos && *pos < from_spos {
+            *pos += 1;
+        }
+    }
+}
+
+fn remove_queue_transition(
+    old_len: usize,
+    cur: usize,
+    detached: bool,
+    has_active: bool,
+    idx: usize,
+) -> Option<(usize, bool)> {
+    if idx >= old_len {
+        return None;
+    }
+    let new_len = old_len - 1;
+    if new_len == 0 {
+        Some((0, has_active))
+    } else if idx < cur {
+        Some((cur - 1, detached))
+    } else if idx == cur {
+        Some((cur.min(new_len - 1), true))
+    } else {
+        Some((cur, detached))
+    }
+}
+
+fn clear_queue_transition(
+    retained_len: usize,
+    has_active: bool,
+) -> (usize, bool, Vec<usize>, usize) {
+    if retained_len == 0 {
+        (0, has_active, Vec::new(), 0)
+    } else {
+        (0, false, (0..retained_len).collect(), 0)
+    }
+}
+
 fn shuffle_next_slot(
     order: &[usize],
     pos: usize,
@@ -763,7 +825,8 @@ impl PlayerState {
         start_secs: Option<f64>,
     ) {
         self.open_video(video, playlist_id);
-        self.initial_seek.set(start_secs.filter(|s| *s > 0.5));
+        self.initial_seek
+            .set(start_secs.filter(|s| s.is_finite() && *s >= 0.0));
     }
 
     fn activate_queue_target(&mut self, video: VideoItem, playlist_id: Option<String>, preserve_mini: bool) {
@@ -857,6 +920,8 @@ impl PlayerState {
         }
         drop(map);
         let clamped = cur_idx.min(videos.len() - 1);
+        self.queue_source_playlist_id.set(None);
+        self.queue_user_modified.set(false);
         self.queue.set(videos);
         self.queue_index.set(clamped);
         if *self.shuffle.peek() {
@@ -873,10 +938,22 @@ impl PlayerState {
         is_hls_bundle: bool,
         subtitle: Option<(String, String)>,
     ) {
+        self.open_offline_at(video, path, is_hls_bundle, subtitle, None);
+    }
+
+    pub fn open_offline_at(
+        &mut self,
+        video: VideoItem,
+        path: String,
+        is_hls_bundle: bool,
+        subtitle: Option<(String, String)>,
+        start_secs: Option<f64>,
+    ) {
         self.queue_detached.set(false);
         self.force_mini.set(false);
         self.is_offline_session.set(true);
-        self.initial_seek.set(None);
+        self.initial_seek
+            .set(start_secs.filter(|s| s.is_finite() && *s >= 0.0));
         self.current_time.set(0.0);
         self.duration.set(video.duration_secs.unwrap_or(0) as f64);
         self.offline_map
@@ -979,6 +1056,31 @@ impl PlayerState {
         }
     }
 
+    pub fn append_unseen_playlist_items(&mut self, videos: Vec<VideoItem>) {
+        if videos.is_empty() {
+            return;
+        }
+        let added_indices = {
+            let mut q = self.queue.write();
+            let mut added = Vec::new();
+            for v in videos {
+                if !q.iter().any(|existing| existing.id == v.id) {
+                    q.push(v);
+                    added.push(q.len() - 1);
+                }
+            }
+            added
+        };
+        if !added_indices.is_empty() && *self.shuffle.peek() {
+            let mut order = self.shuffle_order.write();
+            for idx in added_indices {
+                if !order.contains(&idx) {
+                    order.push(idx);
+                }
+            }
+        }
+    }
+
     pub fn set_queue_and_play(
         &mut self,
         videos: Vec<VideoItem>,
@@ -989,6 +1091,8 @@ impl PlayerState {
             return;
         };
         self.queue_detached.set(false);
+        self.queue_source_playlist_id.set(playlist_id.clone());
+        self.queue_user_modified.set(false);
         self.queue.set(videos);
         self.queue_index.set(start_idx);
         self.open_video(target, playlist_id);
@@ -1003,6 +1107,8 @@ impl PlayerState {
             return None;
         }
         self.queue_detached.set(false);
+        self.queue_source_playlist_id.set(playlist_id.clone());
+        self.queue_user_modified.set(false);
         let order = build_random_order(videos.len());
         let first_idx = *order.first().unwrap_or(&0);
         let target = videos.get(first_idx)?.clone();
@@ -1070,6 +1176,7 @@ impl PlayerState {
                 (None, dst, cur, old_len, q.len())
             }
         };
+        self.queue_user_modified.set(true);
         if *self.shuffle.peek() {
             if self.shuffle_order.peek().len() == old_len {
                 let mut order = self.shuffle_order.write();
@@ -1104,36 +1211,35 @@ impl PlayerState {
                 None
             }
         };
-        if let Some(idx) = inserted_idx
-            && *self.shuffle.peek()
-        {
-            let mut order = self.shuffle_order.write();
-            if !order.contains(&idx) {
-                order.push(idx);
+        if let Some(idx) = inserted_idx {
+            self.queue_user_modified.set(true);
+            if *self.shuffle.peek() {
+                let mut order = self.shuffle_order.write();
+                if !order.contains(&idx) {
+                    order.push(idx);
+                }
             }
         }
     }
 
     pub fn remove_queue_at(&mut self, idx: usize) {
+        let has_active = self.active.peek().is_some();
         let (old_len, new_len) = {
             let mut q = self.queue.write();
-            if idx >= q.len() {
-                return;
-            }
             let old_len = q.len();
-            q.remove(idx);
             let cur = *self.queue_index.peek();
-            if q.is_empty() {
-                self.queue_index.set(0);
-                self.queue_detached.set(false);
-            } else if idx < cur {
-                self.queue_index.set(cur - 1);
-            } else if idx == cur {
-                self.queue_index.set(cur.min(q.len() - 1));
-                self.queue_detached.set(true);
-            }
+            let detached = *self.queue_detached.peek();
+            let Some((next_cur, next_detached)) =
+                remove_queue_transition(old_len, cur, detached, has_active, idx)
+            else {
+                return;
+            };
+            q.remove(idx);
+            self.queue_index.set(next_cur);
+            self.queue_detached.set(next_detached);
             (old_len, q.len())
         };
+        self.queue_user_modified.set(true);
         if *self.shuffle.peek() {
             if new_len == 0 {
                 self.shuffle_order.set(Vec::new());
@@ -1180,6 +1286,7 @@ impl PlayerState {
             self.queue_index.set(remap(cur));
             dst
         };
+        self.queue_user_modified.set(true);
         if *self.shuffle.peek() {
             let remap = |i: usize| -> usize {
                 if i == idx {
@@ -1199,20 +1306,46 @@ impl PlayerState {
         }
     }
 
-    pub fn clear_queue(&mut self) {
-        self.queue_detached.set(false);
-        if let Some(cur_id) = self.active_video_id() {
-            let mut q = self.queue.write();
-            q.retain(|v| v.id == cur_id);
-            self.queue_index.set(0);
-            self.shuffle_order.set(vec![0]);
-            self.shuffle_pos.set(0);
-        } else {
-            self.queue.write().clear();
-            self.queue_index.set(0);
-            self.shuffle_order.set(Vec::new());
+    pub fn move_shuffle_pos(&mut self, from_spos: usize, to_spos: usize) {
+        let q_len = self.queue.peek().len();
+        if q_len == 0 || from_spos == to_spos {
+            return;
+        }
+        let mut order = self.shuffle_order.write();
+        if order.len() != q_len {
+            let cur = *self.queue_index.peek();
+            *order = build_shuffled_order(q_len, cur);
             self.shuffle_pos.set(0);
         }
+        if from_spos >= order.len() || to_spos >= order.len() {
+            return;
+        }
+        let mut pos = *self.shuffle_pos.peek();
+        shuffle_move_pos(&mut order, &mut pos, from_spos, to_spos);
+        drop(order);
+        self.shuffle_pos.set(pos);
+        self.queue_user_modified.set(true);
+    }
+
+    pub fn clear_queue(&mut self) {
+        let active_id = self.active_video_id();
+        let has_active = active_id.is_some();
+        let retained_len = if let Some(cur_id) = active_id {
+            let mut q = self.queue.write();
+            q.retain(|v| v.id == cur_id);
+            q.len()
+        } else {
+            self.queue.write().clear();
+            0
+        };
+        let (next_cur, next_detached, next_order, next_pos) =
+            clear_queue_transition(retained_len, has_active);
+        self.queue_index.set(next_cur);
+        self.queue_detached.set(next_detached);
+        self.shuffle_order.set(next_order);
+        self.shuffle_pos.set(next_pos);
+        self.queue_source_playlist_id.set(None);
+        self.queue_user_modified.set(true);
     }
 
     pub fn toggle_shuffle(&mut self) {
@@ -1543,6 +1676,8 @@ impl PlayerState {
         self.sleep_timer_end.set(None);
         self.sleep_timer_end_of_video.set(false);
         self.queue_detached.set(false);
+        self.queue_source_playlist_id.set(None);
+        self.queue_user_modified.set(false);
     }
 }
 
@@ -1622,5 +1757,59 @@ mod tests {
         assert_eq!(pos, 2);
         assert_eq!(shuffle_next_slot(&order, pos, 3, 2, 0, false), None);
         assert_eq!(shuffle_next_slot(&order, pos, 3, 2, 1, false), Some((0, Some(0))));
+    }
+
+    #[test]
+    fn shuffle_move_pos_updates_order_and_tracks_pos() {
+        let mut order = vec![10, 20, 30, 40];
+        let mut pos = 1;
+        shuffle_move_pos(&mut order, &mut pos, 1, 3);
+        assert_eq!(order, vec![10, 30, 40, 20]);
+        assert_eq!(pos, 3);
+
+        shuffle_move_pos(&mut order, &mut pos, 3, 0);
+        assert_eq!(order, vec![20, 10, 30, 40]);
+        assert_eq!(pos, 0);
+
+        shuffle_move_pos(&mut order, &mut pos, 2, 0);
+        assert_eq!(order, vec![30, 20, 10, 40]);
+        assert_eq!(pos, 1);
+
+        shuffle_move_pos(&mut order, &mut pos, 0, 2);
+        assert_eq!(order, vec![20, 10, 30, 40]);
+        assert_eq!(pos, 0);
+
+        shuffle_move_pos(&mut order, &mut pos, 0, 99);
+        assert_eq!(order, vec![20, 10, 30, 40]);
+        assert_eq!(pos, 0);
+    }
+
+    #[test]
+    fn remove_last_item_with_active_stays_detached_for_next_enqueue() {
+        let (next_cur, next_detached) = remove_queue_transition(1, 0, false, true, 0).unwrap();
+        assert_eq!(next_cur, 0);
+        assert!(next_detached);
+
+        let (no_active_cur, no_active_detached) =
+            remove_queue_transition(1, 0, false, false, 0).unwrap();
+        assert_eq!(no_active_cur, 0);
+        assert!(!no_active_detached);
+
+        let mut order = Vec::new();
+        let mut pos = 0;
+        shuffle_insert_next(&mut order, &mut pos, None, 0, next_detached);
+        assert_eq!(order, vec![0]);
+        assert_eq!(pos, 0);
+        assert_eq!(
+            shuffle_next_slot(&order, pos, 1, next_cur, 0, next_detached),
+            Some((0, Some(0)))
+        );
+    }
+
+    #[test]
+    fn clear_queue_invariants_match_retained_length_and_active_state() {
+        assert_eq!(clear_queue_transition(1, true), (0, false, vec![0], 0));
+        assert_eq!(clear_queue_transition(0, true), (0, true, Vec::new(), 0));
+        assert_eq!(clear_queue_transition(0, false), (0, false, Vec::new(), 0));
     }
 }

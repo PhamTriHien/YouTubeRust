@@ -75,6 +75,7 @@ pub(crate) struct YtClientInner {
     pub(crate) history_removal_tokens: Mutex<HashMap<String, String>>,
     pub(crate) tv_refresh_lock: tokio::sync::Mutex<()>,
     pub(crate) auth_dirty: AtomicBool,
+    pub(crate) session_expired_notice: AtomicBool,
     pub(crate) auth_generation: AtomicU64,
     pub(crate) studio_oauth: RwLock<Option<studio::StudioOAuthTokens>>,
     pub(crate) studio_refresh_lock: tokio::sync::Mutex<()>,
@@ -136,6 +137,7 @@ impl YtClient {
                 history_removal_tokens: Mutex::new(HashMap::new()),
                 tv_refresh_lock: tokio::sync::Mutex::new(()),
                 auth_dirty: AtomicBool::new(false),
+                session_expired_notice: AtomicBool::new(false),
                 auth_generation: AtomicU64::new(1),
                 studio_oauth: RwLock::new(None),
                 studio_refresh_lock: tokio::sync::Mutex::new(()),
@@ -238,6 +240,9 @@ impl YtClient {
         self.inner.history_removal_tokens.lock().clear();
         *self.inner.studio_bootstrap.write() = None;
         self.inner.auth_dirty.store(false, Ordering::SeqCst);
+        self.inner
+            .session_expired_notice
+            .store(false, Ordering::SeqCst);
         self.inner.studio_oauth_dirty.store(false, Ordering::SeqCst);
     }
 
@@ -247,6 +252,18 @@ impl YtClient {
 
     pub(crate) fn set_auth_dirty(&self, dirty: bool) {
         self.inner.auth_dirty.store(dirty, Ordering::Release);
+    }
+
+    pub fn take_session_expired_notice(&self) -> bool {
+        self.inner
+            .session_expired_notice
+            .swap(false, Ordering::AcqRel)
+    }
+
+    pub(crate) fn set_session_expired_notice(&self, expired: bool) {
+        self.inner
+            .session_expired_notice
+            .store(expired, Ordering::Release);
     }
 
     pub fn take_studio_oauth_dirty(&self) -> bool {
@@ -519,7 +536,12 @@ mod tests {
         assert!(!client.take_auth_dirty());
         assert!(!client.take_studio_oauth_dirty());
 
+        client.set_session_expired_notice(true);
+        assert!(client.take_session_expired_notice());
+        assert!(!client.take_session_expired_notice());
+
         client.set_auth_dirty(true);
+        client.set_session_expired_notice(true);
         client.set_studio_oauth_dirty(true);
         client.swap_account_session(None, None);
 
@@ -527,6 +549,7 @@ mod tests {
         assert_eq!(client.auth_session(), AuthSession::default());
         assert!(client.studio_oauth().is_none());
         assert!(!client.take_auth_dirty());
+        assert!(!client.take_session_expired_notice());
         assert!(!client.take_studio_oauth_dirty());
     }
 

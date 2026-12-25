@@ -22,8 +22,9 @@ use futures_util::StreamExt;
 
 const MAX_CONCURRENT_JOBS: usize = 3;
 const MAX_CONCURRENT_SEGMENTS: usize = 4;
-const MAX_RETRIES: u32 = 3;
-const RETRY_BASE_MS: u64 = 300;
+const MAX_RETRIES: u32 = 4;
+const TRANSIENT_BACKOFF_MS: [u64; 4] = [600, 1500, 3000, 5000];
+const MAX_URL_REFRESHES: usize = 2;
 const FIRST_CHUNK_BYTES: u64 = 1 << 20;
 const RANGE_CHUNK_BYTES: u64 = 8 << 20;
 const MAX_STALLS: usize = 5;
@@ -151,21 +152,27 @@ impl DownloadManager {
             let part_name = format!("{stem}.part");
             let v_part_name = format!("{stem}.v.part");
             let a_part_name = format!("{stem}.a.part");
+            let part_meta_name = format!("{stem}.part.meta");
+            let v_part_meta_name = format!("{stem}.v.part.meta");
+            let a_part_meta_name = format!("{stem}.a.part.meta");
             let part_path = downloads_dir.join(&part_name);
             let v_part_path = downloads_dir.join(&v_part_name);
             let a_part_path = downloads_dir.join(&a_part_name);
             let part_exists = part_path.exists() || v_part_path.exists() || a_part_path.exists();
 
             let (status, error, downloaded_bytes, needs_upsert) =
-                if parsed == DownloadStatus::Downloading && part_exists {
+                if parsed.is_active() && part_exists {
                     if part_path.exists() {
                         keep_part_names.insert(part_name);
+                        keep_part_names.insert(part_meta_name);
                     }
                     if v_part_path.exists() {
                         keep_part_names.insert(v_part_name);
+                        keep_part_names.insert(v_part_meta_name);
                     }
                     if a_part_path.exists() {
                         keep_part_names.insert(a_part_name);
+                        keep_part_names.insert(a_part_meta_name);
                     }
                     let bytes = if rec.size_bytes > 0 {
                         rec.size_bytes
@@ -178,12 +185,15 @@ impl DownloadManager {
                 } else if parsed == DownloadStatus::Paused {
                     if part_path.exists() {
                         keep_part_names.insert(part_name);
+                        keep_part_names.insert(part_meta_name);
                     }
                     if v_part_path.exists() {
                         keep_part_names.insert(v_part_name);
+                        keep_part_names.insert(v_part_meta_name);
                     }
                     if a_part_path.exists() {
                         keep_part_names.insert(a_part_name);
+                        keep_part_names.insert(a_part_meta_name);
                     }
                     (
                         DownloadStatus::Paused,
@@ -655,13 +665,13 @@ impl DownloadManager {
                 entry.audio_lang = req.audio_lang.clone();
                 entry.request = Some(req.clone());
                 let rec = entry.to_record();
-                Some((rec, req, cancel, paused, job_stem_from_snapshot(&entry.snapshot)))
+                Some((rec, req, cancel, paused))
             } else {
                 None
             }
         };
 
-        let (rec, req, cancel, paused, stem) = match prepared {
+        let (rec, req, cancel, paused) = match prepared {
             Some(v) => v,
             None => {
                 let Some(db_rec) = self
@@ -711,15 +721,14 @@ impl DownloadManager {
                     audio_lang: req.audio_lang.clone(),
                     request: Some(req.clone()),
                 };
-                let stem = job_stem_from_snapshot(&entry.snapshot);
                 let rec = entry.to_record();
                 jobs.insert(job_id.to_string(), entry);
-                (rec, req, cancel, paused, stem)
+                (rec, req, cancel, paused)
             }
         };
 
+        self.yt.invalidate_stream(&req.video.id);
         self.bump_rev();
-        remove_part_artifact(&self.store.downloads_dir(), &stem);
         self.store.download_upsert(&rec);
         self.spawn_worker(job_id.to_string(), req, cancel, paused);
         true
@@ -743,6 +752,9 @@ impl DownloadManager {
                     active_part_names.insert(format!("{stem}.part"));
                     active_part_names.insert(format!("{stem}.v.part"));
                     active_part_names.insert(format!("{stem}.a.part"));
+                    active_part_names.insert(format!("{stem}.part.meta"));
+                    active_part_names.insert(format!("{stem}.v.part.meta"));
+                    active_part_names.insert(format!("{stem}.a.part.meta"));
                     active_part_names.insert(format!("tmp_{stem}_mux.part"));
                     active_part_names.insert(format!("tmp_{stem}_audio.part"));
                     active_part_names.insert(format!("tmp_{stem}_dash.part"));
@@ -781,7 +793,7 @@ impl DownloadManager {
             for entry in rd.filter_map(std::result::Result::ok) {
                 let name = entry.file_name();
                 let name_str = name.to_string_lossy();
-                let is_part = name_str.ends_with(".part")
+                let is_part = (name_str.ends_with(".part") || name_str.ends_with(".part.meta"))
                     && !active_part_names.contains(name_str.as_ref());
                 let is_tmp = name_str.starts_with("tmp_") && active_part_names.is_empty();
                 if !is_part && !is_tmp {
@@ -833,10 +845,9 @@ impl DownloadManager {
             let mut jobs = self.jobs.write();
             if let Some(entry) = jobs.get_mut(id) {
                 entry.cancel.store(true, Ordering::SeqCst);
-                if matches!(
-                    entry.snapshot.status,
-                    DownloadStatus::Queued | DownloadStatus::Paused
-                ) {
+                if entry.snapshot.status.is_active()
+                    || entry.snapshot.status == DownloadStatus::Paused
+                {
                     if let Some(handle) = entry.abort_handle.take() {
                         handle.abort();
                     }
@@ -1085,13 +1096,15 @@ impl DownloadManager {
             .then_some(info.length_secs)
             .or_else(|| req.video.duration_secs.filter(|&d| d > 0));
 
+        let mut info = info;
         if req.audio_only {
             let mut hls_err: Option<StoreError> = None;
-            if let Some(hls_url) = info.hls_url.as_deref() {
+            let mut hls_refreshes = 0usize;
+            while let Some(hls_url) = info.hls_url.clone() {
                 match self
                     .download_hls_audio(
                         id,
-                        hls_url,
+                        &hls_url,
                         req,
                         &downloads_dir,
                         &stem,
@@ -1110,6 +1123,28 @@ impl DownloadManager {
                         if cancel.load(Ordering::SeqCst) {
                             return Err(cancelled_err());
                         }
+                        if is_url_expired_error(&err) && hls_refreshes < MAX_URL_REFRESHES {
+                            hls_refreshes += 1;
+                            tracing::info!(
+                                job_id = id,
+                                refresh = hls_refreshes,
+                                error = %err,
+                                "HLS audio stream URL expired mid-download, refreshing"
+                            );
+                            match self
+                                .refresh_stream_info(&req.video.id, false, cancel, paused)
+                                .await
+                            {
+                                Ok(fresh) => {
+                                    info = fresh;
+                                    continue;
+                                }
+                                Err(refresh_err) => {
+                                    hls_err = Some(refresh_err);
+                                    break;
+                                }
+                            }
+                        }
                         let part_dir = downloads_dir.join(format!("{stem}.part"));
                         if part_dir.is_dir() {
                             let _ = tokio::fs::remove_dir_all(&part_dir).await;
@@ -1120,15 +1155,16 @@ impl DownloadManager {
                             "HLS audio download failed, falling back to direct download"
                         );
                         hls_err = Some(err);
+                        break;
                     }
                 }
             }
-            let direct_info = if has_direct_audio_formats(&info) {
-                std::borrow::Cow::Borrowed(&info)
+            let (direct_info, from_vr) = if has_direct_audio_formats(&info) {
+                (std::borrow::Cow::Borrowed(&info), false)
             } else {
                 match self.yt.android_vr_streams(&req.video.id).await {
                     Ok(vr_info) if has_direct_audio_formats(&vr_info) => {
-                        std::borrow::Cow::Owned(vr_info)
+                        (std::borrow::Cow::Owned(vr_info), true)
                     }
                     Ok(_) => {
                         return Err(hls_err.unwrap_or_else(|| {
@@ -1144,6 +1180,7 @@ impl DownloadManager {
                 .download_direct_audio(
                     id,
                     direct_info.as_ref(),
+                    from_vr,
                     req,
                     &downloads_dir,
                     &stem,
@@ -1156,11 +1193,11 @@ impl DownloadManager {
 
         let mut hls_video_err: Option<StoreError> = None;
         let mut hls_was_non_fmp4 = false;
-        let mut artifact = if let Some(hls_url) = info.hls_url.as_deref() {
+        let mut artifact = if info.hls_url.is_some() {
             match self
-                .download_hls_video_bundle(
+                .download_hls_video_with_refresh(
                     id,
-                    hls_url,
+                    &mut info,
                     req,
                     &downloads_dir,
                     &stem,
@@ -1212,11 +1249,11 @@ impl DownloadManager {
             Some(a) => a,
             None => {
                 let direct_info = if has_direct_video_formats(&info) {
-                    Some(std::borrow::Cow::Borrowed(&info))
+                    Some((std::borrow::Cow::Borrowed(&info), false))
                 } else {
                     match self.yt.android_vr_streams(&req.video.id).await {
                         Ok(vr_info) if has_direct_video_formats(&vr_info) => {
-                            Some(std::borrow::Cow::Owned(vr_info))
+                            Some((std::borrow::Cow::Owned(vr_info), true))
                         }
                         Ok(_) => None,
                         Err(vr_err) => {
@@ -1227,11 +1264,12 @@ impl DownloadManager {
                         }
                     }
                 };
-                if let Some(d_info) = direct_info {
+                if let Some((d_info, from_vr)) = direct_info {
                     match self
                         .download_direct_video(
                             id,
                             d_info.as_ref(),
+                            from_vr,
                             req,
                             &downloads_dir,
                             &stem,
@@ -1250,12 +1288,12 @@ impl DownloadManager {
                             {
                                 return Err(direct_err);
                             }
-                            let Some(hls_url) = info.hls_url.as_deref() else {
+                            if info.hls_url.is_none() {
                                 return Err(direct_err);
-                            };
-                            self.download_hls_video_bundle(
+                            }
+                            self.download_hls_video_with_refresh(
                                 id,
-                                hls_url,
+                                &mut info,
                                 req,
                                 &downloads_dir,
                                 &stem,
@@ -1269,12 +1307,10 @@ impl DownloadManager {
                             .ok_or(direct_err)?
                         }
                     }
-                } else if hls_was_non_fmp4
-                    && let Some(hls_url) = info.hls_url.as_deref()
-                {
-                    self.download_hls_video_bundle(
+                } else if hls_was_non_fmp4 && info.hls_url.is_some() {
+                    self.download_hls_video_with_refresh(
                         id,
-                        hls_url,
+                        &mut info,
                         req,
                         &downloads_dir,
                         &stem,
@@ -1310,6 +1346,106 @@ impl DownloadManager {
         }
 
         Ok(artifact)
+    }
+
+    async fn refresh_stream_info(
+        &self,
+        video_id: &str,
+        prefer_vr: bool,
+        cancel: &AtomicBool,
+        paused: &AtomicBool,
+    ) -> Result<StreamInfo> {
+        if paused.load(Ordering::SeqCst) {
+            return Err(paused_err());
+        }
+        if cancel.load(Ordering::SeqCst) {
+            return Err(cancelled_err());
+        }
+        self.yt.invalidate_stream(video_id);
+        let info = if prefer_vr {
+            match self.yt.android_vr_streams(video_id).await {
+                Ok(v) => v,
+                Err(_) => self
+                    .yt
+                    .get_streams(video_id)
+                    .await
+                    .map_err(|e| io_other(e.to_string()))?,
+            }
+        } else {
+            self.yt
+                .get_streams(video_id)
+                .await
+                .map_err(|e| io_other(e.to_string()))?
+        };
+        if paused.load(Ordering::SeqCst) {
+            return Err(paused_err());
+        }
+        if cancel.load(Ordering::SeqCst) {
+            return Err(cancelled_err());
+        }
+        check_stream_downloadable(&info)?;
+        Ok(info)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn download_hls_video_with_refresh(
+        &self,
+        id: &str,
+        info: &mut StreamInfo,
+        req: &DownloadRequest,
+        downloads_dir: &Path,
+        stem: &str,
+        duration_secs: Option<u64>,
+        http: &reqwest::Client,
+        cancel: &Arc<AtomicBool>,
+        paused: &Arc<AtomicBool>,
+        require_fmp4_init: bool,
+    ) -> Result<Option<CompletedArtifact>> {
+        let mut refreshes = 0usize;
+        loop {
+            let Some(hls_url) = info.hls_url.clone() else {
+                return Ok(None);
+            };
+            match self
+                .download_hls_video_bundle(
+                    id,
+                    &hls_url,
+                    req,
+                    downloads_dir,
+                    stem,
+                    duration_secs,
+                    http,
+                    cancel,
+                    paused,
+                    require_fmp4_init,
+                )
+                .await
+            {
+                Ok(res) => return Ok(res),
+                Err(err) => {
+                    if paused.load(Ordering::SeqCst) {
+                        return Err(paused_err());
+                    }
+                    if cancel.load(Ordering::SeqCst) {
+                        return Err(cancelled_err());
+                    }
+                    if is_url_expired_error(&err) && refreshes < MAX_URL_REFRESHES {
+                        refreshes += 1;
+                        tracing::info!(
+                            job_id = id,
+                            refresh = refreshes,
+                            error = %err,
+                            "HLS video stream URL expired mid-download, refreshing"
+                        );
+                        *info = self
+                            .refresh_stream_info(&req.video.id, false, cancel, paused)
+                            .await?;
+                        continue;
+                    }
+                    return Err(err);
+                }
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1419,8 +1555,21 @@ impl DownloadManager {
             let init_clone = init_path.clone();
             let segs_clone = seg_paths.clone();
             let tmp_clone = tmp_out.clone();
+            let part_dir_c = part_dir.clone();
+            let cancel_c = Arc::clone(cancel);
+            let paused_c = Arc::clone(paused);
             let mux_res = tokio::task::spawn_blocking(move || {
-                fmp4_muxer::finalize_fmp4_audio(&init_clone, &segs_clone, &tmp_clone, duration_secs)
+                let res = fmp4_muxer::finalize_fmp4_audio_cancellable(
+                    &init_clone,
+                    &segs_clone,
+                    &tmp_clone,
+                    duration_secs,
+                    Some(cancel_c.as_ref()),
+                );
+                if res.is_err() && cancel_c.load(Ordering::SeqCst) && !paused_c.load(Ordering::SeqCst) {
+                    let _ = std::fs::remove_dir_all(&part_dir_c);
+                }
+                res
             })
             .await
             .map_err(|e| io_other(format!("audio finalize task panicked: {e}")))?;
@@ -1482,6 +1631,7 @@ impl DownloadManager {
         &self,
         id: &str,
         info: &StreamInfo,
+        from_vr: bool,
         req: &DownloadRequest,
         downloads_dir: &Path,
         stem: &str,
@@ -1489,28 +1639,67 @@ impl DownloadManager {
         cancel: &Arc<AtomicBool>,
         paused: &Arc<AtomicBool>,
     ) -> Result<CompletedArtifact> {
-        let (fmt, ext, is_muxed_fallback) =
+        let (init_fmt, mut ext, mut is_muxed_fallback) =
             pick_direct_audio_format(info, req.audio_lang.as_deref())
                 .ok_or_else(|| io_other("no downloadable audio stream available"))?;
+        let mut cur_fmt = init_fmt.clone();
         let part_path = downloads_dir.join(format!("{stem}.part"));
-        let res = download_direct_to_part(
-            self,
-            id,
-            &fmt.url,
-            fmt.content_length,
-            &part_path,
-            http,
-            cancel,
-            ProgressWindow::default(),
-        )
-        .await;
-        let size_bytes = match res {
-            Ok(sz) => sz,
-            Err(err) => {
-                if cancel.load(Ordering::SeqCst) && !paused.load(Ordering::SeqCst) {
-                    let _ = tokio::fs::remove_file(&part_path).await;
+        let meta_path = part_meta_path(&part_path);
+        let mut refreshes = 0usize;
+        let size_bytes = loop {
+            let res = download_direct_to_part_with_meta(
+                self,
+                id,
+                &cur_fmt.url,
+                cur_fmt.content_length,
+                cur_fmt.itag,
+                &part_path,
+                http,
+                cancel,
+                ProgressWindow::default(),
+            )
+            .await;
+            match res {
+                Ok(sz) => break sz,
+                Err(err) => {
+                    if paused.load(Ordering::SeqCst) {
+                        return Err(paused_err());
+                    }
+                    if cancel.load(Ordering::SeqCst) {
+                        let _ = tokio::fs::remove_file(&part_path).await;
+                        let _ = tokio::fs::remove_file(&meta_path).await;
+                        return Err(cancelled_err());
+                    }
+                    if is_url_expired_error(&err) && refreshes < MAX_URL_REFRESHES {
+                        refreshes += 1;
+                        tracing::info!(
+                            job_id = id,
+                            itag = cur_fmt.itag,
+                            refresh = refreshes,
+                            error = %err,
+                            "direct audio URL expired mid-download, refreshing"
+                        );
+                        let mut fresh = self
+                            .refresh_stream_info(&req.video.id, from_vr, cancel, paused)
+                            .await?;
+                        if !has_direct_audio_formats(&fresh)
+                            && !from_vr
+                            && let Ok(vr) = self.yt.android_vr_streams(&req.video.id).await
+                        {
+                            check_stream_downloadable(&vr)?;
+                            fresh = vr;
+                        }
+                        if let Some((matched, m_ext, m_muxed)) =
+                            rematch_direct_audio_format(&fresh, cur_fmt.itag, req.audio_lang.as_deref())
+                        {
+                            cur_fmt = matched.clone();
+                            ext = m_ext;
+                            is_muxed_fallback = m_muxed;
+                            continue;
+                        }
+                    }
+                    return Err(err);
                 }
-                return Err(err);
             }
         };
 
@@ -1519,6 +1708,7 @@ impl DownloadManager {
         }
         if cancel.load(Ordering::SeqCst) {
             let _ = tokio::fs::remove_file(&part_path).await;
+            let _ = tokio::fs::remove_file(&meta_path).await;
             return Err(cancelled_err());
         }
 
@@ -1527,8 +1717,9 @@ impl DownloadManager {
         });
         let final_path = downloads_dir.join(format!("{stem}.{ext}"));
         replace_file_atomic(&part_path, &final_path).await?;
+        let _ = tokio::fs::remove_file(&meta_path).await;
 
-        let quality_label = direct_audio_quality_label(fmt, is_muxed_fallback);
+        let quality_label = direct_audio_quality_label(&cur_fmt, is_muxed_fallback);
 
         Ok(CompletedArtifact {
             path: final_path,
@@ -1731,27 +1922,42 @@ impl DownloadManager {
             let a_init_c = a_init_path.clone();
             let a_segs_c = a_seg_paths.clone();
             let tmp_c = tmp_mp4.clone();
+            let part_dir_c = part_dir.clone();
+            let cancel_c = Arc::clone(cancel);
+            let paused_c = Arc::clone(paused);
             let mux_res = tokio::task::spawn_blocking(move || {
-                if has_audio && a_is_fmp4 {
-                    fmp4_muxer::mux_fmp4_files(
+                let res = if has_audio && a_is_fmp4 {
+                    fmp4_muxer::mux_fmp4_files_cancellable(
                         &v_init_c,
                         &v_segs_c,
                         &a_init_c,
                         &a_segs_c,
                         &tmp_c,
                         duration_secs,
+                        Some(cancel_c.as_ref()),
                     )
                 } else if has_audio && a_is_adts {
-                    fmp4_muxer::mux_fmp4_video_with_adts_audio(
+                    fmp4_muxer::mux_fmp4_video_with_adts_audio_cancellable(
                         &v_init_c,
                         &v_segs_c,
                         &a_segs_c,
                         &tmp_c,
                         duration_secs,
+                        Some(cancel_c.as_ref()),
                     )
                 } else {
-                    fmp4_muxer::finalize_fmp4_single_or_muxed(&v_init_c, &v_segs_c, &tmp_c)
+                    fmp4_muxer::finalize_fmp4_single_or_muxed_cancellable(
+                        &v_init_c,
+                        &v_segs_c,
+                        &tmp_c,
+                        duration_secs,
+                        Some(cancel_c.as_ref()),
+                    )
+                };
+                if res.is_err() && cancel_c.load(Ordering::SeqCst) && !paused_c.load(Ordering::SeqCst) {
+                    let _ = std::fs::remove_dir_all(&part_dir_c);
                 }
+                res
             })
             .await
             .map_err(|e| io_other(format!("fMP4 mux task panicked: {e}")))?;
@@ -1917,6 +2123,7 @@ impl DownloadManager {
         &self,
         id: &str,
         info: &StreamInfo,
+        from_vr: bool,
         req: &DownloadRequest,
         downloads_dir: &Path,
         stem: &str,
@@ -1925,13 +2132,15 @@ impl DownloadManager {
         cancel: &Arc<AtomicBool>,
         paused: &Arc<AtomicBool>,
     ) -> Result<CompletedArtifact> {
-        if let Some((v_fmt, a_fmt)) = pick_adaptive_fmp4_pair(
+        if let Some((init_v, init_a)) = pick_adaptive_fmp4_pair(
             info,
             req.max_height,
             req.audio_lang.as_deref(),
             &req.codec_pref,
         ) {
-            let v_end = match (v_fmt.content_length, a_fmt.content_length) {
+            let mut cur_v = init_v.clone();
+            let mut cur_a = init_a.clone();
+            let v_end = match (cur_v.content_length, cur_a.content_length) {
                 (Some(vl), Some(al)) if vl + al > 0 => {
                     (0.98 * (vl as f64 / (vl + al) as f64) as f32).clamp(0.05, 0.93)
                 }
@@ -1939,52 +2148,144 @@ impl DownloadManager {
             };
             let v_part = downloads_dir.join(format!("{stem}.v.part"));
             let a_part = downloads_dir.join(format!("{stem}.a.part"));
-            let v_res = download_direct_to_part(
-                self,
-                id,
-                &v_fmt.url,
-                v_fmt.content_length,
-                &v_part,
-                http,
-                cancel,
-                ProgressWindow {
-                    start: 0.0,
-                    end: v_end,
-                    bytes_offset: 0,
-                },
-            )
-            .await;
-            let v_bytes = match v_res {
-                Ok(n) => n,
-                Err(err) => {
-                    if cancel.load(Ordering::SeqCst) && !paused.load(Ordering::SeqCst) {
-                        let _ = tokio::fs::remove_file(&v_part).await;
-                        let _ = tokio::fs::remove_file(&a_part).await;
+            let v_meta = part_meta_path(&v_part);
+            let a_meta = part_meta_path(&a_part);
+
+            let mut v_refreshes = 0usize;
+            let v_bytes = loop {
+                let v_res = download_direct_to_part_with_meta(
+                    self,
+                    id,
+                    &cur_v.url,
+                    cur_v.content_length,
+                    cur_v.itag,
+                    &v_part,
+                    http,
+                    cancel,
+                    ProgressWindow {
+                        start: 0.0,
+                        end: v_end,
+                        bytes_offset: 0,
+                    },
+                )
+                .await;
+                match v_res {
+                    Ok(n) => break n,
+                    Err(err) => {
+                        if paused.load(Ordering::SeqCst) {
+                            return Err(paused_err());
+                        }
+                        if cancel.load(Ordering::SeqCst) {
+                            let _ = tokio::fs::remove_file(&v_part).await;
+                            let _ = tokio::fs::remove_file(&a_part).await;
+                            let _ = tokio::fs::remove_file(&v_meta).await;
+                            let _ = tokio::fs::remove_file(&a_meta).await;
+                            return Err(cancelled_err());
+                        }
+                        if is_url_expired_error(&err) && v_refreshes < MAX_URL_REFRESHES {
+                            v_refreshes += 1;
+                            tracing::info!(
+                                job_id = id,
+                                itag = cur_v.itag,
+                                refresh = v_refreshes,
+                                error = %err,
+                                "adaptive video URL expired mid-download, refreshing"
+                            );
+                            let mut fresh = self
+                                .refresh_stream_info(&req.video.id, from_vr, cancel, paused)
+                                .await?;
+                            if !has_direct_video_formats(&fresh)
+                                && !from_vr
+                                && let Ok(vr) = self.yt.android_vr_streams(&req.video.id).await
+                            {
+                                check_stream_downloadable(&vr)?;
+                                fresh = vr;
+                            }
+                            if let Some(matched_v) = rematch_adaptive_video_format(
+                                &fresh,
+                                cur_v.itag,
+                                req.max_height,
+                                req.audio_lang.as_deref(),
+                                &req.codec_pref,
+                            ) {
+                                cur_v = matched_v.clone();
+                                if let Some(matched_a) = rematch_adaptive_audio_format(
+                                    &fresh,
+                                    cur_a.itag,
+                                    req.audio_lang.as_deref(),
+                                ) {
+                                    cur_a = matched_a.clone();
+                                }
+                                continue;
+                            }
+                        }
+                        return Err(err);
                     }
-                    return Err(err);
                 }
             };
-            let a_res = download_direct_to_part(
-                self,
-                id,
-                &a_fmt.url,
-                a_fmt.content_length,
-                &a_part,
-                http,
-                cancel,
-                ProgressWindow {
-                    start: v_end,
-                    end: 0.98,
-                    bytes_offset: v_bytes,
-                },
-            )
-            .await;
-            if let Err(err) = a_res {
-                if cancel.load(Ordering::SeqCst) && !paused.load(Ordering::SeqCst) {
-                    let _ = tokio::fs::remove_file(&v_part).await;
-                    let _ = tokio::fs::remove_file(&a_part).await;
+
+            let mut a_refreshes = 0usize;
+            loop {
+                let a_res = download_direct_to_part_with_meta(
+                    self,
+                    id,
+                    &cur_a.url,
+                    cur_a.content_length,
+                    cur_a.itag,
+                    &a_part,
+                    http,
+                    cancel,
+                    ProgressWindow {
+                        start: v_end,
+                        end: 0.98,
+                        bytes_offset: v_bytes,
+                    },
+                )
+                .await;
+                match a_res {
+                    Ok(_) => break,
+                    Err(err) => {
+                        if paused.load(Ordering::SeqCst) {
+                            return Err(paused_err());
+                        }
+                        if cancel.load(Ordering::SeqCst) {
+                            let _ = tokio::fs::remove_file(&v_part).await;
+                            let _ = tokio::fs::remove_file(&a_part).await;
+                            let _ = tokio::fs::remove_file(&v_meta).await;
+                            let _ = tokio::fs::remove_file(&a_meta).await;
+                            return Err(cancelled_err());
+                        }
+                        if is_url_expired_error(&err) && a_refreshes < MAX_URL_REFRESHES {
+                            a_refreshes += 1;
+                            tracing::info!(
+                                job_id = id,
+                                itag = cur_a.itag,
+                                refresh = a_refreshes,
+                                error = %err,
+                                "adaptive audio URL expired mid-download, refreshing"
+                            );
+                            let mut fresh = self
+                                .refresh_stream_info(&req.video.id, from_vr, cancel, paused)
+                                .await?;
+                            if !has_direct_video_formats(&fresh)
+                                && !from_vr
+                                && let Ok(vr) = self.yt.android_vr_streams(&req.video.id).await
+                            {
+                                check_stream_downloadable(&vr)?;
+                                fresh = vr;
+                            }
+                            if let Some(matched_a) = rematch_adaptive_audio_format(
+                                &fresh,
+                                cur_a.itag,
+                                req.audio_lang.as_deref(),
+                            ) {
+                                cur_a = matched_a.clone();
+                                continue;
+                            }
+                        }
+                        return Err(err);
+                    }
                 }
-                return Err(err);
             }
 
             if paused.load(Ordering::SeqCst) {
@@ -1993,6 +2294,8 @@ impl DownloadManager {
             if cancel.load(Ordering::SeqCst) {
                 let _ = tokio::fs::remove_file(&v_part).await;
                 let _ = tokio::fs::remove_file(&a_part).await;
+                let _ = tokio::fs::remove_file(&v_meta).await;
+                let _ = tokio::fs::remove_file(&a_meta).await;
                 return Err(cancelled_err());
             }
 
@@ -2004,9 +2307,26 @@ impl DownloadManager {
             let tmp_mp4 = downloads_dir.join(format!("tmp_{stem}_dash.part"));
             let v_c = v_part.clone();
             let a_c = a_part.clone();
+            let v_meta_c = v_meta.clone();
+            let a_meta_c = a_meta.clone();
             let tmp_c = tmp_mp4.clone();
+            let cancel_c = Arc::clone(cancel);
+            let paused_c = Arc::clone(paused);
             let mux_res = tokio::task::spawn_blocking(move || {
-                fmp4_muxer::mux_two_fmp4_files(&v_c, &a_c, &tmp_c, duration_secs)
+                let res = fmp4_muxer::mux_two_fmp4_files_cancellable(
+                    &v_c,
+                    &a_c,
+                    &tmp_c,
+                    duration_secs,
+                    Some(cancel_c.as_ref()),
+                );
+                if res.is_err() && cancel_c.load(Ordering::SeqCst) && !paused_c.load(Ordering::SeqCst) {
+                    let _ = std::fs::remove_file(&v_c);
+                    let _ = std::fs::remove_file(&a_c);
+                    let _ = std::fs::remove_file(&v_meta_c);
+                    let _ = std::fs::remove_file(&a_meta_c);
+                }
+                res
             })
             .await
             .map_err(|e| io_other(format!("DASH mux task panicked: {e}")))?;
@@ -2021,6 +2341,8 @@ impl DownloadManager {
                         let _ = tokio::fs::remove_file(&tmp_mp4).await;
                         let _ = tokio::fs::remove_file(&v_part).await;
                         let _ = tokio::fs::remove_file(&a_part).await;
+                        let _ = tokio::fs::remove_file(&v_meta).await;
+                        let _ = tokio::fs::remove_file(&a_meta).await;
                         return Err(cancelled_err());
                     }
                     let size_bytes = tokio::fs::metadata(&tmp_mp4).await?.len();
@@ -2028,8 +2350,10 @@ impl DownloadManager {
                     replace_file_atomic(&tmp_mp4, &final_path).await?;
                     let _ = tokio::fs::remove_file(&v_part).await;
                     let _ = tokio::fs::remove_file(&a_part).await;
-                    let label = if v_fmt.height > 0 {
-                        Some(format!("{}p", fmt_class(v_fmt)))
+                    let _ = tokio::fs::remove_file(&v_meta).await;
+                    let _ = tokio::fs::remove_file(&a_meta).await;
+                    let label = if cur_v.height > 0 {
+                        Some(format!("{}p", fmt_class(&cur_v)))
                     } else {
                         None
                     };
@@ -2049,6 +2373,8 @@ impl DownloadManager {
                     }
                     let _ = tokio::fs::remove_file(&v_part).await;
                     let _ = tokio::fs::remove_file(&a_part).await;
+                    let _ = tokio::fs::remove_file(&v_meta).await;
+                    let _ = tokio::fs::remove_file(&a_meta).await;
                     if cancel.load(Ordering::SeqCst) {
                         return Err(cancelled_err());
                     }
@@ -2066,38 +2392,64 @@ impl DownloadManager {
             }
         }
 
-        let fmt = pick_direct_video_format(info, req.max_height)
+        let init_fmt = pick_direct_video_format(info, req.max_height)
             .ok_or_else(|| io_other("no downloadable video stream available"))?;
-        let ext = if fmt.mime.contains("webm") {
-            "webm"
-        } else {
-            "mp4"
-        };
-        let label = if fmt.height > 0 {
-            Some(format!("{}p", fmt_class(fmt)))
-        } else {
-            None
-        };
-
+        let mut cur_fmt = init_fmt.clone();
         let part_path = downloads_dir.join(format!("{stem}.part"));
-        let res = download_direct_to_part(
-            self,
-            id,
-            &fmt.url,
-            fmt.content_length,
-            &part_path,
-            http,
-            cancel,
-            ProgressWindow::default(),
-        )
-        .await;
-        let size_bytes = match res {
-            Ok(sz) => sz,
-            Err(err) => {
-                if cancel.load(Ordering::SeqCst) && !paused.load(Ordering::SeqCst) {
-                    let _ = tokio::fs::remove_file(&part_path).await;
+        let meta_path = part_meta_path(&part_path);
+        let mut refreshes = 0usize;
+        let size_bytes = loop {
+            let res = download_direct_to_part_with_meta(
+                self,
+                id,
+                &cur_fmt.url,
+                cur_fmt.content_length,
+                cur_fmt.itag,
+                &part_path,
+                http,
+                cancel,
+                ProgressWindow::default(),
+            )
+            .await;
+            match res {
+                Ok(sz) => break sz,
+                Err(err) => {
+                    if paused.load(Ordering::SeqCst) {
+                        return Err(paused_err());
+                    }
+                    if cancel.load(Ordering::SeqCst) {
+                        let _ = tokio::fs::remove_file(&part_path).await;
+                        let _ = tokio::fs::remove_file(&meta_path).await;
+                        return Err(cancelled_err());
+                    }
+                    if is_url_expired_error(&err) && refreshes < MAX_URL_REFRESHES {
+                        refreshes += 1;
+                        tracing::info!(
+                            job_id = id,
+                            itag = cur_fmt.itag,
+                            refresh = refreshes,
+                            error = %err,
+                            "direct video URL expired mid-download, refreshing"
+                        );
+                        let mut fresh = self
+                            .refresh_stream_info(&req.video.id, from_vr, cancel, paused)
+                            .await?;
+                        if !has_direct_video_formats(&fresh)
+                            && !from_vr
+                            && let Ok(vr) = self.yt.android_vr_streams(&req.video.id).await
+                        {
+                            check_stream_downloadable(&vr)?;
+                            fresh = vr;
+                        }
+                        if let Some(matched) =
+                            rematch_direct_video_format(&fresh, cur_fmt.itag, req.max_height)
+                        {
+                            cur_fmt = matched.clone();
+                            continue;
+                        }
+                    }
+                    return Err(err);
                 }
-                return Err(err);
             }
         };
 
@@ -2106,8 +2458,20 @@ impl DownloadManager {
         }
         if cancel.load(Ordering::SeqCst) {
             let _ = tokio::fs::remove_file(&part_path).await;
+            let _ = tokio::fs::remove_file(&meta_path).await;
             return Err(cancelled_err());
         }
+
+        let ext = if cur_fmt.mime.contains("webm") {
+            "webm"
+        } else {
+            "mp4"
+        };
+        let label = if cur_fmt.height > 0 {
+            Some(format!("{}p", fmt_class(&cur_fmt)))
+        } else {
+            None
+        };
 
         self.update_job(id, cancel, |s| {
             s.status = DownloadStatus::Finalizing;
@@ -2115,6 +2479,7 @@ impl DownloadManager {
 
         let final_path = downloads_dir.join(format!("{stem}.{ext}"));
         replace_file_atomic(&part_path, &final_path).await?;
+        let _ = tokio::fs::remove_file(&meta_path).await;
 
         Ok(CompletedArtifact {
             path: final_path,
@@ -2129,8 +2494,99 @@ impl DownloadManager {
 
 fn check_stream_downloadable(info: &StreamInfo) -> Result<()> {
     if info.is_live {
-        return Err(io_other("cannot download an active live stream"));
+        return Err(io_other("Live streams cannot be downloaded while live"));
     }
+    Ok(())
+}
+
+fn transient_backoff(attempt: u32) -> Duration {
+    let idx = (attempt as usize).min(TRANSIENT_BACKOFF_MS.len() - 1);
+    Duration::from_millis(TRANSIENT_BACKOFF_MS[idx])
+}
+
+fn url_expired_err(status: StatusCode, context: &str) -> StoreError {
+    StoreError::Io(std::io::Error::new(
+        std::io::ErrorKind::PermissionDenied,
+        format!("HTTP {status} for {context}"),
+    ))
+}
+
+fn is_url_expired_error(err: &StoreError) -> bool {
+    matches!(
+        err,
+        StoreError::Io(io)
+            if io.kind() == std::io::ErrorKind::PermissionDenied
+                && (io.to_string().contains("403") || io.to_string().contains("410"))
+    )
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PartMeta {
+    itag: u32,
+    content_length: Option<u64>,
+}
+
+fn part_meta_path(part_path: &Path) -> PathBuf {
+    let mut os = part_path.as_os_str().to_os_string();
+    os.push(".meta");
+    PathBuf::from(os)
+}
+
+fn format_part_meta(meta: &PartMeta) -> String {
+    let len_str = meta
+        .content_length
+        .map(|n| n.to_string())
+        .unwrap_or_default();
+    format!("itag={}\nlen={len_str}\n", meta.itag)
+}
+
+fn parse_part_meta(raw: &str) -> Option<PartMeta> {
+    let mut itag: Option<u32> = None;
+    let mut content_length: Option<u64> = None;
+    let mut saw_len = false;
+    for line in raw.lines() {
+        if let Some(val) = line.strip_prefix("itag=") {
+            itag = val.trim().parse::<u32>().ok();
+        } else if let Some(val) = line.strip_prefix("len=") {
+            saw_len = true;
+            let trimmed = val.trim();
+            content_length = if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.parse::<u64>().ok()?)
+            };
+        }
+    }
+    if saw_len {
+        itag.map(|itag| PartMeta {
+            itag,
+            content_length,
+        })
+    } else {
+        None
+    }
+}
+
+fn part_meta_matches(existing: &PartMeta, expected: &PartMeta) -> bool {
+    existing.itag == expected.itag && existing.content_length == expected.content_length
+}
+
+async fn reconcile_part_meta(part_path: &Path, expected: &PartMeta) -> Result<()> {
+    let meta_path = part_meta_path(part_path);
+    if tokio::fs::metadata(part_path)
+        .await
+        .is_ok_and(|m| m.is_file())
+    {
+        let matches = tokio::fs::read_to_string(&meta_path)
+            .await
+            .ok()
+            .and_then(|raw| parse_part_meta(&raw))
+            .is_some_and(|existing| part_meta_matches(&existing, expected));
+        if !matches {
+            let _ = tokio::fs::remove_file(part_path).await;
+        }
+    }
+    tokio::fs::write(&meta_path, format_part_meta(expected).as_bytes()).await?;
     Ok(())
 }
 
@@ -2666,7 +3122,120 @@ fn is_direct_non_hls_format(f: &StreamFormat) -> bool {
 
 fn has_direct_video_formats(info: &StreamInfo) -> bool {
     info.muxed.iter().any(is_direct_non_hls_format)
-        || info.video.iter().any(is_direct_non_hls_format)
+        || (info
+            .video
+            .iter()
+            .any(|f| is_direct_non_hls_format(f) && f.mime.to_ascii_lowercase().contains("mp4"))
+            && info
+                .audio
+                .iter()
+                .any(|a| is_direct_non_hls_format(a) && a.mime.to_ascii_lowercase().contains("mp4")))
+}
+
+fn rematch_direct_audio_format<'a>(
+    info: &'a StreamInfo,
+    target_itag: u32,
+    audio_lang: Option<&str>,
+) -> Option<(&'a StreamFormat, &'static str, bool)> {
+    if let Some(a) = info
+        .audio
+        .iter()
+        .find(|f| f.itag == target_itag && is_direct_non_hls_format(f))
+    {
+        let ext = if a.mime.contains("webm") {
+            "webm"
+        } else {
+            "m4a"
+        };
+        return Some((a, ext, false));
+    }
+    if let Some(m) = info
+        .muxed
+        .iter()
+        .find(|f| f.itag == target_itag && is_direct_non_hls_format(f))
+    {
+        let ext = if m.mime.contains("webm") {
+            "webm"
+        } else {
+            "mp4"
+        };
+        return Some((m, ext, true));
+    }
+    pick_direct_audio_format(info, audio_lang)
+}
+
+fn rematch_adaptive_video_format<'a>(
+    info: &'a StreamInfo,
+    target_itag: u32,
+    max_height: u32,
+    audio_lang: Option<&str>,
+    codec_pref: &str,
+) -> Option<&'a StreamFormat> {
+    info.video
+        .iter()
+        .find(|f| {
+            f.itag == target_itag
+                && is_direct_non_hls_format(f)
+                && f.mime.to_ascii_lowercase().contains("mp4")
+        })
+        .or_else(|| {
+            pick_adaptive_fmp4_pair(info, max_height, audio_lang, codec_pref).map(|(v, _)| v)
+        })
+}
+
+fn rematch_adaptive_audio_format<'a>(
+    info: &'a StreamInfo,
+    target_itag: u32,
+    audio_lang: Option<&str>,
+) -> Option<&'a StreamFormat> {
+    if let Some(a) = info.audio.iter().find(|f| {
+        f.itag == target_itag
+            && is_direct_non_hls_format(f)
+            && f.mime.to_ascii_lowercase().contains("mp4")
+    }) {
+        return Some(a);
+    }
+    let want = audio_lang.map(str::trim).filter(|s| !s.is_empty());
+    let mut mp4_audio: Vec<&StreamFormat> = info
+        .audio
+        .iter()
+        .filter(|a| is_direct_non_hls_format(a) && a.mime.to_ascii_lowercase().contains("mp4"))
+        .collect();
+    if let Some(w) = want {
+        let matched: Vec<&StreamFormat> = mp4_audio
+            .iter()
+            .copied()
+            .filter(|a| {
+                a.audio_language
+                    .as_deref()
+                    .is_some_and(|l| yt_core::streams::audio_lang_matches(l, w))
+            })
+            .collect();
+        if !matched.is_empty() {
+            mp4_audio = matched;
+        }
+    } else {
+        let defaults: Vec<&StreamFormat> = mp4_audio
+            .iter()
+            .copied()
+            .filter(|a| a.audio_default)
+            .collect();
+        if !defaults.is_empty() {
+            mp4_audio = defaults;
+        }
+    }
+    mp4_audio.into_iter().max_by_key(|a| a.bitrate)
+}
+
+fn rematch_direct_video_format(
+    info: &StreamInfo,
+    target_itag: u32,
+    max_height: u32,
+) -> Option<&StreamFormat> {
+    info.muxed
+        .iter()
+        .find(|f| f.itag == target_itag && is_direct_non_hls_format(f))
+        .or_else(|| pick_direct_video_format(info, max_height))
 }
 
 fn has_direct_audio_formats(info: &StreamInfo) -> bool {
@@ -2735,6 +3304,39 @@ fn pick_adaptive_fmp4_pair<'a>(
     audio_lang: Option<&str>,
     codec_pref: &str,
 ) -> Option<(&'a StreamFormat, &'a StreamFormat)> {
+    let want = audio_lang.map(str::trim).filter(|s| !s.is_empty());
+    let mut mp4_audio: Vec<&StreamFormat> = info
+        .audio
+        .iter()
+        .filter(|a| is_direct_non_hls_format(a) && a.mime.to_ascii_lowercase().contains("mp4"))
+        .collect();
+    let mut explicit_lang_matched = false;
+    if let Some(w) = want {
+        let matched: Vec<&StreamFormat> = mp4_audio
+            .iter()
+            .copied()
+            .filter(|a| {
+                a.audio_language
+                    .as_deref()
+                    .is_some_and(|l| yt_core::streams::audio_lang_matches(l, w))
+            })
+            .collect();
+        if !matched.is_empty() {
+            mp4_audio = matched;
+            explicit_lang_matched = true;
+        }
+    } else {
+        let defaults: Vec<&StreamFormat> = mp4_audio
+            .iter()
+            .copied()
+            .filter(|a| a.audio_default)
+            .collect();
+        if !defaults.is_empty() {
+            mp4_audio = defaults;
+        }
+    }
+    let audio_fmt = mp4_audio.into_iter().max_by_key(|a| a.bitrate)?;
+
     let best_muxed_height = info
         .muxed
         .iter()
@@ -2742,7 +3344,7 @@ fn pick_adaptive_fmp4_pair<'a>(
         .map(fmt_class)
         .max()
         .unwrap_or(0);
-    if max_height != 0 && max_height <= best_muxed_height {
+    if !explicit_lang_matched && max_height != 0 && max_height <= best_muxed_height {
         return None;
     }
 
@@ -2775,7 +3377,7 @@ fn pick_adaptive_fmp4_pair<'a>(
         .filter(|f| {
             is_direct_non_hls_format(f)
                 && f.mime.to_ascii_lowercase().contains("mp4")
-                && fmt_class(f) > best_muxed_height
+                && (explicit_lang_matched || fmt_class(f) > best_muxed_height)
                 && (max_height == 0 || fmt_class(f) <= max_height)
         })
         .max_by_key(|f| {
@@ -2788,36 +3390,6 @@ fn pick_adaptive_fmp4_pair<'a>(
             )
         })?;
 
-    let want = audio_lang.map(str::trim).filter(|s| !s.is_empty());
-    let mut mp4_audio: Vec<&StreamFormat> = info
-        .audio
-        .iter()
-        .filter(|a| is_direct_non_hls_format(a) && a.mime.to_ascii_lowercase().contains("mp4"))
-        .collect();
-    if let Some(w) = want {
-        let matched: Vec<&StreamFormat> = mp4_audio
-            .iter()
-            .copied()
-            .filter(|a| {
-                a.audio_language
-                    .as_deref()
-                    .is_some_and(|l| yt_core::streams::audio_lang_matches(l, w))
-            })
-            .collect();
-        if !matched.is_empty() {
-            mp4_audio = matched;
-        }
-    } else {
-        let defaults: Vec<&StreamFormat> = mp4_audio
-            .iter()
-            .copied()
-            .filter(|a| a.audio_default)
-            .collect();
-        if !defaults.is_empty() {
-            mp4_audio = defaults;
-        }
-    }
-    let audio_fmt = mp4_audio.into_iter().max_by_key(|a| a.bitrate)?;
     Some((video_fmt, audio_fmt))
 }
 
@@ -2966,19 +3538,11 @@ async fn concat_audio_segments_to_file(
 }
 
 fn pick_direct_video_format(info: &StreamInfo, max_height: u32) -> Option<&StreamFormat> {
-    let muxed: Vec<&StreamFormat> = info
+    let list: Vec<&StreamFormat> = info
         .muxed
         .iter()
         .filter(|f| is_direct_non_hls_format(f))
         .collect();
-    let list: Vec<&StreamFormat> = if !muxed.is_empty() {
-        muxed
-    } else {
-        info.video
-            .iter()
-            .filter(|f| is_direct_non_hls_format(f))
-            .collect()
-    };
     if list.is_empty() {
         return None;
     }
@@ -3014,14 +3578,18 @@ async fn fetch_text_with_retries(
                 }
             }
             Ok(resp) => {
-                last_err = Some(io_other(format!("HTTP {} for {url}", resp.status())));
+                let status = resp.status();
+                if matches!(status, StatusCode::FORBIDDEN | StatusCode::GONE) {
+                    return Err(url_expired_err(status, url));
+                }
+                last_err = Some(io_other(format!("HTTP {status} for {url}")));
             }
             Err(err) => {
                 last_err = Some(io_other(err.to_string()));
             }
         }
         if attempt < MAX_RETRIES && !cancel.load(Ordering::SeqCst) {
-            tokio::time::sleep(Duration::from_millis(RETRY_BASE_MS * u64::from(attempt + 1))).await;
+            tokio::time::sleep(transient_backoff(attempt)).await;
         }
     }
     Err(last_err.unwrap_or_else(|| io_other(format!("failed to fetch {url}"))))
@@ -3081,14 +3649,18 @@ async fn fetch_bytes_with_retries(
                 }
             }
             Ok(resp) => {
-                last_err = Some(io_other(format!("HTTP {} for {url}", resp.status())));
+                let status = resp.status();
+                if matches!(status, StatusCode::FORBIDDEN | StatusCode::GONE) {
+                    return Err(url_expired_err(status, url));
+                }
+                last_err = Some(io_other(format!("HTTP {status} for {url}")));
             }
             Err(err) => {
                 last_err = Some(io_other(err.to_string()));
             }
         }
         if attempt < MAX_RETRIES && !cancel.load(Ordering::SeqCst) {
-            tokio::time::sleep(Duration::from_millis(RETRY_BASE_MS * u64::from(attempt + 1))).await;
+            tokio::time::sleep(transient_backoff(attempt)).await;
         }
     }
     Err(last_err.unwrap_or_else(|| io_other(format!("failed to download {url}"))))
@@ -3098,10 +3670,10 @@ async fn probe_total_length(
     http: &reqwest::Client,
     url: &str,
     cancel: &AtomicBool,
-) -> Option<u64> {
+) -> Result<Option<u64>> {
     for attempt in 0..=MAX_RETRIES {
         if cancel.load(Ordering::SeqCst) {
-            return None;
+            return Err(cancelled_err());
         }
         if let Ok(resp) = http
             .get(url)
@@ -3110,31 +3682,36 @@ async fn probe_total_length(
             .send()
             .await
         {
+            let status = resp.status();
+            if matches!(status, StatusCode::FORBIDDEN | StatusCode::GONE) {
+                return Err(url_expired_err(status, "length probe"));
+            }
             if let Some(cr) = resp
                 .headers()
                 .get(CONTENT_RANGE)
                 .and_then(|v| v.to_str().ok())
                 && let Some(total) = cr.rsplit('/').next().and_then(|s| s.trim().parse().ok())
             {
-                return Some(total);
+                return Ok(Some(total));
             }
-            if resp.status() == StatusCode::OK
+            if status == StatusCode::OK
                 && let Some(cl) = resp
                     .headers()
                     .get(CONTENT_LENGTH)
                     .and_then(|v| v.to_str().ok())
                 && let Ok(total) = cl.parse::<u64>()
             {
-                return Some(total);
+                return Ok(Some(total));
             }
         }
         if attempt < MAX_RETRIES && !cancel.load(Ordering::SeqCst) {
-            tokio::time::sleep(Duration::from_millis(RETRY_BASE_MS * u64::from(attempt + 1))).await;
+            tokio::time::sleep(transient_backoff(attempt)).await;
         }
     }
-    None
+    Ok(None)
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 async fn download_direct_to_part(
     mgr: &DownloadManager,
@@ -3155,8 +3732,46 @@ async fn download_direct_to_part(
 
     let total = match known_len {
         Some(len) => Some(len),
-        None => probe_total_length(http, url, cancel).await,
+        None => probe_total_length(http, url, cancel).await?,
     };
+
+    match total {
+        Some(total) => {
+            download_range_to_file(mgr, id, url, total, part_path, http, cancel, window).await
+        }
+        None => download_unbounded_to_file(mgr, id, url, part_path, http, cancel, window).await,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn download_direct_to_part_with_meta(
+    mgr: &DownloadManager,
+    id: &str,
+    url: &str,
+    known_len: Option<u64>,
+    itag: u32,
+    part_path: &Path,
+    http: &reqwest::Client,
+    cancel: &Arc<AtomicBool>,
+    window: ProgressWindow,
+) -> Result<u64> {
+    if tokio::fs::metadata(part_path)
+        .await
+        .is_ok_and(|m| m.is_dir())
+    {
+        let _ = tokio::fs::remove_dir_all(part_path).await;
+    }
+
+    let total = match known_len {
+        Some(len) => Some(len),
+        None => probe_total_length(http, url, cancel).await?,
+    };
+
+    let expected_meta = PartMeta {
+        itag,
+        content_length: total,
+    };
+    reconcile_part_meta(part_path, &expected_meta).await?;
 
     match total {
         Some(total) => {
@@ -3225,6 +3840,7 @@ async fn download_range_to_file(
     let mut first = pos == 0;
     let mut flushed_first = pos > 0;
     let mut stalls = 0usize;
+    let mut restarted_from_416 = false;
     let mut last_update_pos = pos;
     let mut last_update_at = Instant::now();
     while pos < total {
@@ -3240,6 +3856,7 @@ async fn download_range_to_file(
         first = false;
         let chunk_end = pos.saturating_add(chunk_size - 1).min(total - 1);
         let mut chunk_ok = false;
+        let mut restart_from_zero = false;
         let mut last_err: Option<StoreError> = None;
 
         for attempt in 0..=MAX_RETRIES {
@@ -3323,18 +3940,59 @@ async fn download_range_to_file(
                     }
                 }
                 Ok(r) => {
-                    last_err = Some(io_other(format!("HTTP {} for range download", r.status())));
+                    let status = r.status();
+                    if matches!(status, StatusCode::FORBIDDEN | StatusCode::GONE) {
+                        let _ = writer.flush().await;
+                        return Err(url_expired_err(status, "range download"));
+                    }
+                    if status == StatusCode::RANGE_NOT_SATISFIABLE {
+                        if let Some(actual_total) = parse_content_range_total(&r)
+                            && actual_total > 0
+                            && pos == actual_total
+                        {
+                            writer.flush().await?;
+                            drop(writer);
+                            mgr.update_job(id, cancel, |s| {
+                                s.downloaded_bytes = window.bytes_offset + pos;
+                                s.progress = window.end;
+                            });
+                            return Ok(pos);
+                        }
+                        if pos > 0 && !restarted_from_416 {
+                            restarted_from_416 = true;
+                            drop(writer);
+                            let f = tokio::fs::File::create(part_path).await?;
+                            writer = BufWriter::with_capacity(FILE_WRITE_BUFFER_BYTES, f);
+                            pos = 0;
+                            first = true;
+                            flushed_first = false;
+                            stalls = 0;
+                            last_update_pos = 0;
+                            last_update_at = Instant::now();
+                            mgr.update_job(id, cancel, |s| {
+                                s.downloaded_bytes = window.bytes_offset;
+                                s.progress = window.start;
+                            });
+                            restart_from_zero = true;
+                            break;
+                        }
+                        let _ = writer.flush().await;
+                        return Err(io_other(format!("HTTP {status} for range download")));
+                    }
+                    last_err = Some(io_other(format!("HTTP {status} for range download")));
                 }
                 Err(err) => {
                     last_err = Some(io_other(err.to_string()));
                 }
             }
             if attempt < MAX_RETRIES && !cancel.load(Ordering::SeqCst) {
-                tokio::time::sleep(Duration::from_millis(RETRY_BASE_MS * u64::from(attempt + 1)))
-                    .await;
+                tokio::time::sleep(transient_backoff(attempt)).await;
             }
         }
 
+        if restart_from_zero {
+            continue;
+        }
         if !chunk_ok {
             let _ = writer.flush().await;
             return Err(last_err.unwrap_or_else(|| io_other("range download chunk failed")));
@@ -3473,38 +4131,91 @@ async fn download_unbounded_to_file(
                 }
             }
             Ok(resp) => {
-                if offset > 0 && resp.status() == StatusCode::RANGE_NOT_SATISFIABLE {
-                    let _ = tokio::fs::remove_file(part_path).await;
+                let status = resp.status();
+                if matches!(status, StatusCode::FORBIDDEN | StatusCode::GONE) {
+                    return Err(url_expired_err(status, "direct download"));
                 }
-                last_err = Some(io_other(format!("HTTP {} for direct download", resp.status())));
+                if offset > 0 && status == StatusCode::RANGE_NOT_SATISFIABLE {
+                    if let Some(actual_total) = parse_content_range_total(&resp)
+                        && actual_total > 0
+                        && offset == actual_total
+                    {
+                        mgr.update_job(id, cancel, |s| {
+                            s.downloaded_bytes = window.bytes_offset + offset;
+                            s.progress = window.end;
+                        });
+                        return Ok(offset);
+                    }
+                    let _ = tokio::fs::remove_file(part_path).await;
+                    mgr.update_job(id, cancel, |s| {
+                        s.downloaded_bytes = window.bytes_offset;
+                        s.progress = window.start;
+                    });
+                }
+                last_err = Some(io_other(format!("HTTP {status} for direct download")));
             }
             Err(err) => {
                 last_err = Some(io_other(err.to_string()));
             }
         }
         if attempt < MAX_RETRIES && !cancel.load(Ordering::SeqCst) {
-            tokio::time::sleep(Duration::from_millis(RETRY_BASE_MS * u64::from(attempt + 1))).await;
+            tokio::time::sleep(transient_backoff(attempt)).await;
         }
     }
     Err(last_err.unwrap_or_else(|| io_other("direct download failed")))
 }
 
+fn backup_path_for(to: &Path) -> PathBuf {
+    static BAK_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = BAK_SEQ.fetch_add(1, Ordering::Relaxed);
+    let name = to
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "target".to_string());
+    let bak_name = format!(".{name}.{}.{seq}.bak", std::process::id());
+    to.parent()
+        .map(|p| p.join(&bak_name))
+        .unwrap_or_else(|| PathBuf::from(bak_name))
+}
+
+async fn replace_path_atomic(from: &Path, to: &Path) -> Result<()> {
+    let bak = if tokio::fs::try_exists(to).await.unwrap_or(false) {
+        let bak_path = backup_path_for(to);
+        tokio::fs::rename(to, &bak_path).await?;
+        Some(bak_path)
+    } else {
+        None
+    };
+
+    match tokio::fs::rename(from, to).await {
+        Ok(()) => {
+            if let Some(bak_path) = bak {
+                if tokio::fs::metadata(&bak_path)
+                    .await
+                    .is_ok_and(|m| m.is_dir())
+                {
+                    let _ = tokio::fs::remove_dir_all(&bak_path).await;
+                } else {
+                    let _ = tokio::fs::remove_file(&bak_path).await;
+                }
+            }
+            Ok(())
+        }
+        Err(err) => {
+            if let Some(bak_path) = bak {
+                let _ = tokio::fs::rename(&bak_path, to).await;
+            }
+            Err(err.into())
+        }
+    }
+}
+
 async fn replace_file_atomic(from: &Path, to: &Path) -> Result<()> {
-    let _ = tokio::fs::remove_file(to).await;
-    tokio::fs::rename(from, to).await?;
-    Ok(())
+    replace_path_atomic(from, to).await
 }
 
 async fn replace_dir_atomic(from: &Path, to: &Path) -> Result<()> {
-    if let Ok(meta) = tokio::fs::metadata(to).await {
-        if meta.is_dir() {
-            tokio::fs::remove_dir_all(to).await?;
-        } else {
-            tokio::fs::remove_file(to).await?;
-        }
-    }
-    tokio::fs::rename(from, to).await?;
-    Ok(())
+    replace_path_atomic(from, to).await
 }
 
 async fn dir_size_bytes(dir: &Path) -> Result<u64> {
@@ -3531,7 +4242,10 @@ fn cleanup_orphaned_download_temps(downloads_dir: &Path, keep_part_names: &HashS
         if keep_part_names.contains(name_str.as_ref()) {
             continue;
         }
-        if !name_str.ends_with(".part") && !name_str.starts_with("tmp_") {
+        if !name_str.ends_with(".part")
+            && !name_str.ends_with(".part.meta")
+            && !name_str.starts_with("tmp_")
+        {
             continue;
         }
         if path.is_dir() {
@@ -3566,6 +4280,9 @@ fn remove_part_artifact(downloads_dir: &Path, stem: &str) {
         format!("{stem}.part"),
         format!("{stem}.v.part"),
         format!("{stem}.a.part"),
+        format!("{stem}.part.meta"),
+        format!("{stem}.v.part.meta"),
+        format!("{stem}.a.part.meta"),
         format!("tmp_{stem}_mux.part"),
         format!("tmp_{stem}_audio.part"),
         format!("tmp_{stem}_dash.part"),
@@ -4202,14 +4919,8 @@ https://cdn.example.com/a1.m4s
             video: vec![video_720, video_1080],
             ..Default::default()
         };
-        assert_eq!(
-            pick_direct_video_format(&video_only, 720).map(|f| f.itag),
-            Some(136)
-        );
-        assert_eq!(
-            pick_direct_video_format(&video_only, 0).map(|f| f.itag),
-            Some(137)
-        );
+        assert!(pick_direct_video_format(&video_only, 720).is_none());
+        assert!(pick_direct_video_format(&video_only, 0).is_none());
     }
 
     #[test]
@@ -5278,5 +5989,356 @@ vp9_720.m3u8
         .unwrap();
         assert_eq!(sz, total);
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn part_meta_validates_format_fingerprint_and_truncates_on_mismatch() {
+        let dir = TempDir::new("dl_part_meta");
+        let part = dir.path().join("vid.part");
+        let meta_path = part_meta_path(&part);
+
+        let expected = PartMeta {
+            itag: 140,
+            content_length: Some(12345),
+        };
+        assert_eq!(parse_part_meta(&format_part_meta(&expected)), Some(expected.clone()));
+        let no_len = PartMeta {
+            itag: 18,
+            content_length: None,
+        };
+        assert_eq!(parse_part_meta(&format_part_meta(&no_len)), Some(no_len));
+
+        std::fs::write(&part, b"partial-good-bytes").unwrap();
+        std::fs::write(&meta_path, format_part_meta(&expected)).unwrap();
+        reconcile_part_meta(&part, &expected).await.unwrap();
+        assert_eq!(std::fs::read(&part).unwrap(), b"partial-good-bytes");
+
+        let diff_itag = PartMeta {
+            itag: 251,
+            content_length: Some(12345),
+        };
+        reconcile_part_meta(&part, &diff_itag).await.unwrap();
+        assert!(!part.exists());
+        assert_eq!(
+            parse_part_meta(&std::fs::read_to_string(&meta_path).unwrap()),
+            Some(diff_itag.clone())
+        );
+
+        std::fs::write(&part, b"stale-bytes").unwrap();
+        let diff_len = PartMeta {
+            itag: 251,
+            content_length: Some(99999),
+        };
+        reconcile_part_meta(&part, &diff_len).await.unwrap();
+        assert!(!part.exists());
+
+        std::fs::write(&part, b"unknown-origin").unwrap();
+        std::fs::remove_file(&meta_path).unwrap();
+        reconcile_part_meta(&part, &diff_len).await.unwrap();
+        assert!(!part.exists());
+        assert!(meta_path.exists());
+    }
+
+    #[test]
+    fn pick_adaptive_fmp4_pair_honors_explicit_audio_lang_at_muxed_height() {
+        let muxed_720 = StreamFormat {
+            itag: 22,
+            url: "https://example.com/22.mp4".into(),
+            width: 1280,
+            height: 720,
+            mime: "video/mp4".into(),
+            is_muxed: true,
+            ..Default::default()
+        };
+        let video_720 = StreamFormat {
+            itag: 136,
+            url: "https://example.com/136.mp4".into(),
+            width: 1280,
+            height: 720,
+            bitrate: 2_000_000,
+            mime: "video/mp4".into(),
+            codecs: "avc1.4d401f".into(),
+            ..Default::default()
+        };
+        let audio_en = StreamFormat {
+            itag: 140,
+            url: "https://example.com/140-en.m4a".into(),
+            bitrate: 128_000,
+            mime: "audio/mp4".into(),
+            audio_language: Some("en".into()),
+            audio_default: true,
+            is_audio: true,
+            ..Default::default()
+        };
+        let audio_vi = StreamFormat {
+            itag: 141,
+            url: "https://example.com/141-vi.m4a".into(),
+            bitrate: 128_000,
+            mime: "audio/mp4".into(),
+            audio_language: Some("vi".into()),
+            audio_default: false,
+            is_audio: true,
+            ..Default::default()
+        };
+        let info = StreamInfo {
+            muxed: vec![muxed_720],
+            video: vec![video_720],
+            audio: vec![audio_en, audio_vi],
+            ..Default::default()
+        };
+
+        assert!(pick_adaptive_fmp4_pair(&info, 720, None, "vp9").is_none());
+
+        let (v, a) = pick_adaptive_fmp4_pair(&info, 720, Some("vi"), "vp9").unwrap();
+        assert_eq!(v.itag, 136);
+        assert_eq!(a.itag, 141);
+    }
+
+    #[tokio::test]
+    async fn startup_recovers_finalizing_and_queued_with_part_and_retry_preserves_part() {
+        let dir = TempDir::new("dl_recovery_and_retry");
+        let store = Store::open(dir.path().to_path_buf()).unwrap();
+        let dl_dir = store.downloads_dir();
+        std::fs::create_dir_all(&dl_dir).unwrap();
+
+        let v_fin = sample_video("fin1", "Finalizing Vid", false);
+        let fin_stem = sanitize_stem(&v_fin.title, &v_fin.id, "1080p");
+        let fin_part = dl_dir.join(format!("{fin_stem}.part"));
+        let fin_meta = part_meta_path(&fin_part);
+        std::fs::write(&fin_part, b"almost-done").unwrap();
+        std::fs::write(&fin_meta, "itag=137\nlen=100\n").unwrap();
+
+        let v_q = sample_video("q1", "Queued Vid", false);
+        let q_stem = sanitize_stem(&v_q.title, &v_q.id, "720p");
+        let q_part = dl_dir.join(format!("{q_stem}.part"));
+        std::fs::write(&q_part, b"queued-bytes").unwrap();
+
+        let v_fail = sample_video("rf1", "Retry Vid", false);
+        let fail_stem = sanitize_stem(&v_fail.title, &v_fail.id, "720p");
+        let fail_part = dl_dir.join(format!("{fail_stem}.part"));
+
+        for (id, video, ql, status) in [
+            ("fin1:1080p", v_fin, "1080p", "finalizing"),
+            ("q1:720p", v_q, "720p", "queued"),
+            ("rf1:720p", v_fail, "720p", "failed"),
+        ] {
+            store.download_upsert(&DownloadRecord {
+                id: id.into(),
+                video,
+                mode: "video".into(),
+                quality_label: ql.into(),
+                path: String::new(),
+                is_hls_bundle: false,
+                size_bytes: 0,
+                status: status.into(),
+                error: None,
+                created_at: 100,
+                subtitle_path: None,
+                subtitle_lang: None,
+                audio_lang: None,
+            });
+        }
+
+        let yt = YtClient::new(Default::default()).unwrap();
+        let mgr = DownloadManager::new(Arc::clone(&store), yt);
+
+        let snaps = mgr.snapshot();
+        assert_eq!(
+            snaps.iter().find(|s| s.id == "fin1:1080p").unwrap().status,
+            DownloadStatus::Paused
+        );
+        assert_eq!(
+            snaps.iter().find(|s| s.id == "q1:720p").unwrap().status,
+            DownloadStatus::Paused
+        );
+        assert!(fin_part.exists());
+        assert!(fin_meta.exists());
+        assert!(q_part.exists());
+
+        std::fs::write(&fail_part, b"95-percent-progress").unwrap();
+        assert!(mgr.retry("rf1:720p"));
+        assert!(fail_part.exists());
+        mgr.cancel("rf1:720p");
+        assert!(!fail_part.exists());
+    }
+
+    #[tokio::test]
+    async fn replace_file_atomic_restores_backup_on_failure_and_handles_416() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let dir = TempDir::new("dl_atomic_416");
+        let existing = dir.path().join("target.mp4");
+        std::fs::write(&existing, b"original-good-file").unwrap();
+        let missing_src = dir.path().join("does_not_exist.part");
+
+        assert!(replace_file_atomic(&missing_src, &existing).await.is_err());
+        assert_eq!(std::fs::read(&existing).unwrap(), b"original-good-file");
+
+        let valid_src = dir.path().join("new.part");
+        std::fs::write(&valid_src, b"replacement-file").unwrap();
+        replace_file_atomic(&valid_src, &existing).await.unwrap();
+        assert_eq!(std::fs::read(&existing).unwrap(), b"replacement-file");
+        assert!(!valid_src.exists());
+
+        let store = Store::open(dir.path().to_path_buf()).unwrap();
+        let yt = YtClient::new(Default::default()).unwrap();
+        let http = yt.stream_http_clients().default_client();
+        let mgr = DownloadManager::new(Arc::clone(&store), yt);
+        let cancel = Arc::new(AtomicBool::new(false));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let payload = b"fresh-data-0123456789";
+            for _ in 0..4 {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 2048];
+                let n = sock.read(&mut buf).await.unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let range = req
+                    .lines()
+                    .find(|l| l.to_ascii_lowercase().starts_with("range:"))
+                    .unwrap_or("");
+                if range.contains("bytes=0-") {
+                    let hdr = format!(
+                        "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes 0-{}/{}\r\nConnection: close\r\n\r\n",
+                        payload.len(),
+                        payload.len() - 1,
+                        payload.len()
+                    );
+                    sock.write_all(hdr.as_bytes()).await.unwrap();
+                    sock.write_all(payload).await.unwrap();
+                    break;
+                } else {
+                    let hdr = format!(
+                        "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */{}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        payload.len()
+                    );
+                    sock.write_all(hdr.as_bytes()).await.unwrap();
+                }
+            }
+        });
+
+        let part = dir.path().join("r416.part");
+        std::fs::write(&part, b"stale-partial").unwrap();
+        let sz = download_range_to_file(
+            &mgr,
+            "job_416",
+            &format!("http://{addr}/f.mp4"),
+            21,
+            &part,
+            &http,
+            &cancel,
+            ProgressWindow::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(sz, 21);
+        assert_eq!(std::fs::read(&part).unwrap(), b"fresh-data-0123456789");
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn cancel_aborts_active_downloading_job_and_403_signals_url_expired() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let dir = TempDir::new("dl_cancel_and_403");
+        let store = Store::open(dir.path().to_path_buf()).unwrap();
+        let dl_dir = store.downloads_dir();
+        std::fs::create_dir_all(&dl_dir).unwrap();
+        let yt = YtClient::new(Default::default()).unwrap();
+        let http = yt.stream_http_clients().default_client();
+        let mgr = DownloadManager::new(Arc::clone(&store), yt);
+
+        // Verify 403 returns immediately as a URL-expired error (no transient retries).
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hits_srv = Arc::clone(&hits);
+        let srv = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                hits_srv.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 1024];
+                let _ = sock.read(&mut buf).await;
+                let _ = sock
+                    .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    .await;
+            }
+        });
+        let cancel = Arc::new(AtomicBool::new(false));
+        let part_403 = dir.path().join("exp.part");
+        let err = download_range_to_file(
+            &mgr,
+            "job_403",
+            &format!("http://{addr}/expired.mp4"),
+            1000,
+            &part_403,
+            &http,
+            &cancel,
+            ProgressWindow::default(),
+        )
+        .await
+        .unwrap_err();
+        assert!(is_url_expired_error(&err));
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        srv.await.unwrap();
+
+        // Verify cancel() immediately aborts an active Downloading task and cleans .part + .meta.
+        let video = sample_video("act_c1", "Cancel Active", false);
+        let id = "act_c1:1080p".to_string();
+        let stem = sanitize_stem(&video.title, &video.id, "1080p");
+        let part_file = dl_dir.join(format!("{stem}.part"));
+        let meta_file = part_meta_path(&part_file);
+        std::fs::write(&part_file, b"in-progress").unwrap();
+        std::fs::write(&meta_file, "itag=137\nlen=100\n").unwrap();
+
+        let join = tokio::spawn(async { tokio::time::sleep(Duration::from_secs(60)).await });
+        let abort_handle = join.abort_handle();
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        {
+            let mut jobs = mgr.jobs.write();
+            jobs.insert(
+                id.clone(),
+                JobEntry {
+                    snapshot: DownloadJobSnapshot {
+                        id: id.clone(),
+                        video,
+                        mode: "video".into(),
+                        quality_label: "1080p".into(),
+                        status: DownloadStatus::Downloading,
+                        progress: 0.5,
+                        downloaded_bytes: 50,
+                        total_segments: 0,
+                        completed_segments: 0,
+                        path: None,
+                        is_hls_bundle: false,
+                        error: None,
+                        subtitle_path: None,
+                        subtitle_lang: None,
+                    },
+                    cancel: Arc::clone(&cancel_flag),
+                    paused: Arc::new(AtomicBool::new(false)),
+                    abort_handle: Some(abort_handle),
+                    created_at: 10,
+                    audio_lang: None,
+                    request: None,
+                },
+            );
+        }
+
+        mgr.cancel(&id);
+        assert!(cancel_flag.load(Ordering::SeqCst));
+        let join_res = tokio::time::timeout(Duration::from_secs(2), join)
+            .await
+            .expect("cancel must abort active task immediately");
+        assert!(join_res.unwrap_err().is_cancelled());
+        assert_eq!(
+            mgr.snapshot().into_iter().find(|s| s.id == id).unwrap().status,
+            DownloadStatus::Cancelled
+        );
+        assert!(!part_file.exists());
+        assert!(!meta_file.exists());
     }
 }

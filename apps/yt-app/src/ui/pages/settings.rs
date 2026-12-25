@@ -2,6 +2,7 @@ use crate::state::{AppContext, AuthState, NavState, PlayerState, UpdateState};
 use crate::ui::icons::*;
 use dioxus::prelude::*;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use yt_services::SB_CATEGORIES;
@@ -195,6 +196,7 @@ pub fn SettingsPage() -> Element {
     let mut last_export_path = use_signal(|| None::<std::path::PathBuf>);
     let mut confirm_reset = use_signal(|| false);
 
+    let alive = use_hook(|| Arc::new(AtomicBool::new(true)));
     let lan_host_slot = use_hook(|| Arc::new(Mutex::new(None::<LanSyncHost>)));
     let mut lan_host_info = use_signal(|| None::<LanSyncInfo>);
     let mut lan_host_starting = use_signal(|| false);
@@ -211,8 +213,10 @@ pub fn SettingsPage() -> Element {
     let mut lan_client_status = use_signal(|| None::<(bool, String)>);
 
     {
+        let alive_drop = Arc::clone(&alive);
         let host_drop = Arc::clone(&lan_host_slot);
         use_drop(move || {
+            alive_drop.store(false, Ordering::SeqCst);
             if let Ok(mut guard) = host_drop.lock()
                 && let Some(mut host) = guard.take()
             {
@@ -1583,6 +1587,7 @@ pub fn SettingsPage() -> Element {
                                 onclick: {
                                     let ctx_start = ctx.clone();
                                     let host_slot = Arc::clone(&lan_host_slot);
+                                    let alive_start = Arc::clone(&alive);
                                     move |_| {
                                         if *lan_host_starting.peek() {
                                             return;
@@ -1594,11 +1599,15 @@ pub fn SettingsPage() -> Element {
                                         let store = Arc::clone(&ctx_start.store);
                                         let include_auth = *lan_host_include_auth.peek();
                                         let host_slot_inner = Arc::clone(&host_slot);
+                                        let alive_rx = Arc::clone(&alive_start);
+                                        let alive_run = Arc::clone(&alive_start);
                                         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<(SyncMergeStats, bool)>();
                                         let ctx_rx = ctx_start.clone();
                                         spawn(async move {
                                             while let Some((stats, auth_updated)) = rx.recv().await {
-                                                if *lan_host_epoch.peek() != epoch {
+                                                if !alive_rx.load(Ordering::SeqCst)
+                                                    || *lan_host_epoch.peek() != epoch
+                                                {
                                                     break;
                                                 }
                                                 apply_synced_state(
@@ -1625,7 +1634,9 @@ pub fn SettingsPage() -> Element {
                                                 }),
                                             )
                                             .await;
-                                            if *lan_host_epoch.peek() != epoch {
+                                            if !alive_run.load(Ordering::SeqCst)
+                                                || *lan_host_epoch.peek() != epoch
+                                            {
                                                 if let Ok(mut host) = res {
                                                     host.stop();
                                                 }
@@ -1641,6 +1652,37 @@ pub fn SettingsPage() -> Element {
                                                         *guard = Some(host);
                                                     }
                                                     lan_host_info.set(Some(info));
+                                                    let host_watch = Arc::clone(&host_slot_inner);
+                                                    let alive_watch = Arc::clone(&alive_run);
+                                                    spawn(async move {
+                                                        loop {
+                                                            tokio::time::sleep(Duration::from_secs(2)).await;
+                                                            if !alive_watch.load(Ordering::SeqCst)
+                                                                || *lan_host_epoch.peek() != epoch
+                                                            {
+                                                                break;
+                                                            }
+                                                            let still_running = host_watch
+                                                                .lock()
+                                                                .ok()
+                                                                .and_then(|g| g.as_ref().map(LanSyncHost::is_running))
+                                                                .unwrap_or(false);
+                                                            if !still_running {
+                                                                if let Ok(mut guard) = host_watch.lock() {
+                                                                    let _ = guard.take();
+                                                                }
+                                                                if alive_watch.load(Ordering::SeqCst)
+                                                                    && *lan_host_epoch.peek() == epoch
+                                                                {
+                                                                    let next_epoch = *lan_host_epoch.peek() + 1;
+                                                                    lan_host_epoch.set(next_epoch);
+                                                                    lan_host_info.set(None);
+                                                                    lan_host_starting.set(false);
+                                                                }
+                                                                break;
+                                                            }
+                                                        }
+                                                    });
                                                 }
                                                 Err(e) => {
                                                     lan_host_status.set(Some((true, e.to_string())));

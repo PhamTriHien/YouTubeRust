@@ -1,6 +1,17 @@
 use std::fs::File;
 use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+fn check_cancelled(cancel: Option<&AtomicBool>) -> io::Result<()> {
+    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+        return Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "fMP4 mux cancelled",
+        ));
+    }
+    Ok(())
+}
 
 #[derive(Clone, Copy, Debug)]
 struct BoxSpan {
@@ -910,7 +921,9 @@ fn scan_fragment_file(
     timescale: u32,
     trex_default_dur: u32,
     running_decode: &mut u64,
+    cancel: Option<&AtomicBool>,
 ) -> io::Result<Vec<FragmentRef>> {
+    check_cancelled(cancel)?;
     let file = File::open(path)?;
     let file_len = file.metadata()?.len();
     let mut reader = BufReader::new(file);
@@ -918,6 +931,7 @@ fn scan_fragment_file(
     let mut pending_moof: Option<(u64, u64, Option<u64>, u64)> = None;
 
     while let Some(hdr) = read_stream_box_header(&mut reader, file_len)? {
+        check_cancelled(cancel)?;
         let body_len = hdr.total_size - hdr.header_len;
         if &hdr.fourcc == b"moof" {
             if let Some(prev) = pending_moof.take() {
@@ -974,7 +988,9 @@ fn scan_single_file_fmp4(
     path: &Path,
     kind: TrackKind,
     expected_handler: &[u8; 4],
+    cancel: Option<&AtomicBool>,
 ) -> io::Result<ParsedSingleFileFmp4> {
+    check_cancelled(cancel)?;
     let file = File::open(path)?;
     let file_len = file.metadata()?.len();
     let mut reader = BufReader::new(file);
@@ -988,6 +1004,7 @@ fn scan_single_file_fmp4(
     let mut running_decode = 0u64;
 
     while let Some(hdr) = read_stream_box_header(&mut reader, file_len)? {
+        check_cancelled(cancel)?;
         let body_len = hdr.total_size - hdr.header_len;
         match &hdr.fourcc {
             b"ftyp" => {
@@ -1223,14 +1240,37 @@ fn compare_fragments(a: &FragmentRef, b: &FragmentRef) -> std::cmp::Ordering {
         .then_with(|| a.moof_offset.cmp(&b.moof_offset))
 }
 
-fn stream_copy_exact<R: Read, W: Write>(reader: &mut R, writer: &mut W, len: u64) -> io::Result<()> {
-    let mut limited = reader.take(len);
-    let copied = io::copy(&mut limited, writer)?;
-    if copied != len {
-        return Err(io::Error::new(
-            io::ErrorKind::UnexpectedEof,
-            "unexpected EOF while streaming mdat",
-        ));
+fn stream_copy_exact<R: Read, W: Write>(
+    reader: &mut R,
+    writer: &mut W,
+    len: u64,
+    cancel: Option<&AtomicBool>,
+) -> io::Result<()> {
+    if cancel.is_none() {
+        let mut limited = reader.take(len);
+        let copied = io::copy(&mut limited, writer)?;
+        if copied != len {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "unexpected EOF while streaming mdat",
+            ));
+        }
+        return Ok(());
+    }
+    let mut remaining = len;
+    let mut buf = [0u8; 64 * 1024];
+    while remaining > 0 {
+        check_cancelled(cancel)?;
+        let to_read = usize::try_from(remaining.min(buf.len() as u64)).unwrap_or(buf.len());
+        let n = reader.read(&mut buf[..to_read])?;
+        if n == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "unexpected EOF while streaming mdat",
+            ));
+        }
+        writer.write_all(&buf[..n])?;
+        remaining -= n as u64;
     }
     Ok(())
 }
@@ -1255,6 +1295,7 @@ fn write_interleaved_fragments(
     v_paths: &[PathBuf],
     a_paths: &[PathBuf],
     single_file_mode: bool,
+    cancel: Option<&AtomicBool>,
 ) -> io::Result<(Vec<TfraEntry>, Vec<TfraEntry>)> {
     let mut cached_v: Option<(usize, BufReader<File>)> = if single_file_mode && !v_paths.is_empty() {
         Some((0, BufReader::new(File::open(&v_paths[0])?)))
@@ -1270,6 +1311,7 @@ fn write_interleaved_fragments(
     let mut a_entries = Vec::new();
 
     for (idx, frag) in frags.iter().enumerate() {
+        check_cancelled(cancel)?;
         let seq_num = u32::try_from(idx + 1).unwrap_or(u32::MAX);
         let (target_track_id, reader) = match frag.kind {
             TrackKind::Video => (
@@ -1315,10 +1357,11 @@ fn write_interleaved_fragments(
         out_pos = out_pos.saturating_add(frag.moof_len);
 
         reader.seek(SeekFrom::Start(frag.mdat_offset))?;
-        stream_copy_exact(reader, writer, frag.mdat_len)?;
+        stream_copy_exact(reader, writer, frag.mdat_len, cancel)?;
         out_pos = out_pos.saturating_add(frag.mdat_len);
     }
 
+    check_cancelled(cancel)?;
     if let Some(mfra_box) = build_mfra_box(&[(1, v_entries.clone()), (2, a_entries.clone())]) {
         writer.write_all(&mfra_box)?;
     }
@@ -1335,6 +1378,19 @@ pub fn mux_fmp4_files(
     dst_mp4: &Path,
     duration_secs: Option<u64>,
 ) -> io::Result<()> {
+    mux_fmp4_files_cancellable(v_init, v_segs, a_init, a_segs, dst_mp4, duration_secs, None)
+}
+
+pub fn mux_fmp4_files_cancellable(
+    v_init: &Path,
+    v_segs: &[PathBuf],
+    a_init: &Path,
+    a_segs: &[PathBuf],
+    dst_mp4: &Path,
+    duration_secs: Option<u64>,
+    cancel: Option<&AtomicBool>,
+) -> io::Result<()> {
+    check_cancelled(cancel)?;
     if v_segs.is_empty() || a_segs.is_empty() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -1357,6 +1413,7 @@ pub fn mux_fmp4_files(
             v_track.mdhd_timescale,
             v_track.trex_default_duration,
             &mut v_running,
+            cancel,
         )?;
         v_frags.append(&mut part);
     }
@@ -1371,6 +1428,7 @@ pub fn mux_fmp4_files(
             a_track.mdhd_timescale,
             a_track.trex_default_duration,
             &mut a_running,
+            cancel,
         )?;
         a_frags.append(&mut part);
     }
@@ -1407,12 +1465,21 @@ pub fn mux_fmp4_files(
     all_frags.sort_by(compare_fragments);
 
     let res = (|| -> io::Result<()> {
+        check_cancelled(cancel)?;
         let out_file = File::create(dst_mp4)?;
         let mut writer = BufWriter::new(out_file);
         writer.write_all(&ftyp_box)?;
         writer.write_all(&moov_box)?;
         let out_pos = (ftyp_box.len() + moov_box.len()) as u64;
-        write_interleaved_fragments(&mut writer, out_pos, &all_frags, v_segs, a_segs, false)?;
+        write_interleaved_fragments(
+            &mut writer,
+            out_pos,
+            &all_frags,
+            v_segs,
+            a_segs,
+            false,
+            cancel,
+        )?;
         Ok(())
     })();
 
@@ -1428,8 +1495,19 @@ pub fn mux_two_fmp4_files(
     dst_mp4: &Path,
     duration_secs: Option<u64>,
 ) -> io::Result<()> {
-    let v_parsed = scan_single_file_fmp4(video_mp4, TrackKind::Video, b"vide")?;
-    let a_parsed = scan_single_file_fmp4(audio_mp4, TrackKind::Audio, b"soun")?;
+    mux_two_fmp4_files_cancellable(video_mp4, audio_mp4, dst_mp4, duration_secs, None)
+}
+
+pub fn mux_two_fmp4_files_cancellable(
+    video_mp4: &Path,
+    audio_mp4: &Path,
+    dst_mp4: &Path,
+    duration_secs: Option<u64>,
+    cancel: Option<&AtomicBool>,
+) -> io::Result<()> {
+    check_cancelled(cancel)?;
+    let v_parsed = scan_single_file_fmp4(video_mp4, TrackKind::Video, b"vide", cancel)?;
+    let a_parsed = scan_single_file_fmp4(audio_mp4, TrackKind::Audio, b"soun", cancel)?;
 
     let v_track = select_track(&v_parsed.moov, b"vide");
     let a_track = select_track(&a_parsed.moov, b"soun");
@@ -1477,12 +1555,21 @@ pub fn mux_two_fmp4_files(
     let a_paths = [audio_mp4.to_path_buf()];
 
     let res = (|| -> io::Result<()> {
+        check_cancelled(cancel)?;
         let out_file = File::create(dst_mp4)?;
         let mut writer = BufWriter::new(out_file);
         writer.write_all(&ftyp_box)?;
         writer.write_all(&moov_box)?;
         let out_pos = (ftyp_box.len() + moov_box.len()) as u64;
-        write_interleaved_fragments(&mut writer, out_pos, &all_frags, &v_paths, &a_paths, true)?;
+        write_interleaved_fragments(
+            &mut writer,
+            out_pos,
+            &all_frags,
+            &v_paths,
+            &a_paths,
+            true,
+            cancel,
+        )?;
         Ok(())
     })();
 
@@ -2091,6 +2178,25 @@ pub fn mux_fmp4_video_with_adts_audio(
     dst_mp4: &Path,
     duration_secs: Option<u64>,
 ) -> io::Result<()> {
+    mux_fmp4_video_with_adts_audio_cancellable(
+        v_init,
+        v_segs,
+        a_segs,
+        dst_mp4,
+        duration_secs,
+        None,
+    )
+}
+
+pub fn mux_fmp4_video_with_adts_audio_cancellable(
+    v_init: &Path,
+    v_segs: &[PathBuf],
+    a_segs: &[PathBuf],
+    dst_mp4: &Path,
+    duration_secs: Option<u64>,
+    cancel: Option<&AtomicBool>,
+) -> io::Result<()> {
+    check_cancelled(cancel)?;
     if v_segs.is_empty() || a_segs.is_empty() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -2110,6 +2216,7 @@ pub fn mux_fmp4_video_with_adts_audio(
             v_track.mdhd_timescale,
             v_track.trex_default_duration,
             &mut v_running,
+            cancel,
         )?;
         v_frags.append(&mut part);
     }
@@ -2137,6 +2244,7 @@ pub fn mux_fmp4_video_with_adts_audio(
     let mut a_total_samples = 0u64;
     let mut total_a_bytes = 0u64;
     for (idx, seg) in a_segs.iter().enumerate() {
+        check_cancelled(cancel)?;
         let (dur_samples, payload_len) = if idx == 0 {
             (
                 first_adts.total_samples,
@@ -2261,6 +2369,7 @@ pub fn mux_fmp4_video_with_adts_audio(
         let mut a_entries = Vec::new();
 
         for (idx, frag) in all_frags.iter().enumerate() {
+            check_cancelled(cancel)?;
             let seq_num = u32::try_from(idx + 1).unwrap_or(u32::MAX);
             match frag.kind {
                 TrackKind::Video => {
@@ -2293,7 +2402,7 @@ pub fn mux_fmp4_video_with_adts_audio(
                     writer.write_all(&moof_buf)?;
                     out_pos = out_pos.saturating_add(frag.moof_len);
                     reader.seek(SeekFrom::Start(frag.mdat_offset))?;
-                    stream_copy_exact(reader, &mut writer, frag.mdat_len)?;
+                    stream_copy_exact(reader, &mut writer, frag.mdat_len, cancel)?;
                     out_pos = out_pos.saturating_add(frag.mdat_len);
                 }
                 TrackKind::Audio => {
@@ -2341,6 +2450,17 @@ pub fn finalize_fmp4_audio(
     dst_m4a: &Path,
     duration_secs: Option<u64>,
 ) -> io::Result<()> {
+    finalize_fmp4_audio_cancellable(a_init, a_segs, dst_m4a, duration_secs, None)
+}
+
+pub fn finalize_fmp4_audio_cancellable(
+    a_init: &Path,
+    a_segs: &[PathBuf],
+    dst_m4a: &Path,
+    duration_secs: Option<u64>,
+    cancel: Option<&AtomicBool>,
+) -> io::Result<()> {
+    check_cancelled(cancel)?;
     if a_segs.is_empty() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -2362,6 +2482,7 @@ pub fn finalize_fmp4_audio(
             track.mdhd_timescale,
             track.trex_default_duration,
             &mut running,
+            cancel,
         )?;
         frags.append(&mut part);
     }
@@ -2390,6 +2511,7 @@ pub fn finalize_fmp4_audio(
     let sidx_box = build_sidx_box(track_id, track.mdhd_timescale, earliest_pts, &frags)?;
 
     let res = (|| -> io::Result<()> {
+        check_cancelled(cancel)?;
         let out_file = File::create(dst_m4a)?;
         let mut writer = BufWriter::new(out_file);
         writer.write_all(&ftyp_box)?;
@@ -2400,9 +2522,11 @@ pub fn finalize_fmp4_audio(
             out_pos = out_pos.saturating_add(sidx.len() as u64);
         }
 
+        let mut a_entries = Vec::with_capacity(frags.len());
         let mut last_idx: Option<usize> = None;
         let mut cached: Option<BufReader<File>> = None;
         for (idx, frag) in frags.iter().enumerate() {
+            check_cancelled(cancel)?;
             let seq_num = u32::try_from(idx + 1).unwrap_or(u32::MAX);
             if last_idx != Some(frag.file_idx) {
                 cached = Some(BufReader::new(File::open(&a_segs[frag.file_idx])?));
@@ -2429,12 +2553,24 @@ pub fn finalize_fmp4_audio(
                     output_moof_offset: out_pos,
                 },
             )?;
+            a_entries.push(TfraEntry {
+                time: frag.decode_time,
+                moof_offset: out_pos,
+                traf_number: 1,
+                trun_number: 1,
+                sample_number: 1,
+            });
             writer.write_all(&moof_buf)?;
             out_pos = out_pos.saturating_add(frag.moof_len);
 
             reader.seek(SeekFrom::Start(frag.mdat_offset))?;
-            stream_copy_exact(reader, &mut writer, frag.mdat_len)?;
+            stream_copy_exact(reader, &mut writer, frag.mdat_len, cancel)?;
             out_pos = out_pos.saturating_add(frag.mdat_len);
+        }
+
+        check_cancelled(cancel)?;
+        if let Some(mfra_box) = build_mfra_box(&[(track_id, a_entries)]) {
+            writer.write_all(&mfra_box)?;
         }
 
         writer.flush()?;
@@ -2580,7 +2716,9 @@ fn scan_multi_track_fragment_file(
     tracks: &[TrackMeta],
     running_by_track: &mut Vec<(u32, u64)>,
     total_dur_by_track: &mut Vec<(u32, u64)>,
+    cancel: Option<&AtomicBool>,
 ) -> io::Result<Vec<MultiTrackFragmentRef>> {
+    check_cancelled(cancel)?;
     let file = File::open(path)?;
     let file_len = file.metadata()?.len();
     let mut reader = BufReader::new(file);
@@ -2588,6 +2726,7 @@ fn scan_multi_track_fragment_file(
     let mut pending_moof: Option<(u64, u64, Vec<MultiTrackTraf>)> = None;
 
     while let Some(hdr) = read_stream_box_header(&mut reader, file_len)? {
+        check_cancelled(cancel)?;
         let body_len = hdr.total_size - hdr.header_len;
         if &hdr.fourcc == b"moof" {
             if let Some(prev) = pending_moof.take() {
@@ -2687,6 +2826,17 @@ pub fn finalize_fmp4_single_or_muxed(
     seg_paths: &[PathBuf],
     out_path: &Path,
 ) -> io::Result<()> {
+    finalize_fmp4_single_or_muxed_cancellable(init_path, seg_paths, out_path, None, None)
+}
+
+pub fn finalize_fmp4_single_or_muxed_cancellable(
+    init_path: &Path,
+    seg_paths: &[PathBuf],
+    out_path: &Path,
+    duration_secs: Option<u64>,
+    cancel: Option<&AtomicBool>,
+) -> io::Result<()> {
+    check_cancelled(cancel)?;
     if seg_paths.is_empty() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -2732,6 +2882,7 @@ pub fn finalize_fmp4_single_or_muxed(
             &track_metas,
             &mut running_by_track,
             &mut total_dur_by_track,
+            cancel,
         )?;
         frags.append(&mut part);
     }
@@ -2755,6 +2906,8 @@ pub fn finalize_fmp4_single_or_muxed(
     }
     let mvhd_dur = if computed_mvhd_dur > 0 {
         computed_mvhd_dur
+    } else if let Some(secs) = duration_secs.filter(|&s| s > 0) {
+        secs.saturating_mul(u64::from(moov.mvhd_timescale.max(1)))
     } else {
         moov.mehd_duration.unwrap_or(moov.mvhd_duration)
     };
@@ -2763,6 +2916,7 @@ pub fn finalize_fmp4_single_or_muxed(
     let moov_box = build_multi_track_moov(&moov, &assigned_ids, mvhd_dur)?;
 
     let res = (|| -> io::Result<()> {
+        check_cancelled(cancel)?;
         let out_file = File::create(out_path)?;
         let mut writer = BufWriter::new(out_file);
         writer.write_all(&ftyp_box)?;
@@ -2774,6 +2928,7 @@ pub fn finalize_fmp4_single_or_muxed(
         let mut cached: Option<(usize, BufReader<File>)> = None;
 
         for (idx, frag) in frags.iter().enumerate() {
+            check_cancelled(cancel)?;
             let seq_num = u32::try_from(idx + 1).unwrap_or(u32::MAX);
             let reader = open_or_reuse_track_reader(&mut cached, seg_paths, frag.file_idx)?;
 
@@ -2818,10 +2973,11 @@ pub fn finalize_fmp4_single_or_muxed(
             out_pos = out_pos.saturating_add(frag.moof_len);
 
             reader.seek(SeekFrom::Start(frag.mdat_offset))?;
-            stream_copy_exact(reader, &mut writer, frag.mdat_len)?;
+            stream_copy_exact(reader, &mut writer, frag.mdat_len, cancel)?;
             out_pos = out_pos.saturating_add(frag.mdat_len);
         }
 
+        check_cancelled(cancel)?;
         if let Some(mfra_box) = build_mfra_box(&tfra_by_track) {
             writer.write_all(&mfra_box)?;
         }
@@ -3194,8 +3350,13 @@ mod tests {
             sidx_total_bytes += ref_size as usize;
             sidx_total_dur += sub_dur;
         }
-        let trailing_bytes = out.len() - top[2].end;
-        assert_eq!(sidx_total_bytes, trailing_bytes);
+        let mfra_box = top.last().unwrap();
+        assert_eq!(&mfra_box.fourcc, b"mfra");
+        let mfra_children = scan_boxes(mfra_box.payload(&out)).unwrap();
+        assert!(mfra_children.iter().any(|b| &b.fourcc == b"tfra"));
+        assert_eq!(&mfra_children.last().unwrap().fourcc, b"mfro");
+        let segment_bytes = mfra_box.start - top[2].end;
+        assert_eq!(sidx_total_bytes, segment_bytes);
         assert_eq!(sidx_total_dur, 120_000);
     }
 
@@ -3753,5 +3914,21 @@ mod tests {
             .unwrap();
         let tfdt_val = read_u64_be(&a_tfdt.payload(a_traf.payload(a_moof_p))[4..12]).unwrap();
         assert_eq!(tfdt_val, 4_432_050);
+    }
+
+    #[test]
+    fn cancellable_mux_aborts_immediately_and_cleans_partial_output() {
+        let dir = TempDir::new("mux_cancel");
+        let a_init = dir.path().join("a_init.mp4");
+        let seg1 = dir.path().join("a_00001.seg");
+        let dst = dir.path().join("out.m4a");
+        std::fs::write(&a_init, make_init_segment(1, b"soun", 1000, 48000, 1024)).unwrap();
+        std::fs::write(&seg1, make_fragment(1, 1, 0, &[48000], b"AUDIO")).unwrap();
+
+        let cancel = AtomicBool::new(true);
+        let err = finalize_fmp4_audio_cancellable(&a_init, &[seg1], &dst, None, Some(&cancel))
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::Interrupted);
+        assert!(!dst.exists());
     }
 }

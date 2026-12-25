@@ -59,6 +59,22 @@ fn QueueDrawerPanel(closing: bool) -> Element {
     let q_len = items.len();
     let active_vid = player.active_video_id();
     let shuffle = (player.shuffle)();
+    let shuffle_order = player.shuffle_order.read().clone();
+    let use_shuffle_view = shuffle && shuffle_order.len() == q_len && q_len > 0;
+    let display_items: Vec<(usize, usize, yt_core::VideoItem)> = if use_shuffle_view {
+        shuffle_order
+            .iter()
+            .enumerate()
+            .filter_map(|(spos, &qidx)| items.get(qidx).cloned().map(|it| (spos, qidx, it)))
+            .collect()
+    } else {
+        items
+            .into_iter()
+            .enumerate()
+            .map(|(i, it)| (i, i, it))
+            .collect()
+    };
+    let disp_len = display_items.len();
     let repeat_mode = (player.repeat_mode)();
 
     let repeat_label = match repeat_mode {
@@ -132,14 +148,14 @@ fn QueueDrawerPanel(closing: bool) -> Element {
                 }
 
                 div { class: "queue-list",
-                    if items.is_empty() {
+                    if display_items.is_empty() {
                         div { class: "status-box", {tr(&ui_lang, "Empty queue")} }
                     } else {
-                        for (i, item) in items.into_iter().enumerate() {
+                        for (disp_idx, q_idx, item) in display_items.into_iter() {
                             {
                                 let is_current = active_vid.as_deref() == Some(item.id.as_str());
-                                let is_dragging = drag_src() == Some(i);
-                                let is_drag_over = drag_over() == Some(i) && !is_dragging;
+                                let is_dragging = drag_src() == Some(disp_idx);
+                                let is_drag_over = drag_over() == Some(disp_idx) && !is_dragging;
                                 let mut item_class = String::from("queue-item");
                                 if is_current {
                                     item_class.push_str(" active");
@@ -155,29 +171,33 @@ fn QueueDrawerPanel(closing: bool) -> Element {
                                 let item_next = item.clone();
                                 rsx! {
                                     div {
-                                        key: "{i}-{vid_id}",
+                                        key: "{disp_idx}-{vid_id}",
                                         class: "{item_class}",
                                         draggable: true,
                                         ondragstart: move |_| {
-                                            drag_src.set(Some(i));
+                                            drag_src.set(Some(disp_idx));
                                         },
                                         ondragover: move |e: DragEvent| {
                                             e.prevent_default();
-                                            if *drag_over.peek() != Some(i) {
-                                                drag_over.set(Some(i));
+                                            if *drag_over.peek() != Some(disp_idx) {
+                                                drag_over.set(Some(disp_idx));
                                             }
                                         },
                                         ondragleave: move |_| {
-                                            if *drag_over.peek() == Some(i) {
+                                            if *drag_over.peek() == Some(disp_idx) {
                                                 drag_over.set(None);
                                             }
                                         },
                                         ondrop: move |e: DragEvent| {
                                             e.prevent_default();
                                             if let Some(src) = drag_src.take()
-                                                && src != i
+                                                && src != disp_idx
                                             {
-                                                player.move_queue(src, i as i64 - src as i64);
+                                                if use_shuffle_view {
+                                                    player.move_shuffle_pos(src, disp_idx);
+                                                } else {
+                                                    player.move_queue(src, disp_idx as i64 - src as i64);
+                                                }
                                             }
                                             drag_over.set(None);
                                         },
@@ -189,7 +209,7 @@ fn QueueDrawerPanel(closing: bool) -> Element {
                                             let cur_route = nav.current();
                                             let on_watch = matches!(cur_route, Route::Watch { .. });
                                             let on_shorts = matches!(cur_route, Route::Shorts { .. });
-                                            player.play_queue_index(i);
+                                            player.play_queue_index(q_idx);
                                             if on_shorts {
                                                 player.loop_playback.set(false);
                                                 player.force_mini.set(false);
@@ -213,7 +233,7 @@ fn QueueDrawerPanel(closing: bool) -> Element {
                                             if is_current {
                                                 IconPlay { size: 13 }
                                             } else {
-                                                "{i + 1}"
+                                                "{disp_idx + 1}"
                                             }
                                         }
                                         img {
@@ -250,10 +270,14 @@ fn QueueDrawerPanel(closing: bool) -> Element {
                                                 class: "btn queue-mini-btn",
                                                 r#type: "button",
                                                 title: tr(&ui_lang, "Move up"),
-                                                disabled: i == 0,
+                                                disabled: disp_idx == 0,
                                                 onclick: move |e: MouseEvent| {
                                                     e.stop_propagation();
-                                                    player.move_queue(i, -1);
+                                                    if use_shuffle_view {
+                                                        player.move_shuffle_pos(disp_idx, disp_idx - 1);
+                                                    } else {
+                                                        player.move_queue(q_idx, -1);
+                                                    }
                                                 },
                                                 IconChevronUp { size: 15 }
                                             }
@@ -261,10 +285,14 @@ fn QueueDrawerPanel(closing: bool) -> Element {
                                                 class: "btn queue-mini-btn",
                                                 r#type: "button",
                                                 title: tr(&ui_lang, "Move down"),
-                                                disabled: i + 1 >= q_len,
+                                                disabled: disp_idx + 1 >= disp_len,
                                                 onclick: move |e: MouseEvent| {
                                                     e.stop_propagation();
-                                                    player.move_queue(i, 1);
+                                                    if use_shuffle_view {
+                                                        player.move_shuffle_pos(disp_idx, disp_idx + 1);
+                                                    } else {
+                                                        player.move_queue(q_idx, 1);
+                                                    }
                                                 },
                                                 IconChevronDown { size: 15 }
                                             }
@@ -274,7 +302,7 @@ fn QueueDrawerPanel(closing: bool) -> Element {
                                                 title: tr(&ui_lang, "Remove"),
                                                 onclick: move |e: MouseEvent| {
                                                     e.stop_propagation();
-                                                    player.remove_queue_at(i);
+                                                    player.remove_queue_at(q_idx);
                                                 },
                                                 IconClose { size: 14 }
                                             }
