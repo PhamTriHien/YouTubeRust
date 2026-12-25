@@ -62,6 +62,9 @@ pub fn RouteView() -> Element {
         let script = if is_back_or_fwd {
             format!(
                 r#"(() => {{
+                    if (typeof window.__ytCancelScrollRestore === 'function') {{
+                        window.__ytCancelScrollRestore();
+                    }}
                     window.__ytScrollHistory = window.__ytScrollHistory || {{}};
                     const el = document.getElementById('yt-main-scroll');
                     if (el && !window.__ytScrollTrackInit) {{
@@ -76,24 +79,89 @@ pub fn RouteView() -> Element {
                         }}, {{ passive: true }});
                     }}
                     window.__ytActiveNavIdx = {idx};
-                    window.__ytScrollRestoring = true;
                     const target = window.__ytScrollHistory[{idx}] || 0;
-                    requestAnimationFrame(() => {{
-                        requestAnimationFrame(() => {{
-                            const sc = document.getElementById('yt-main-scroll');
-                            if (sc && window.__ytActiveNavIdx === {idx}) {{
-                                sc.scrollTop = target;
+                    if (!el || target <= 0) {{
+                        window.__ytScrollRestoring = false;
+                        if (el) el.scrollTop = 0;
+                        return;
+                    }}
+                    window.__ytScrollRestoring = true;
+                    const startedAt = performance.now();
+                    let done = false;
+                    let rafId = 0;
+                    let obs = null;
+                    const userEvents = ['wheel', 'touchstart', 'pointerdown', 'keydown'];
+                    function onUserInput() {{ cleanup(); }}
+                    function cleanup() {{
+                        if (done) return;
+                        done = true;
+                        if (rafId) cancelAnimationFrame(rafId);
+                        rafId = 0;
+                        if (obs) {{
+                            obs.disconnect();
+                            obs = null;
+                        }}
+                        for (const ev of userEvents) {{
+                            window.removeEventListener(ev, onUserInput, true);
+                        }}
+                        if (window.__ytCancelScrollRestore === cleanup) {{
+                            window.__ytCancelScrollRestore = null;
+                        }}
+                        if (window.__ytActiveNavIdx === {idx}) {{
+                            window.__ytScrollRestoring = false;
+                        }}
+                    }}
+                    window.__ytCancelScrollRestore = cleanup;
+                    for (const ev of userEvents) {{
+                        window.addEventListener(ev, onUserInput, {{ capture: true, passive: true }});
+                    }}
+                    const apply = () => {{
+                        if (done) return;
+                        if (window.__ytActiveNavIdx !== {idx}) {{
+                            cleanup();
+                            return;
+                        }}
+                        const sc = document.getElementById('yt-main-scroll');
+                        if (!sc) {{
+                            cleanup();
+                            return;
+                        }}
+                        const routeEl = sc.querySelector('.route-view');
+                        const routeReady = routeEl && routeEl.id === 'yt-route-{idx}';
+                        if (routeReady) {{
+                            sc.scrollTop = target;
+                            if (sc.scrollHeight >= target + sc.clientHeight && Math.abs(sc.scrollTop - target) <= 2) {{
+                                cleanup();
+                                return;
                             }}
-                            if (window.__ytActiveNavIdx === {idx}) {{
-                                window.__ytScrollRestoring = false;
-                            }}
+                        }}
+                        if (performance.now() - startedAt >= 450) {{
+                            if (routeReady) sc.scrollTop = target;
+                            cleanup();
+                        }}
+                    }};
+                    const tick = () => {{
+                        rafId = 0;
+                        apply();
+                        if (!done) {{
+                            rafId = requestAnimationFrame(tick);
+                        }}
+                    }};
+                    if (typeof MutationObserver !== 'undefined') {{
+                        obs = new MutationObserver(() => {{
+                            apply();
                         }});
-                    }});
+                        obs.observe(el, {{ childList: true, subtree: true }});
+                    }}
+                    rafId = requestAnimationFrame(tick);
                 }})();"#
             )
         } else {
             format!(
                 r#"(() => {{
+                    if (typeof window.__ytCancelScrollRestore === 'function') {{
+                        window.__ytCancelScrollRestore();
+                    }}
                     window.__ytScrollHistory = window.__ytScrollHistory || {{}};
                     const el = document.getElementById('yt-main-scroll');
                     if (el && !window.__ytScrollTrackInit) {{

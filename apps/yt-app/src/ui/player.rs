@@ -18,7 +18,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use yt_core::innertube::default_thumb;
-use yt_core::json::{format_duration, now_unix};
+use yt_core::json::{format_duration, is_valid_video_id, now_unix};
 use yt_core::transcript::build_timedtext_url;
 use yt_core::{
     StreamInfo, VideoItem, WatchInfo, WatchtimeSession, fmt_class, hls_audio_choice, pick_formats,
@@ -154,6 +154,7 @@ fn advance_upnext(
     {
         if was_mini {
             player.force_mini.set(true);
+            player.keep_mini_once.set(true);
         }
         let next_pl = player
             .active
@@ -202,6 +203,7 @@ struct OfflineTarget {
 enum WatchtimeEvent {
     Progress { secs: f64, dur: f64, playing: bool },
     Finish { secs: f64 },
+    Abort,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -245,11 +247,28 @@ fn resume_position(
     is_short: bool,
     is_live: bool,
     enabled: bool,
+    local_progress: Option<(f64, f64)>,
     remote_watched_pct: Option<u8>,
     duration_secs: Option<u64>,
 ) -> f64 {
     if !enabled || is_short || is_live {
         return 0.0;
+    }
+    if let Some((pos, saved_dur)) = local_progress
+        && pos.is_finite()
+        && pos > 5.0
+    {
+        let eff_dur = duration_secs
+            .map(|d| d as f64)
+            .filter(|d| *d > 0.0)
+            .or_else(|| (saved_dur.is_finite() && saved_dur > 0.0).then_some(saved_dur));
+        if let Some(d) = eff_dur {
+            if d >= 15.0 && pos < d * 0.95 {
+                return pos;
+            }
+        } else {
+            return pos;
+        }
     }
     if let (Some(pct), Some(d)) = (remote_watched_pct, duration_secs)
         && (2..=95).contains(&pct)
@@ -258,6 +277,48 @@ fn resume_position(
         return (d as f64) * (pct as f64 / 100.0);
     }
     0.0
+}
+
+fn is_terminal_unavailable_error(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    lower.contains("this video is unavailable")
+        || lower.contains("private video")
+        || lower.contains("video removed")
+        || lower.contains("members-only")
+}
+
+fn is_media_decode_error(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("media_err_decode")
+        || lower.contains("media_err_src_not_supported")
+        || lower.contains("pipeline_error_decode")
+        || lower.contains("bufferappenderror")
+        || lower.contains("bufferaddcodecerror")
+        || lower.contains("fragparsingerror")
+        || lower.contains("decode")
+}
+
+fn stream_has_h264_option(stream: &StreamInfo, skip_hls: bool) -> bool {
+    if !skip_hls && stream.hls_url.is_some() {
+        return true;
+    }
+    stream.video.iter().chain(stream.muxed.iter()).any(|f| {
+        if f.url.is_empty() {
+            return false;
+        }
+        let c = f.codecs.to_ascii_lowercase();
+        c.contains("avc1") || c.contains("avc3") || c.is_empty()
+    })
+}
+
+fn stream_has_direct_formats(stream: &StreamInfo, audio_only: bool) -> bool {
+    if audio_only {
+        stream.audio.iter().any(|f| !f.url.is_empty())
+            || stream.muxed.iter().any(|f| !f.url.is_empty())
+    } else {
+        stream.video.iter().any(|f| !f.url.is_empty())
+            || stream.muxed.iter().any(|f| !f.url.is_empty())
+    }
 }
 
 fn enrich_video_item(
@@ -485,6 +546,7 @@ fn format_fmt_res(f: &yt_core::StreamFormat) -> String {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn resolve_online_playback(
     proxy: &yt_proxy::StreamProxy,
     stream: &StreamInfo,
@@ -492,11 +554,17 @@ fn resolve_online_playback(
     audio: Option<&str>,
     audio_only: bool,
     st: &yt_store::Settings,
+    skip_hls: bool,
+    codec_override: Option<&str>,
 ) -> Option<OnlinePlaybackTarget> {
     let ua = stream.source.user_agent();
+    let effective_codec = codec_override.unwrap_or(&st.codec_pref);
     let mut prefs = settings_to_format_prefs(st);
     prefs.max_height = q;
     prefs.audio_lang = audio.map(str::to_string);
+    if let Some(c) = codec_override {
+        prefs.codec_pref = c.to_string();
+    }
 
     if audio_only {
         let (_, a_opt) = pick_formats(stream, &prefs);
@@ -520,14 +588,14 @@ fn resolve_online_playback(
                 codecs_label,
             });
         }
-        if let Some(hls) = &stream.hls_url {
+        if !skip_hls && let Some(hls) = &stream.hls_url {
             let audio_pick = hls_audio_choice(stream, audio, st.original_audio, &st.language);
             return Some(OnlinePlaybackTarget {
                 video_url: proxy.register_hls_with_options_and_manifest(
                     hls,
                     q,
                     audio_pick.as_deref(),
-                    &st.codec_pref,
+                    effective_codec,
                     true,
                     ua,
                     stream.hls_master_manifest.clone(),
@@ -536,19 +604,19 @@ fn resolve_online_playback(
                 is_hls: true,
                 mode_label: "Audio Only (HLS)",
                 resolution_label: "Audio Only".into(),
-                codecs_label: st.codec_pref.clone(),
+                codecs_label: effective_codec.to_string(),
             });
         }
     }
 
-    if let Some(hls) = &stream.hls_url {
+    if !skip_hls && let Some(hls) = &stream.hls_url {
         let audio_pick = hls_audio_choice(stream, audio, st.original_audio, &st.language);
         return Some(OnlinePlaybackTarget {
             video_url: proxy.register_hls_with_options_and_manifest(
                 hls,
                 q,
                 audio_pick.as_deref(),
-                &st.codec_pref,
+                effective_codec,
                 false,
                 ua,
                 stream.hls_master_manifest.clone(),
@@ -561,7 +629,7 @@ fn resolve_online_playback(
             } else {
                 "Auto".into()
             },
-            codecs_label: st.codec_pref.clone(),
+            codecs_label: effective_codec.to_string(),
         });
     }
 
@@ -695,6 +763,10 @@ async fn run_watchtime_loop(
                 {
                     let _ = yt.watchtime_ping(&mut sess, final_secs, false, true).await;
                 }
+                break;
+            }
+            WatchtimeEvent::Abort => {
+                session = None;
                 break;
             }
         }
@@ -1086,11 +1158,21 @@ fn build_playback_script(
         let resolveEval = null;
         const evalDone = new Promise((r) => {{ resolveEval = r; }});
         const playRetryTimers = [];
+        let cleanedUp = false;
         let netRetryTimer = 0;
         let netRetries = 0;
         let mediaRecoverStage = 0;
         let stableSince = 0;
         let suppressVolSync = false;
+        let stallTimer = 0;
+        let stallBaseTime = 0;
+        let stallSoftReloaded = false;
+        let softReloadPending = false;
+        let stallReloadMetaHandler = null;
+        let audioReloadMetaHandler = null;
+        let pausedAudioForVideoBuf = false;
+        let pausedVideoForAudioBuf = false;
+        let audioRetried = false;
 
         const clearPlayRetryTimers = () => {{
             while (playRetryTimers.length > 0) {{
@@ -1124,6 +1206,69 @@ fn build_playback_script(
             }}
         }};
 
+        const clearStallWatchdog = () => {{
+            if (stallTimer) {{
+                clearTimeout(stallTimer);
+                stallTimer = 0;
+            }}
+        }};
+
+        const armStallWatchdog = (allowPaused) => {{
+            if (cleanedUp || isHls || (!allowPaused && video.paused) || video.ended || window.__ytStageSwipeActive || window.__ytBarScrubbing) return;
+            if (stallTimer) return;
+            stallBaseTime = isFinite(video.currentTime) ? video.currentTime : 0;
+            stallTimer = setTimeout(() => {{
+                stallTimer = 0;
+                if (cleanedUp || isHls || (!softReloadPending && video.paused) || video.ended) return;
+                const curT = isFinite(video.currentTime) ? video.currentTime : 0;
+                if (Math.abs(curT - stallBaseTime) >= 0.25) return;
+                if (!stallSoftReloaded) {{
+                    stallSoftReloaded = true;
+                    softReloadPending = true;
+                    const targetT = curT;
+                    const curRate = (isFinite(video.playbackRate) && video.playbackRate > 0) ? video.playbackRate : initialSpeed;
+                    if (stallReloadMetaHandler) {{
+                        video.removeEventListener('loadedmetadata', stallReloadMetaHandler);
+                        stallReloadMetaHandler = null;
+                    }}
+                    const onReloadMeta = () => {{
+                        stallReloadMetaHandler = null;
+                        softReloadPending = false;
+                        if (cleanedUp) return;
+                        if (isFinite(targetT) && targetT > 0) {{
+                            try {{ video.currentTime = targetT; }} catch (_) {{}}
+                            syncAudioTime(targetT);
+                        }}
+                        video.playbackRate = curRate;
+                        if (video.dataset.ytUserPaused !== '1' && video.dataset.ytFocusPaused !== '1' && !video.ended) {{
+                            safePlay(video, 3);
+                            if (audioEl) safePlay(audioEl, 3);
+                        }}
+                        armStallWatchdog(false);
+                    }};
+                    stallReloadMetaHandler = onReloadMeta;
+                    video.addEventListener('loadedmetadata', onReloadMeta, {{ once: true }});
+                    try {{
+                        video.load();
+                    }} catch (_) {{
+                        softReloadPending = false;
+                        if (stallReloadMetaHandler) {{
+                            video.removeEventListener('loadedmetadata', stallReloadMetaHandler);
+                            stallReloadMetaHandler = null;
+                        }}
+                        setBuffering(false);
+                        dioxus.send({{ seq, type: 'error', message: 'Stream stalled', stalled: true }});
+                        return;
+                    }}
+                    armStallWatchdog(true);
+                }} else {{
+                    softReloadPending = false;
+                    setBuffering(false);
+                    dioxus.send({{ seq, type: 'error', message: 'Stream stalled', stalled: true }});
+                }}
+            }}, 10000);
+        }};
+
         const markPlayingProgress = () => {{
             if (!video.paused && !video.ended) {{
                 const now = Date.now();
@@ -1132,6 +1277,8 @@ fn build_playback_script(
                 }} else if (now - stableSince >= 20000) {{
                     netRetries = 0;
                     mediaRecoverStage = 0;
+                    stallSoftReloaded = false;
+                    audioRetried = false;
                     stableSince = now;
                 }}
             }} else {{
@@ -1215,11 +1362,15 @@ fn build_playback_script(
 
         const onTimeUpdate = () => {{
             const t = video.currentTime || 0;
+            if (stallTimer && Math.abs(t - stallBaseTime) >= 0.25) {{
+                clearStallWatchdog();
+            }}
             markPlayingProgress();
             if (window.__ytIsBuffering && !video.paused && video.readyState >= 3) {{
                 setBuffering(false);
             }}
             if (audioEl && !video.paused && !video.ended) {{
+                pausedAudioForVideoBuf = false;
                 syncAudioTime(t);
                 if (audioEl.paused && audioEl.readyState >= 2) {{
                     safePlay(audioEl, 3);
@@ -1258,6 +1409,9 @@ fn build_playback_script(
         }};
 
         const onPlay = () => {{
+            pausedVideoForAudioBuf = false;
+            pausedAudioForVideoBuf = false;
+            softReloadPending = false;
             delete video.dataset.ytUserPaused;
             delete video.dataset.ytFocusPaused;
             if (audioEl) {{
@@ -1269,7 +1423,13 @@ fn build_playback_script(
             sendState(true, false);
         }};
         const onPause = () => {{
+            if (pausedVideoForAudioBuf && video.dataset.ytUserPaused !== '1' && video.dataset.ytFocusPaused !== '1') {{
+                return;
+            }}
+            pausedVideoForAudioBuf = false;
+            pausedAudioForVideoBuf = false;
             stableSince = 0;
+            if (!softReloadPending) clearStallWatchdog();
             if (audioEl && window.__ytAndroidBg && !video.ended && video.dataset.ytUserPaused !== '1' && video.dataset.ytFocusPaused !== '1') {{
                 safePlay(video, 2);
                 return;
@@ -1285,6 +1445,7 @@ fn build_playback_script(
             sendState(true, (video.currentTime || 0) > 1.0);
         }};
         const onSeeking = () => {{
+            clearStallWatchdog();
             if (audioEl && isFinite(video.currentTime)) {{
                 try {{ audioEl.currentTime = video.currentTime; }} catch (_) {{}}
             }}
@@ -1295,6 +1456,10 @@ fn build_playback_script(
         const onSeeked = () => {{
             if (audioEl && isFinite(video.currentTime)) {{
                 syncAudioTime(video.currentTime);
+                if (pausedVideoForAudioBuf && audioEl.readyState >= 3 && video.dataset.ytUserPaused !== '1' && video.dataset.ytFocusPaused !== '1' && !video.ended) {{
+                    pausedVideoForAudioBuf = false;
+                    safePlay(video, 3);
+                }}
             }}
         }};
         const onRateChange = () => {{
@@ -1303,17 +1468,28 @@ fn build_playback_script(
             }}
         }};
         const onWaiting = () => {{
-            if (!window.__ytStageSwipeActive) setBuffering(true);
+            if (!window.__ytStageSwipeActive) {{
+                setBuffering(true);
+                armStallWatchdog(false);
+                if (audioEl && !audioEl.paused && !video.paused && !video.ended) {{
+                    pausedAudioForVideoBuf = true;
+                    try {{ audioEl.pause(); }} catch (_) {{}}
+                }}
+            }}
         }};
         const onStalled = () => {{
-            if (!window.__ytStageSwipeActive && video.readyState < 3 && !video.paused) {{
+            if (!window.__ytStageSwipeActive && video.readyState < 3 && !video.paused && !video.ended) {{
                 setBuffering(true);
+                armStallWatchdog(false);
             }}
         }};
         const onPlaying = () => {{
+            softReloadPending = false;
+            clearStallWatchdog();
             setBuffering(false);
             markPlayingProgress();
             if (audioEl) {{
+                pausedAudioForVideoBuf = false;
                 syncAudioTime(video.currentTime || 0);
                 if (audioEl.paused) safePlay(audioEl, 3);
             }}
@@ -1344,6 +1520,10 @@ fn build_playback_script(
             }}
         }};
         const onEnded = () => {{
+            softReloadPending = false;
+            pausedVideoForAudioBuf = false;
+            pausedAudioForVideoBuf = false;
+            clearStallWatchdog();
             stableSince = 0;
             setBuffering(false);
             if (audioEl) {{
@@ -1367,32 +1547,69 @@ fn build_playback_script(
             dioxus.send({{ seq, type: 'ended' }});
         }};
         const onError = () => {{
+            softReloadPending = false;
+            pausedVideoForAudioBuf = false;
+            pausedAudioForVideoBuf = false;
+            clearStallWatchdog();
             setBuffering(false);
             if (audioEl) {{
                 try {{ audioEl.pause(); }} catch (_) {{}}
             }}
-            const err = video.error ? (video.error.message || ('Playback error (' + video.error.code + ')')) : 'Playback failed';
-            dioxus.send({{ seq, type: 'error', message: err }});
+            const code = video.error ? video.error.code : 0;
+            const isMediaErr = code === 3 || code === 4;
+            const err = video.error ? (video.error.message || ('Playback error (' + code + ')')) : 'Playback failed';
+            dioxus.send({{ seq, type: 'error', message: err, mediaError: isMediaErr }});
         }};
         const onAddTrack = () => applyTracks(window.__ytWantCaption);
 
-        let audioRetried = false;
+        const reloadAudioAt = (t) => {{
+            if (!audioEl) return;
+            if (audioReloadMetaHandler) {{
+                audioEl.removeEventListener('loadedmetadata', audioReloadMetaHandler);
+                audioReloadMetaHandler = null;
+            }}
+            const onAudioMeta = () => {{
+                audioReloadMetaHandler = null;
+                if (cleanedUp || !audioEl) return;
+                if (isFinite(t) && t > 0) {{
+                    try {{ audioEl.currentTime = t; }} catch (_) {{}}
+                }}
+                audioEl.playbackRate = (isFinite(video.playbackRate) && video.playbackRate > 0) ? video.playbackRate : initialSpeed;
+                if ((!video.paused || pausedVideoForAudioBuf) && !video.ended && video.dataset.ytUserPaused !== '1' && video.dataset.ytFocusPaused !== '1') {{
+                    safePlay(audioEl, 3);
+                }}
+            }};
+            audioReloadMetaHandler = onAudioMeta;
+            audioEl.addEventListener('loadedmetadata', onAudioMeta, {{ once: true }});
+            audioEl.load();
+        }};
         const onAudioWaiting = () => {{
-            if (!video.paused && !video.ended) setBuffering(true);
+            if (!video.paused && !video.ended && !window.__ytStageSwipeActive) {{
+                setBuffering(true);
+                pausedVideoForAudioBuf = true;
+                try {{ video.pause(); }} catch (_) {{}}
+            }}
         }};
         const onAudioPlaying = () => {{
+            if (pausedVideoForAudioBuf) {{
+                pausedVideoForAudioBuf = false;
+                if (video.dataset.ytUserPaused !== '1' && video.dataset.ytFocusPaused !== '1' && !video.ended) {{
+                    syncAudioTime(video.currentTime || 0);
+                    safePlay(video, 3);
+                }} else if (audioEl) {{
+                    try {{ audioEl.pause(); }} catch (_) {{}}
+                }}
+            }}
             if (!video.paused && video.readyState >= 3) setBuffering(false);
         }};
         const onAudioStalled = () => {{
-            if (audioEl && audioEl.readyState < 3 && !video.paused && !video.ended) {{
+            if (audioEl && audioEl.readyState < 3 && (!video.paused || pausedVideoForAudioBuf) && !video.ended) {{
                 setBuffering(true);
                 if (!audioRetried) {{
                     audioRetried = true;
                     const t = video.currentTime || 0;
                     try {{
-                        audioEl.load();
-                        if (isFinite(t) && t > 0) audioEl.currentTime = t;
-                        safePlay(audioEl, 3);
+                        reloadAudioAt(t);
                     }} catch (_) {{}}
                 }}
             }}
@@ -1403,16 +1620,18 @@ fn build_playback_script(
                 audioRetried = true;
                 const t = video.currentTime || 0;
                 try {{
-                    audioEl.load();
-                    if (isFinite(t) && t > 0) audioEl.currentTime = t;
-                    if (!video.paused && !video.ended) safePlay(audioEl, 3);
+                    reloadAudioAt(t);
                     return;
                 }} catch (_) {{}}
             }}
+            pausedVideoForAudioBuf = false;
+            pausedAudioForVideoBuf = false;
             setBuffering(false);
             try {{ video.pause(); }} catch (_) {{}}
-            const err = audioEl.error ? (audioEl.error.message || ('Audio playback error (' + audioEl.error.code + ')')) : 'Audio playback failed';
-            dioxus.send({{ seq, type: 'error', message: err }});
+            const code = audioEl.error ? audioEl.error.code : 0;
+            const isMediaErr = code === 3 || code === 4;
+            const err = audioEl.error ? (audioEl.error.message || ('Audio playback error (' + code + ')')) : 'Audio playback failed';
+            dioxus.send({{ seq, type: 'error', message: err, mediaError: isMediaErr }});
         }};
         if (audioEl) {{
             audioEl.addEventListener('waiting', onAudioWaiting);
@@ -1441,10 +1660,19 @@ fn build_playback_script(
         }}
 
         window.__ytCleanup = () => {{
+            cleanedUp = true;
+            softReloadPending = false;
+            pausedVideoForAudioBuf = false;
+            pausedAudioForVideoBuf = false;
+            clearStallWatchdog();
             clearPlayRetryTimers();
             if (netRetryTimer) {{
                 clearTimeout(netRetryTimer);
                 netRetryTimer = 0;
+            }}
+            if (stallReloadMetaHandler) {{
+                video.removeEventListener('loadedmetadata', stallReloadMetaHandler);
+                stallReloadMetaHandler = null;
             }}
             if (window.__ytSafePlay === safePlay) window.__ytSafePlay = null;
             if (window.__ytApplyVol === applyEffectiveVol) window.__ytApplyVol = null;
@@ -1476,6 +1704,10 @@ fn build_playback_script(
                 window.__ytHls = null;
             }}
             if (window.__ytAudio) {{
+                if (audioReloadMetaHandler) {{
+                    window.__ytAudio.removeEventListener('loadedmetadata', audioReloadMetaHandler);
+                    audioReloadMetaHandler = null;
+                }}
                 window.__ytAudio.removeEventListener('waiting', onAudioWaiting);
                 window.__ytAudio.removeEventListener('playing', onAudioPlaying);
                 window.__ytAudio.removeEventListener('stalled', onAudioStalled);
@@ -1492,21 +1724,44 @@ fn build_playback_script(
             }}
         }};
 
-        const ensureHls = () => new Promise((resolve, reject) => {{
+        const ensureHls = () => new Promise((resolve) => {{
             if (window.Hls) return resolve(window.Hls);
-            let s = document.querySelector('script[data-yt-hls="1"]') || Array.from(document.scripts).find((el) => el.src === hlsScriptUrl);
+            let s = document.querySelector('script[data-yt-hls="1"]')
+                || Array.from(document.scripts).find((el) => el.src === hlsScriptUrl);
+            if (s && (s.dataset.ytHlsState === 'error' || (s.dataset.ytHlsState === 'loaded' && !window.Hls))) {{
+                try {{ s.remove(); }} catch (_) {{}}
+                s = null;
+            }}
             if (!s) {{
                 s = document.createElement('script');
                 s.src = hlsScriptUrl;
                 s.dataset.ytHls = '1';
+                s.onload = () => {{ s.dataset.ytHlsState = 'loaded'; }};
+                s.onerror = () => {{ s.dataset.ytHlsState = 'error'; }};
                 document.head.appendChild(s);
             }}
             if (window.Hls) return resolve(window.Hls);
-            s.addEventListener('load', () => resolve(window.Hls), {{ once: true }});
-            s.addEventListener('error', () => {{
+            let settled = false;
+            let tid = 0;
+            const finish = (ctor) => {{
+                if (settled) return;
+                settled = true;
+                if (tid) {{
+                    clearTimeout(tid);
+                    tid = 0;
+                }}
+                s.removeEventListener('load', onLoad);
+                s.removeEventListener('error', onErr);
+                resolve(ctor || null);
+            }};
+            const onLoad = () => finish(window.Hls || null);
+            const onErr = () => {{
                 try {{ s.remove(); }} catch (_) {{}}
-                reject(new Error('Failed to load playback engine'));
-            }}, {{ once: true }});
+                finish(null);
+            }};
+            s.addEventListener('load', onLoad, {{ once: true }});
+            s.addEventListener('error', onErr, {{ once: true }});
+            tid = setTimeout(() => finish(window.Hls || null), 8000);
         }});
 
         try {{
@@ -1514,86 +1769,102 @@ fn build_playback_script(
             video.muted = !!initialMuted;
             if (isHls) {{
                 const HlsCtor = await ensureHls();
-                if (HlsCtor && HlsCtor.isSupported()) {{
-                    const hls = new HlsCtor({{
-                        enableWorker: true,
-                        startPosition: resumeAt > 0 ? resumeAt : -1,
-                        backBufferLength: 30,
-                        maxBufferLength: 30,
-                        maxMaxBufferLength: 60,
-                        maxBufferSize: 30 * 1000 * 1000,
-                        manifestLoadingTimeOut: 20000,
-                        manifestLoadingMaxRetry: 4,
-                        manifestLoadingRetryDelay: 1000,
-                        levelLoadingTimeOut: 20000,
-                        levelLoadingMaxRetry: 5,
-                        fragLoadingTimeOut: 30000,
-                        fragLoadingMaxRetry: 6,
-                        fragLoadingRetryDelay: 1000,
-                    }});
-                    window.__ytHls = hls;
-                    let pausedResumeDone = false;
-                    const applyPausedResume = () => {{
-                        if (pausedResumeDone || !wasPaused || resumeAt <= 0) return;
-                        if (isFinite(video.duration) && video.duration > 0) {{
-                            pausedResumeDone = true;
-                            video.currentTime = Math.min(video.duration, resumeAt);
-                        }}
-                    }};
-                    hls.on(HlsCtor.Events.LEVEL_LOADED, applyPausedResume);
-                    video.addEventListener('canplay', applyPausedResume);
-                    const prevMetaCleanup = window.__ytMetaCleanup;
-                    window.__ytMetaCleanup = () => {{
-                        video.removeEventListener('canplay', applyPausedResume);
-                        if (prevMetaCleanup) prevMetaCleanup();
-                    }};
-                    hls.on(HlsCtor.Events.MANIFEST_PARSED, () => {{
-                        video.playbackRate = initialSpeed;
-                        applyTracks(window.__ytWantCaption);
-                        if (wasPaused) {{
-                            applyPausedResume();
-                        }} else {{
-                            safePlay(video, 3);
-                        }}
-                    }});
-                    hls.on(HlsCtor.Events.ERROR, (_, data) => {{
-                        if (!data || !data.fatal) return;
-                        if (data.type === HlsCtor.ErrorTypes.NETWORK_ERROR) {{
-                            const code = data.response && data.response.code;
-                            if (code === 403 || code === 410 || code === 404) {{
-                                dioxus.send({{ seq, type: 'error', expired: true, message: data.details || 'Stream expired' }});
-                            }} else if (netRetries < 3) {{
-                                const delay = [1500, 3000, 5000][netRetries++];
-                                if (netRetryTimer) clearTimeout(netRetryTimer);
-                                netRetryTimer = setTimeout(() => {{
-                                    netRetryTimer = 0;
-                                    if (window.__ytHls === hls) {{
-                                        try {{ hls.startLoad(); }} catch (_) {{}}
-                                    }}
-                                }}, delay);
-                            }} else {{
-                                dioxus.send({{ seq, type: 'error', message: data.details || 'Playback error' }});
-                            }}
-                        }} else if (data.type === HlsCtor.ErrorTypes.MEDIA_ERROR) {{
-                            if (mediaRecoverStage === 0) {{
-                                mediaRecoverStage = 1;
-                                hls.recoverMediaError();
-                            }} else if (mediaRecoverStage === 1) {{
-                                mediaRecoverStage = 2;
-                                hls.swapAudioCodec();
-                                hls.recoverMediaError();
-                            }} else {{
-                                dioxus.send({{ seq, type: 'error', message: data.details || 'Playback error' }});
-                            }}
+                if (cleanedUp) return;
+                if (!HlsCtor || !HlsCtor.isSupported()) {{
+                    dioxus.send({{ seq, type: 'error', message: 'HLS engine unavailable', hlsUnavailable: true }});
+                    return;
+                }}
+                const hls = new HlsCtor({{
+                    enableWorker: true,
+                    startPosition: resumeAt > 0 ? resumeAt : -1,
+                    backBufferLength: 30,
+                    maxBufferLength: 30,
+                    maxMaxBufferLength: 60,
+                    maxBufferSize: 30 * 1000 * 1000,
+                    manifestLoadingTimeOut: 12000,
+                    manifestLoadingMaxRetry: 2,
+                    manifestLoadingRetryDelay: 1000,
+                    levelLoadingTimeOut: 12000,
+                    levelLoadingMaxRetry: 3,
+                    fragLoadingTimeOut: 18000,
+                    fragLoadingMaxRetry: 3,
+                    fragLoadingRetryDelay: 1000,
+                }});
+                window.__ytHls = hls;
+                let manifestParsed = false;
+                let pausedResumeDone = false;
+                const applyPausedResume = () => {{
+                    if (pausedResumeDone || !wasPaused || resumeAt <= 0) return;
+                    if (isFinite(video.duration) && video.duration > 0) {{
+                        pausedResumeDone = true;
+                        video.currentTime = Math.min(video.duration, resumeAt);
+                    }}
+                }};
+                hls.on(HlsCtor.Events.LEVEL_LOADED, applyPausedResume);
+                video.addEventListener('canplay', applyPausedResume);
+                const prevMetaCleanup = window.__ytMetaCleanup;
+                window.__ytMetaCleanup = () => {{
+                    video.removeEventListener('canplay', applyPausedResume);
+                    if (prevMetaCleanup) prevMetaCleanup();
+                }};
+                hls.on(HlsCtor.Events.MANIFEST_PARSED, () => {{
+                    manifestParsed = true;
+                    video.playbackRate = initialSpeed;
+                    applyTracks(window.__ytWantCaption);
+                    if (wasPaused) {{
+                        applyPausedResume();
+                    }} else {{
+                        safePlay(video, 3);
+                    }}
+                }});
+                hls.on(HlsCtor.Events.ERROR, (_, data) => {{
+                    if (!data || !data.fatal) return;
+                    if (data.type === HlsCtor.ErrorTypes.NETWORK_ERROR) {{
+                        const code = data.response && data.response.code;
+                        if (code === 403 || code === 410 || code === 404) {{
+                            dioxus.send({{ seq, type: 'error', expired: true, message: data.details || 'Stream expired' }});
+                        }} else if (netRetries < 2) {{
+                            const delay = [1200, 2500][netRetries++];
+                            const needManifestReload = !manifestParsed
+                                || data.details === 'manifestLoadError'
+                                || data.details === 'manifestLoadTimeOut'
+                                || !hls.levels
+                                || hls.levels.length === 0;
+                            if (netRetryTimer) clearTimeout(netRetryTimer);
+                            netRetryTimer = setTimeout(() => {{
+                                netRetryTimer = 0;
+                                if (window.__ytHls === hls && !cleanedUp) {{
+                                    try {{
+                                        if (needManifestReload) {{
+                                            hls.loadSource(srcUrl);
+                                        }} else {{
+                                            hls.startLoad();
+                                        }}
+                                    }} catch (_) {{}}
+                                }}
+                            }}, delay);
                         }} else {{
                             dioxus.send({{ seq, type: 'error', message: data.details || 'Playback error' }});
                         }}
-                    }});
-                    hls.loadSource(srcUrl);
-                    hls.attachMedia(video);
-                    await evalDone;
-                    return;
-                }}
+                    }} else if (data.type === HlsCtor.ErrorTypes.MEDIA_ERROR) {{
+                        if (mediaRecoverStage === 0) {{
+                            mediaRecoverStage = 1;
+                            hls.recoverMediaError();
+                        }} else if (mediaRecoverStage === 1) {{
+                            mediaRecoverStage = 2;
+                            hls.swapAudioCodec();
+                            hls.recoverMediaError();
+                        }} else {{
+                            dioxus.send({{ seq, type: 'error', mediaError: true, message: data.details || 'Playback error' }});
+                        }}
+                    }} else {{
+                        dioxus.send({{ seq, type: 'error', message: data.details || 'Playback error' }});
+                    }}
+                }});
+                hls.loadSource(srcUrl);
+                hls.attachMedia(video);
+                await evalDone;
+                return;
             }}
             video.src = srcUrl;
             const onMeta = () => {{
@@ -1969,6 +2240,10 @@ fn handle_shortcut_event(
             show_osd(osd_seq, osd_text, format!("{next_spd}x"));
         }
         "next" => {
+            if matches!(nav.current(), Route::Shorts { .. }) {
+                player.request_shorts_step(1);
+                return;
+            }
             let s = *upnext_seq.peek() + 1;
             upnext_seq.set(s);
             upnext_countdown.set(None);
@@ -1979,6 +2254,7 @@ fn handle_shortcut_event(
             {
                 if was_mini {
                     player.force_mini.set(true);
+                    player.keep_mini_once.set(true);
                 }
                 let next_pl = player
                     .active
@@ -1993,6 +2269,10 @@ fn handle_shortcut_event(
             }
         }
         "prev" => {
+            if matches!(nav.current(), Route::Shorts { .. }) {
+                player.request_shorts_step(-1);
+                return;
+            }
             let s = *upnext_seq.peek() + 1;
             upnext_seq.set(s);
             upnext_countdown.set(None);
@@ -2002,6 +2282,7 @@ fn handle_shortcut_event(
             {
                 if was_mini {
                     player.force_mini.set(true);
+                    player.keep_mini_once.set(true);
                 }
                 let prev_pl = player
                     .active
@@ -2101,6 +2382,10 @@ pub fn PersistentPlayer() -> Element {
     let mut last_engine_loaded = use_signal(|| (0u64, 0u64, 0u64));
     let mut failed_sources = use_signal(Vec::<yt_core::StreamSource>::new);
     let mut same_source_refreshed = use_signal(|| false);
+    let mut force_skip_hls = use_signal(|| false);
+    let mut fallback_codec_override = use_signal(|| None::<String>);
+    let mut pending_net_refresh = use_signal(|| false);
+    let mut track_switch_gen = use_signal(|| 0u64);
     let mut playing_since = use_signal(|| None::<Instant>);
     let mut last_net_reload_at = use_signal(|| None::<Instant>);
     #[cfg(target_os = "android")]
@@ -2112,6 +2397,7 @@ pub fn PersistentPlayer() -> Element {
     let mut prev_tick = use_signal(|| 0u64);
     let mut engine_seq = use_signal(|| 0u64);
     let mut wt_tx = use_signal(|| None::<mpsc::UnboundedSender<WatchtimeEvent>>);
+    let mut wt_auth_ver = use_signal(|| *auth.version.peek());
 
     let seek_el = use_signal(|| None::<Rc<MountedData>>);
     let seek_rect = use_signal(|| (0.0_f64, 0.0_f64));
@@ -3073,34 +3359,42 @@ pub fn PersistentPlayer() -> Element {
         "#;
 
         let mut net_rx = ctx_hook.network_gen.subscribe();
+        let proxy_net = ctx_hook.proxy.clone();
         spawn(async move {
             while net_rx.changed().await.is_ok() {
-                let is_online_active = player
+                let online_state = player
                     .active
                     .peek()
                     .as_ref()
-                    .is_some_and(|a| a.offline_playback.is_none() && !a.loading);
-                let has_err = playback_error.peek().is_some()
-                    || player
-                        .active
+                    .filter(|a| a.offline_playback.is_none())
+                    .map(|a| (!a.loading, a.error.is_some()));
+                let Some((is_ready, active_has_err)) = online_state else {
+                    continue;
+                };
+                proxy_net.clear_remote_entries();
+                if !is_ready {
+                    continue;
+                }
+                let has_err = playback_error.peek().is_some() || active_has_err;
+                let is_buf = *buffering.peek();
+                if (has_err || is_buf) && !*fallback_in_flight.peek() {
+                    if last_net_reload_at
                         .peek()
-                        .as_ref()
-                        .is_some_and(|a| a.error.is_some());
-                if !is_online_active || !has_err || *fallback_in_flight.peek() {
-                    continue;
+                        .is_some_and(|t| t.elapsed() < Duration::from_secs(4))
+                    {
+                        pending_net_refresh.set(true);
+                        continue;
+                    }
+                    pending_net_refresh.set(false);
+                    last_net_reload_at.set(Some(Instant::now()));
+                    let resume_t = *player.current_time.peek();
+                    if resume_t > 1.0 {
+                        player.initial_seek.set(Some(resume_t));
+                    }
+                    player.reload_current();
+                } else {
+                    pending_net_refresh.set(true);
                 }
-                if last_net_reload_at
-                    .peek()
-                    .is_some_and(|t| t.elapsed() < Duration::from_secs(4))
-                {
-                    continue;
-                }
-                last_net_reload_at.set(Some(Instant::now()));
-                let resume_t = *player.current_time.peek();
-                if resume_t > 1.0 {
-                    player.initial_seek.set(Some(resume_t));
-                }
-                player.reload_current();
             }
         });
 
@@ -3353,50 +3647,60 @@ pub fn PersistentPlayer() -> Element {
                         }
                     }
                     "next" => {
-                        let next_up = *upnext_seq.peek() + 1;
-                        upnext_seq.set(next_up);
-                        upnext_countdown.set(None);
-                        let was_mini = *player.force_mini.peek();
-                        let hide_shorts = nav.settings.peek().hide_shorts;
-                        if let Some(next) = player.advance_next(true, hide_shorts)
-                            && matches!(nav.current(), Route::Watch { .. })
-                        {
-                            if was_mini {
-                                player.force_mini.set(true);
+                        if matches!(nav.current(), Route::Shorts { .. }) {
+                            player.request_shorts_step(1);
+                        } else {
+                            let next_up = *upnext_seq.peek() + 1;
+                            upnext_seq.set(next_up);
+                            upnext_countdown.set(None);
+                            let was_mini = *player.force_mini.peek();
+                            let hide_shorts = nav.settings.peek().hide_shorts;
+                            if let Some(next) = player.advance_next(true, hide_shorts)
+                                && matches!(nav.current(), Route::Watch { .. })
+                            {
+                                if was_mini {
+                                    player.force_mini.set(true);
+                                    player.keep_mini_once.set(true);
+                                }
+                                let next_pl = player
+                                    .active
+                                    .peek()
+                                    .as_ref()
+                                    .and_then(|a| a.playlist_id.clone());
+                                nav.navigate(Route::Watch {
+                                    video_id: next.id,
+                                    playlist_id: next_pl,
+                                    start_secs: None,
+                                });
                             }
-                            let next_pl = player
-                                .active
-                                .peek()
-                                .as_ref()
-                                .and_then(|a| a.playlist_id.clone());
-                            nav.navigate(Route::Watch {
-                                video_id: next.id,
-                                playlist_id: next_pl,
-                                start_secs: None,
-                            });
                         }
                     }
                     "prev" => {
-                        let next_up = *upnext_seq.peek() + 1;
-                        upnext_seq.set(next_up);
-                        upnext_countdown.set(None);
-                        let was_mini = *player.force_mini.peek();
-                        if let Some(prev) = player.step_prev()
-                            && matches!(nav.current(), Route::Watch { .. })
-                        {
-                            if was_mini {
-                                player.force_mini.set(true);
+                        if matches!(nav.current(), Route::Shorts { .. }) {
+                            player.request_shorts_step(-1);
+                        } else {
+                            let next_up = *upnext_seq.peek() + 1;
+                            upnext_seq.set(next_up);
+                            upnext_countdown.set(None);
+                            let was_mini = *player.force_mini.peek();
+                            if let Some(prev) = player.step_prev()
+                                && matches!(nav.current(), Route::Watch { .. })
+                            {
+                                if was_mini {
+                                    player.force_mini.set(true);
+                                    player.keep_mini_once.set(true);
+                                }
+                                let prev_pl = player
+                                    .active
+                                    .peek()
+                                    .as_ref()
+                                    .and_then(|a| a.playlist_id.clone());
+                                nav.navigate(Route::Watch {
+                                    video_id: prev.id,
+                                    playlist_id: prev_pl,
+                                    start_secs: None,
+                                });
                             }
-                            let prev_pl = player
-                                .active
-                                .peek()
-                                .as_ref()
-                                .and_then(|a| a.playlist_id.clone());
-                            nav.navigate(Route::Watch {
-                                video_id: prev.id,
-                                playlist_id: prev_pl,
-                                start_secs: None,
-                            });
                         }
                     }
                     "stop" => {
@@ -3409,6 +3713,16 @@ pub fn PersistentPlayer() -> Element {
                 }
             }
         });
+    });
+
+    use_effect(move || {
+        let cur_ver = (auth.version)();
+        if *wt_auth_ver.peek() != cur_ver {
+            wt_auth_ver.set(cur_ver);
+            if let Some(prev_tx) = wt_tx.write().take() {
+                let _ = prev_tx.send(WatchtimeEvent::Abort);
+            }
+        }
     });
 
     // 1. Progressive Parallel Media Loader
@@ -3466,6 +3780,9 @@ pub fn PersistentPlayer() -> Element {
             cursor_hidden.set(false);
             failed_sources.set(Vec::new());
             same_source_refreshed.set(false);
+            force_skip_hls.set(false);
+            fallback_codec_override.set(None);
+            pending_net_refresh.set(false);
             playing_since.set(None);
             fallback_in_flight.set(false);
             fallback_gen.set(0);
@@ -3509,6 +3826,9 @@ pub fn PersistentPlayer() -> Element {
             cursor_hidden.set(false);
             failed_sources.set(Vec::new());
             same_source_refreshed.set(false);
+            force_skip_hls.set(false);
+            fallback_codec_override.set(None);
+            pending_net_refresh.set(false);
             playing_since.set(None);
             fallback_in_flight.set(false);
             fallback_gen.set(0);
@@ -3516,8 +3836,13 @@ pub fn PersistentPlayer() -> Element {
             last_engine_loaded.set((0, 0, 0));
         }
         if is_reload {
+            reset_js_player();
+            ctx_loader.proxy.clear_remote_entries();
             failed_sources.set(Vec::new());
             same_source_refreshed.set(false);
+            force_skip_hls.set(false);
+            fallback_codec_override.set(None);
+            pending_net_refresh.set(false);
             playing_since.set(None);
             fallback_in_flight.set(false);
             fallback_gen.set(0);
@@ -3560,6 +3885,7 @@ pub fn PersistentPlayer() -> Element {
                 media.video.is_short,
                 media.video.is_live,
                 st.resume_playback,
+                ctx_loader.store.get_playback_progress(&media.video.id),
                 media.video.watched_percent,
                 media.video.duration_secs,
             );
@@ -3592,7 +3918,11 @@ pub fn PersistentPlayer() -> Element {
         let vid = media.video.id.clone();
         let pl = media.playlist_id.clone();
         if is_reload && tick > 0 {
-            ctx_loader.reset_network_state(None);
+            #[cfg(target_os = "android")]
+            let sys_proxy = Some(crate::android::default_system_proxy());
+            #[cfg(not(target_os = "android"))]
+            let sys_proxy = None;
+            ctx_loader.reset_network_state(sys_proxy);
         }
 
         // Task A: Stream resolution (starts playback immediately on completion)
@@ -3718,9 +4048,17 @@ pub fn PersistentPlayer() -> Element {
                             heatmap_path.set(hm_opt);
                         }
 
+                        let cur_auth_ver = *auth.version.peek();
+                        if *wt_auth_ver.peek() != cur_auth_ver {
+                            if let Some(prev_tx) = wt_tx.write().take() {
+                                let _ = prev_tx.send(WatchtimeEvent::Abort);
+                            }
+                            wt_auth_ver.set(cur_auth_ver);
+                        }
                         if wt_tx.peek().is_none() && yt.has_web_auth() {
                             let (tx, rx) = mpsc::unbounded_channel();
                             *wt_tx.write() = Some(tx);
+                            wt_auth_ver.set(cur_auth_ver);
                             let wt_yt = yt.clone();
                             let wt_store = store.clone();
                             let wt_vid = vid_s.clone();
@@ -3740,108 +4078,110 @@ pub fn PersistentPlayer() -> Element {
             });
         }
 
-        // Task B: Watch next / chapters / heatmap / metadata
-        {
-            let yt = ctx_loader.yt.clone();
-            let store = ctx_loader.store.clone();
-            let vid_w = vid.clone();
-            let pl_w = pl.clone();
-            let mut auth = auth;
-            spawn(async move {
-                let watch_res = yt.watch_next(&vid_w, pl_w.as_deref()).await;
-                if yt.take_auth_dirty() {
-                    auth.refresh_from_client(&yt, &store);
-                }
-                if *player.load_epoch.peek() != epoch || *player.reload_tick.peek() != tick {
-                    return;
-                }
-                if let Ok(w) = watch_res {
-                    let (enriched_opt, hm) = {
-                        let mut guard = player.active.write();
-                        if let Some(a) = guard.as_mut() {
-                            let enriched = enrich_video_item(
-                                &a.video,
-                                &vid_w,
-                                Some(&w),
-                                a.stream.as_ref(),
-                            );
-                            let hm_dur = a
-                                .stream
-                                .as_ref()
-                                .map(|s| s.length_secs as f64)
-                                .filter(|d| *d > 0.0)
-                                .unwrap_or_else(|| enriched.duration_secs.unwrap_or(0) as f64);
-                            let hm = build_heatmap_path(&w.heatmap, hm_dur);
-                            a.video = enriched.clone();
-                            a.watch = Some(w);
-                            (Some(enriched), hm)
-                        } else {
-                            (None, None)
+        if is_valid_video_id(&vid) {
+            // Task B: Watch next / chapters / heatmap / metadata
+            {
+                let yt = ctx_loader.yt.clone();
+                let store = ctx_loader.store.clone();
+                let vid_w = vid.clone();
+                let pl_w = pl.clone();
+                let mut auth = auth;
+                spawn(async move {
+                    let watch_res = yt.watch_next(&vid_w, pl_w.as_deref()).await;
+                    if yt.take_auth_dirty() {
+                        auth.refresh_from_client(&yt, &store);
+                    }
+                    if *player.load_epoch.peek() != epoch || *player.reload_tick.peek() != tick {
+                        return;
+                    }
+                    if let Ok(w) = watch_res {
+                        let (enriched_opt, hm) = {
+                            let mut guard = player.active.write();
+                            if let Some(a) = guard.as_mut() {
+                                let enriched = enrich_video_item(
+                                    &a.video,
+                                    &vid_w,
+                                    Some(&w),
+                                    a.stream.as_ref(),
+                                );
+                                let hm_dur = a
+                                    .stream
+                                    .as_ref()
+                                    .map(|s| s.length_secs as f64)
+                                    .filter(|d| *d > 0.0)
+                                    .unwrap_or_else(|| enriched.duration_secs.unwrap_or(0) as f64);
+                                let hm = build_heatmap_path(&w.heatmap, hm_dur);
+                                a.video = enriched.clone();
+                                a.watch = Some(w);
+                                (Some(enriched), hm)
+                            } else {
+                                (None, None)
+                            }
+                        };
+                        heatmap_path.set(hm);
+                        if let Some(enriched) = enriched_opt {
+                            let mut q_guard = player.queue.write();
+                            if let Some(slot) = q_guard.iter_mut().find(|x| x.id == vid_w) {
+                                *slot = enriched;
+                            }
                         }
-                    };
-                    heatmap_path.set(hm);
-                    if let Some(enriched) = enriched_opt {
-                        let mut q_guard = player.queue.write();
-                        if let Some(slot) = q_guard.iter_mut().find(|x| x.id == vid_w) {
-                            *slot = enriched;
+                    }
+                });
+            }
+
+            // Task C: SponsorBlock
+            if st.sponsorblock {
+                sb_fetched_key.set(Some((epoch, st.sponsorblock_server.clone())));
+                let services = ctx_loader.services.clone();
+                let vid_sb = vid.clone();
+                let st_sb = st.clone();
+                let active_cats: Vec<String> = st
+                    .sb_actions
+                    .iter()
+                    .filter(|(_, act)| act.as_str() != "off")
+                    .map(|(cat, _)| cat.clone())
+                    .collect();
+                spawn(async move {
+                    let segs = services
+                        .sponsor_segments(&vid_sb, &st_sb.sponsorblock_server, &active_cats)
+                        .await
+                        .unwrap_or_default();
+                    if *player.load_epoch.peek() != epoch || *player.reload_tick.peek() != tick {
+                        return;
+                    }
+                    if !segs.is_empty() {
+                        if let Some(a) = player.active.write().as_mut() {
+                            a.segments = segs.clone();
+                        }
+                        let cur_loaded = *loaded_key.peek();
+                        if cur_loaded.0 == epoch && cur_loaded.1 == tick {
+                            let active_segs = filter_active_sb(&segs, &st_sb);
+                            let sb_json =
+                                serde_json::to_string(&active_segs).unwrap_or_else(|_| "[]".into());
+                            let _ = document::eval(&format!(
+                                "window.__ytUpdateSb && window.__ytUpdateSb({sb_json});"
+                            ));
                         }
                     }
-                }
-            });
-        }
+                });
+            }
 
-        // Task C: SponsorBlock
-        if st.sponsorblock {
-            sb_fetched_key.set(Some((epoch, st.sponsorblock_server.clone())));
-            let services = ctx_loader.services.clone();
-            let vid_sb = vid.clone();
-            let st_sb = st.clone();
-            let active_cats: Vec<String> = st
-                .sb_actions
-                .iter()
-                .filter(|(_, act)| act.as_str() != "off")
-                .map(|(cat, _)| cat.clone())
-                .collect();
-            spawn(async move {
-                let segs = services
-                    .sponsor_segments(&vid_sb, &st_sb.sponsorblock_server, &active_cats)
-                    .await
-                    .unwrap_or_default();
-                if *player.load_epoch.peek() != epoch || *player.reload_tick.peek() != tick {
-                    return;
-                }
-                if !segs.is_empty() {
-                    if let Some(a) = player.active.write().as_mut() {
-                        a.segments = segs.clone();
+            // Task D: Return YouTube Dislike
+            if st.ryd {
+                let services = ctx_loader.services.clone();
+                let vid_ryd = vid;
+                spawn(async move {
+                    let ryd_res = services.ryd_votes(&vid_ryd).await.ok();
+                    if *player.load_epoch.peek() != epoch || *player.reload_tick.peek() != tick {
+                        return;
                     }
-                    let cur_loaded = *loaded_key.peek();
-                    if cur_loaded.0 == epoch && cur_loaded.1 == tick {
-                        let active_segs = filter_active_sb(&segs, &st_sb);
-                        let sb_json =
-                            serde_json::to_string(&active_segs).unwrap_or_else(|_| "[]".into());
-                        let _ = document::eval(&format!(
-                            "window.__ytUpdateSb && window.__ytUpdateSb({sb_json});"
-                        ));
+                    if let Some(votes) = ryd_res
+                        && let Some(a) = player.active.write().as_mut()
+                    {
+                        a.ryd = Some(votes);
                     }
-                }
-            });
-        }
-
-        // Task D: Return YouTube Dislike
-        if st.ryd {
-            let services = ctx_loader.services.clone();
-            let vid_ryd = vid;
-            spawn(async move {
-                let ryd_res = services.ryd_votes(&vid_ryd).await.ok();
-                if *player.load_epoch.peek() != epoch || *player.reload_tick.peek() != tick {
-                    return;
-                }
-                if let Some(votes) = ryd_res
-                    && let Some(a) = player.active.write().as_mut()
-                {
-                    a.ryd = Some(votes);
-                }
-            });
+                });
+            }
         }
     });
 
@@ -3871,6 +4211,7 @@ pub fn PersistentPlayer() -> Element {
         ));
 
         if st.sponsorblock
+            && is_valid_video_id(&vid)
             && segs.is_empty()
             && sb_fetched_key.peek().as_ref() != Some(&(epoch, st.sponsorblock_server.clone()))
         {
@@ -3973,6 +4314,8 @@ pub fn PersistentPlayer() -> Element {
                 let Some(ref stream) = media.stream else {
                     return;
                 };
+                let skip_hls = *force_skip_hls.peek();
+                let codec_ovr = fallback_codec_override.peek().clone();
                 let Some(target) = resolve_online_playback(
                     &ctx_engine.proxy,
                     stream,
@@ -3980,6 +4323,8 @@ pub fn PersistentPlayer() -> Element {
                     audio.as_deref(),
                     audio_only,
                     &st,
+                    skip_hls,
+                    codec_ovr.as_deref(),
                 ) else {
                     playback_error.set(Some("No compatible playback stream available".into()));
                     return;
@@ -3994,6 +4339,7 @@ pub fn PersistentPlayer() -> Element {
                         media.video.is_short,
                         media.video.is_live || stream.is_live,
                         st.resume_playback,
+                        ctx_engine.store.get_playback_progress(&vid),
                         media.video.watched_percent,
                         dur_secs,
                     )
@@ -4067,6 +4413,8 @@ pub fn PersistentPlayer() -> Element {
         let rt = ctx_engine.rt.clone();
         let sb_server = st.sponsorblock_server.clone();
         let is_online = media.offline_playback.is_none();
+        let is_short_media = media.video.is_short || matches!(nav.current(), Route::Shorts { .. });
+        let is_live_media = media.video.is_live || media.stream.as_ref().is_some_and(|s| s.is_live);
         let mut auth = auth;
 
         spawn(async move {
@@ -4101,6 +4449,11 @@ pub fn PersistentPlayer() -> Element {
                             .unwrap_or(false);
                         let sb_muted = val
                             .get("sb_muted")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false);
+                        let save_flag = val.get("save").and_then(|v| v.as_bool()).unwrap_or(false);
+                        let explicit_save = val
+                            .get("explicit_save")
                             .and_then(|v| v.as_bool())
                             .unwrap_or(false);
 
@@ -4147,7 +4500,18 @@ pub fn PersistentPlayer() -> Element {
                                 player.muted.set(is_muted_dom);
                             }
                         }
-                        let hist_on = nav.settings.peek().history_enabled;
+                        let (hist_on, resume_on) = {
+                            let s = nav.settings.peek();
+                            (s.history_enabled, s.resume_playback)
+                        };
+                        if resume_on && (save_flag || explicit_save) && !is_short_media && !is_live_media {
+                            let eff_dur = if dur > 0.0 { dur } else { *player.duration.peek() };
+                            if eff_dur > 0.0 && t >= eff_dur * 0.95 {
+                                store.clear_playback_progress(&vid);
+                            } else if t > 1.0 || explicit_save {
+                                store.save_playback_progress(&vid, t, eff_dur);
+                            }
+                        }
                         if hist_on && let Some(tx) = wt_tx.peek().as_ref() {
                             let _ = tx.send(WatchtimeEvent::Progress {
                                 secs: t,
@@ -4198,6 +4562,7 @@ pub fn PersistentPlayer() -> Element {
                     }
                     "ended" => {
                         buffering.set(false);
+                        store.clear_playback_progress(&vid);
                         if yt.take_auth_dirty() {
                             auth.refresh_from_client(&yt, &store);
                         }
@@ -4271,115 +4636,224 @@ pub fn PersistentPlayer() -> Element {
                             .and_then(|v| v.as_str())
                             .unwrap_or("Playback failed")
                             .to_string();
-                        let already_refreshed = *same_source_refreshed.peek();
-                        let can_fallback = offline_target.peek().is_none()
-                            && (failed_sources.peek().len() < 4 || !already_refreshed);
-                        let active_fb = if can_fallback {
+                        let expired = val.get("expired").and_then(|v| v.as_bool()).unwrap_or(false);
+                        let stalled = val.get("stalled").and_then(|v| v.as_bool()).unwrap_or(false);
+                        let hls_unavailable = val
+                            .get("hlsUnavailable")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false);
+                        let js_media_err = val
+                            .get("mediaError")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false);
+                        let is_media_err = !expired && !stalled && (js_media_err || is_media_decode_error(&msg));
+                        let net_refresh = *pending_net_refresh.peek();
+                        let active_stream_info = if offline_target.peek().is_none() {
                             player.active.peek().as_ref().and_then(|a| {
                                 a.stream
                                     .as_ref()
-                                    .map(|s| (a.video.id.clone(), s.source))
+                                    .map(|s| (a.video.id.clone(), s.source, s.clone()))
                             })
                         } else {
                             None
                         };
-                        if let Some((vid, cur_source)) = active_fb {
-                            let resume_t = *player.current_time.peek();
-                            if resume_t > 1.0 {
-                                player.initial_seek.set(Some(resume_t));
+                        if let Some((fb_vid, cur_source, cur_stream)) = active_stream_info {
+                            let audio_only_now = *player.audio_only.peek();
+                            if hls_unavailable && !*force_skip_hls.peek() {
+                                force_skip_hls.set(true);
+                                if stream_has_direct_formats(&cur_stream, audio_only_now) {
+                                    let resume_t = *player.current_time.peek();
+                                    if resume_t > 1.0 {
+                                        player.initial_seek.set(Some(resume_t));
+                                    }
+                                    proxy.clear_remote_entries();
+                                    let next_fb = *fallback_gen.peek() + 1;
+                                    fallback_gen.set(next_fb);
+                                    loaded_key.set((epoch, tick, next_fb));
+                                    continue;
+                                }
                             }
-                            let excluded = if !already_refreshed {
-                                same_source_refreshed.set(true);
-                                failed_sources.peek().clone()
-                            } else {
-                                let mut ex = failed_sources.peek().clone();
-                                if !ex.contains(&cur_source) {
-                                    ex.push(cur_source);
-                                }
-                                failed_sources.set(ex.clone());
-                                ex
-                            };
-                            fallback_in_flight.set(true);
-                            buffering.set(true);
-                            playback_error.set(None);
-                            let yt_fb = yt.clone();
-                            let proxy_fb = proxy.clone();
-                            let st_s = (*nav.settings.peek()).clone();
-                            let mut auth_fb = auth;
-                            let store_fb = store.clone();
-                            spawn(async move {
-                                yt_fb.invalidate_stream(&vid);
-                                let res = yt_fb.get_streams_excluding(&vid, &excluded).await;
-                                if yt_fb.take_auth_dirty() {
-                                    auth_fb.refresh_from_client(&yt_fb, &store_fb);
-                                }
-                                if *player.load_epoch.peek() != epoch
-                                    || *player.reload_tick.peek() != tick
+                            if is_media_err {
+                                let current_is_h264 = playback_stats
+                                    .peek()
+                                    .as_ref()
+                                    .is_some_and(|(_, _, codecs)| {
+                                        let c = codecs.to_ascii_lowercase();
+                                        c.contains("avc1") || c.contains("avc3") || c == "h264"
+                                    });
+                                if fallback_codec_override.peek().as_deref() != Some("h264")
+                                    && !current_is_h264
+                                    && stream_has_h264_option(&cur_stream, *force_skip_hls.peek())
                                 {
-                                    return;
-                                }
-                                fallback_in_flight.set(false);
-                                match res {
-                                    Ok(s) => {
-                                        if s.source != cur_source {
-                                            same_source_refreshed.set(false);
-                                        }
-                                        if s.length_secs > 0 {
-                                            player.duration.set(s.length_secs as f64);
-                                        }
-                                        let caps = build_caption_entries(&proxy_fb, &s);
-                                        let q_opts = compute_quality_options(&s);
-                                        let a_opts = compute_audio_options(&s);
-                                        caption_urls.set(caps);
-                                        storyboard_sheets.set(Vec::new());
-                                        storyboard_registered.set(false);
-                                        quality_options.set(q_opts.clone());
-                                        audio_options.set(a_opts.clone());
-                                        let cur_q = *selected_quality.peek();
-                                        if cur_q != 0
-                                            && !q_opts.is_empty()
-                                            && !q_opts.contains(&cur_q)
-                                        {
-                                            let fallback_q = q_opts
-                                                .iter()
-                                                .copied()
-                                                .find(|&h| h <= cur_q)
-                                                .or_else(|| q_opts.first().copied())
-                                                .unwrap_or(cur_q);
-                                            selected_quality.set(fallback_q);
-                                        }
-                                        let cur_a = selected_audio.peek().clone();
-                                        if let Some(ref lang) = cur_a
-                                            && !a_opts.is_empty()
-                                            && !a_opts.contains(lang)
-                                        {
-                                            selected_audio.set(hls_audio_choice(
-                                                &s,
-                                                None,
-                                                st_s.original_audio,
-                                                &st_s.language,
-                                            ));
-                                        }
-                                        if let Some(a) = player.active.write().as_mut() {
-                                            a.stream = Some(s);
-                                            a.loading = false;
-                                            a.error = None;
-                                        }
-                                        let next_fb = *fallback_gen.peek() + 1;
-                                        fallback_gen.set(next_fb);
-                                        loaded_key.set((epoch, tick, next_fb));
+                                    fallback_codec_override.set(Some("h264".to_string()));
+                                    let resume_t = *player.current_time.peek();
+                                    if resume_t > 1.0 {
+                                        player.initial_seek.set(Some(resume_t));
                                     }
-                                    Err(err) => {
-                                        buffering.set(false);
-                                        let err_text = err.to_string();
-                                        playback_error.set(Some(if err_text.trim().is_empty() {
-                                            msg
-                                        } else {
-                                            err_text
-                                        }));
-                                    }
+                                    let next_fb = *fallback_gen.peek() + 1;
+                                    fallback_gen.set(next_fb);
+                                    loaded_key.set((epoch, tick, next_fb));
+                                    continue;
                                 }
-                            });
+                            }
+                            let already_refreshed = *same_source_refreshed.peek();
+                            let skip_same_source = hls_unavailable || is_media_err;
+                            let do_same_source_refresh =
+                                !skip_same_source && (net_refresh || !already_refreshed);
+                            let can_fallback =
+                                failed_sources.peek().len() < 8 || do_same_source_refresh;
+                            if can_fallback {
+                                let resume_t = *player.current_time.peek();
+                                if resume_t > 1.0 {
+                                    player.initial_seek.set(Some(resume_t));
+                                }
+                                if hls_unavailable {
+                                    force_skip_hls.set(true);
+                                }
+                                if is_media_err {
+                                    fallback_codec_override.set(Some("h264".to_string()));
+                                }
+                                pending_net_refresh.set(false);
+                                proxy.clear_remote_entries();
+                                let mut excluded = if do_same_source_refresh {
+                                    same_source_refreshed.set(true);
+                                    failed_sources.peek().clone()
+                                } else {
+                                    let mut ex = failed_sources.peek().clone();
+                                    if !ex.contains(&cur_source) {
+                                        ex.push(cur_source);
+                                    }
+                                    failed_sources.set(ex.clone());
+                                    ex
+                                };
+                                let skip_hls_now = *force_skip_hls.peek();
+                                let start_track_gen = *track_switch_gen.peek();
+                                fallback_in_flight.set(true);
+                                buffering.set(true);
+                                playback_error.set(None);
+                                let yt_fb = yt.clone();
+                                let proxy_fb = proxy.clone();
+                                let st_s = (*nav.settings.peek()).clone();
+                                let mut auth_fb = auth;
+                                let store_fb = store.clone();
+                                spawn(async move {
+                                    let res = loop {
+                                        yt_fb.invalidate_stream(&fb_vid);
+                                        let attempt =
+                                            yt_fb.get_streams_excluding(&fb_vid, &excluded).await;
+                                        if *player.load_epoch.peek() != epoch
+                                            || *player.reload_tick.peek() != tick
+                                            || *track_switch_gen.peek() != start_track_gen
+                                        {
+                                            return;
+                                        }
+                                        match attempt {
+                                            Ok(s)
+                                                if skip_hls_now
+                                                    && !stream_has_direct_formats(
+                                                        &s,
+                                                        audio_only_now,
+                                                    ) =>
+                                            {
+                                                if !excluded.contains(&s.source)
+                                                    && excluded.len() < 8
+                                                {
+                                                    excluded.push(s.source);
+                                                    failed_sources.set(excluded.clone());
+                                                } else {
+                                                    break Ok(None);
+                                                }
+                                            }
+                                            Ok(s) => break Ok(Some(s)),
+                                            Err(err) => break Err(err),
+                                        }
+                                    };
+                                    if yt_fb.take_auth_dirty() {
+                                        auth_fb.refresh_from_client(&yt_fb, &store_fb);
+                                    }
+                                    if *player.load_epoch.peek() != epoch
+                                        || *player.reload_tick.peek() != tick
+                                        || *track_switch_gen.peek() != start_track_gen
+                                    {
+                                        return;
+                                    }
+                                    fallback_in_flight.set(false);
+                                    match res {
+                                        Ok(None) => {
+                                            buffering.set(false);
+                                            playback_error.set(Some(msg));
+                                        }
+                                        Ok(Some(s)) => {
+                                            if s.source != cur_source {
+                                                same_source_refreshed.set(false);
+                                            }
+                                            if s.length_secs > 0 {
+                                                player.duration.set(s.length_secs as f64);
+                                            }
+                                            let caps = build_caption_entries(&proxy_fb, &s);
+                                            let q_opts = compute_quality_options(&s);
+                                            let a_opts = compute_audio_options(&s);
+                                            caption_urls.set(caps);
+                                            storyboard_sheets.set(Vec::new());
+                                            storyboard_registered.set(false);
+                                            quality_options.set(q_opts.clone());
+                                            audio_options.set(a_opts.clone());
+                                            let cur_q = *selected_quality.peek();
+                                            if cur_q != 0
+                                                && !q_opts.is_empty()
+                                                && !q_opts.contains(&cur_q)
+                                            {
+                                                let fallback_q = q_opts
+                                                    .iter()
+                                                    .copied()
+                                                    .find(|&h| h <= cur_q)
+                                                    .or_else(|| q_opts.first().copied())
+                                                    .unwrap_or(cur_q);
+                                                selected_quality.set(fallback_q);
+                                            }
+                                            let cur_a = selected_audio.peek().clone();
+                                            if let Some(ref lang) = cur_a
+                                                && !a_opts.is_empty()
+                                                && !a_opts.contains(lang)
+                                            {
+                                                selected_audio.set(hls_audio_choice(
+                                                    &s,
+                                                    None,
+                                                    st_s.original_audio,
+                                                    &st_s.language,
+                                                ));
+                                            }
+                                            if let Some(a) = player.active.write().as_mut() {
+                                                a.stream = Some(s);
+                                                a.loading = false;
+                                                a.error = None;
+                                            }
+                                            let next_fb = *fallback_gen.peek() + 1;
+                                            fallback_gen.set(next_fb);
+                                            loaded_key.set((epoch, tick, next_fb));
+                                        }
+                                        Err(err) => {
+                                            buffering.set(false);
+                                            let err_text = err.to_string();
+                                            let trimmed = err_text.trim();
+                                            let is_generic_exhausted = trimmed.is_empty()
+                                                || trimmed
+                                                    .starts_with("Unable to load video stream");
+                                            let final_msg = if trimmed.is_empty()
+                                                || (is_generic_exhausted && !msg.trim().is_empty())
+                                            {
+                                                msg
+                                            } else {
+                                                err_text
+                                            };
+                                            playback_error.set(Some(final_msg));
+                                        }
+                                    }
+                                });
+                            } else {
+                                buffering.set(false);
+                                playback_error.set(Some(msg));
+                            }
                         } else {
                             buffering.set(false);
                             playback_error.set(Some(msg));
@@ -4442,6 +4916,10 @@ pub fn PersistentPlayer() -> Element {
         let s = nav.settings.read();
         if *active_codec_pref.peek() != s.codec_pref {
             active_codec_pref.set(s.codec_pref.clone());
+            fallback_codec_override.set(None);
+            let g = *track_switch_gen.peek() + 1;
+            track_switch_gen.set(g);
+            fallback_in_flight.set(false);
         }
         if (*prev_settings_vol.peek() - s.volume).abs() > 0.5 {
             prev_settings_vol.set(s.volume);
@@ -4973,52 +5451,91 @@ pub fn PersistentPlayer() -> Element {
                     }
                 }
 
-                if is_loading {
+                if !is_mini && is_loading {
                     div { class: "player-status-overlay",
                         div { class: "yt-spinner" }
                         span { class: "player-status-title", {tr(&ui_lang, "Loading...")} }
                     }
-                } else if let Some(err) = active_err {
-                    div { class: "player-status-overlay",
-                        span { class: "player-status-msg", {tr_str(&ui_lang, &err)} }
-                        div { class: "player-status-actions",
-                            button {
-                                class: "btn btn-primary",
-                                r#type: "button",
-                                onclick: {
-                                    let yt = ctx.yt.clone();
-                                    let vid = active_vid_id.clone();
-                                    move |_| {
-                                        if !vid.is_empty() {
-                                            yt.invalidate_stream(&vid);
+                } else if let Some(err) = active_err && !is_mini {
+                        {
+                            let terminal_unavail = is_terminal_unavailable_error(&err);
+                            rsx! {
+                                div { class: "player-status-overlay",
+                                    span { class: "player-status-msg", {tr_str(&ui_lang, &err)} }
+                                    div { class: "player-status-actions",
+                                        if !terminal_unavail {
+                                            button {
+                                                class: "btn btn-primary",
+                                                r#type: "button",
+                                                onclick: {
+                                                    let yt = ctx.yt.clone();
+                                                    let vid = active_vid_id.clone();
+                                                    move |_| {
+                                                        if !vid.is_empty() {
+                                                            yt.invalidate_stream(&vid);
+                                                        }
+                                                        let resume_t = *player.current_time.peek();
+                                                        if resume_t > 5.0 {
+                                                            player.initial_seek.set(Some(resume_t));
+                                                        }
+                                                        player.reload_current();
+                                                    }
+                                                },
+                                                {tr(&ui_lang, "Retry")}
+                                            }
                                         }
-                                        player.reload_current();
+                                        if let Some((ov, opath, ohls, osub)) = status_offline_fallback.clone() {
+                                            button {
+                                                class: "btn",
+                                                r#type: "button",
+                                                onclick: move |_| {
+                                                    player.open_offline(
+                                                        ov.clone(),
+                                                        opath.clone(),
+                                                        ohls,
+                                                        osub.clone(),
+                                                    );
+                                                },
+                                                IconPlay { size: 15 }
+                                                span { {tr(&ui_lang, "Play Offline")} }
+                                            }
+                                        }
+                                        if terminal_unavail && has_next {
+                                            button {
+                                                class: "btn btn-primary",
+                                                r#type: "button",
+                                                onclick: move |_| {
+                                                    if matches!(nav.current(), Route::Shorts { .. }) {
+                                                        player.request_shorts_step(1);
+                                                    } else {
+                                                        let hide_shorts = nav.settings.peek().hide_shorts;
+                                                        if let Some(next) = player.advance_next(true, hide_shorts)
+                                                            && matches!(nav.current(), Route::Watch { .. })
+                                                        {
+                                                            let next_pl = player
+                                                                .active
+                                                                .peek()
+                                                                .as_ref()
+                                                                .and_then(|a| a.playlist_id.clone());
+                                                            nav.navigate(Route::Watch {
+                                                                video_id: next.id,
+                                                                playlist_id: next_pl,
+                                                                start_secs: None,
+                                                            });
+                                                        }
+                                                    }
+                                                },
+                                                IconNext { size: 15 }
+                                                span { {tr(&ui_lang, "Next Video")} }
+                                            }
+                                        }
                                     }
-                                },
-                                {tr(&ui_lang, "Retry")}
-                            }
-                            if let Some((ov, opath, ohls, osub)) = status_offline_fallback.clone() {
-                                button {
-                                    class: "btn",
-                                    r#type: "button",
-                                    onclick: move |_| {
-                                        player.open_offline(
-                                            ov.clone(),
-                                            opath.clone(),
-                                            ohls,
-                                            osub.clone(),
-                                        );
-                                    },
-                                    IconPlay { size: 15 }
-                                    span { {tr(&ui_lang, "Play Offline")} }
                                 }
                             }
                         }
-                    }
-                } else if buffering() {
+                } else if !is_mini && buffering() {
                     div {
-                        class: "player-status-overlay",
-                        style: "background: rgba(0, 0, 0, 0.35); pointer-events: none;",
+                        class: "player-status-overlay is-buffering",
                         div { class: "yt-spinner" }
                         span { class: "player-status-title", {tr(&ui_lang, "Buffering...")} }
                     }
@@ -5250,6 +5767,9 @@ pub fn PersistentPlayer() -> Element {
                                     value: "{selected_quality()}",
                                     onchange: move |e| {
                                         if let Ok(q) = e.value().parse::<u32>() {
+                                            let g = *track_switch_gen.peek() + 1;
+                                            track_switch_gen.set(g);
+                                            fallback_in_flight.set(false);
                                             selected_quality.set(q);
                                         }
                                         let _ = document::eval(
@@ -5279,6 +5799,9 @@ pub fn PersistentPlayer() -> Element {
                                     value: "{selected_audio().unwrap_or_default()}",
                                     onchange: move |e| {
                                         let v = e.value();
+                                        let g = *track_switch_gen.peek() + 1;
+                                        track_switch_gen.set(g);
+                                        fallback_in_flight.set(false);
                                         selected_audio.set((!v.is_empty()).then_some(v));
                                         let _ = document::eval(
                                             "if (document.activeElement && document.activeElement.blur) document.activeElement.blur();",
@@ -5488,6 +6011,9 @@ pub fn PersistentPlayer() -> Element {
                                 style: "font-size: 0.78125rem; color: #fff;",
                                 onclick: move |_| {
                                     let next = !*player.audio_only.peek();
+                                    let g = *track_switch_gen.peek() + 1;
+                                    track_switch_gen.set(g);
+                                    fallback_in_flight.set(false);
                                     player.audio_only.set(next);
                                 },
                                 span { style: "display: inline-flex; align-items: center; gap: 0.375rem;",
@@ -5674,9 +6200,9 @@ pub fn PersistentPlayer() -> Element {
                     }
                 }
 
-                if is_shorts {
+                if is_shorts && !has_active_err {
                     ShortsProgressOverlay {}
-                } else if !is_mini && !is_loading && !has_active_err {
+                } else if !is_shorts && !is_mini && !is_loading && !has_active_err {
                     div {
                         class: "player-overlay-controls",
                         onclick: move |e: MouseEvent| e.stop_propagation(),
@@ -5759,7 +6285,7 @@ pub fn PersistentPlayer() -> Element {
                             }
 
                             button {
-                                class: "ctrl-btn",
+                                class: "ctrl-btn mobile-hide-ctrl",
                                 r#type: "button",
                                 title: tr(&ui_lang, if is_muted { "Unmute" } else { "Mute" }),
                                 onclick: move |_| {
@@ -5844,7 +6370,7 @@ pub fn PersistentPlayer() -> Element {
                             }
 
                             button {
-                                class: "ctrl-btn",
+                                class: "ctrl-btn mobile-hide-ctrl",
                                 r#type: "button",
                                 title: tr(&ui_lang, "Miniplayer (i)"),
                                 onclick: move |_| {
@@ -5909,6 +6435,7 @@ pub fn PersistentPlayer() -> Element {
                             {
                                 if was_mini {
                                     player.force_mini.set(true);
+                                    player.keep_mini_once.set(true);
                                 }
                                 let prev_pl = player
                                     .active
@@ -5971,6 +6498,7 @@ pub fn PersistentPlayer() -> Element {
                             {
                                 if was_mini {
                                     player.force_mini.set(true);
+                                    player.keep_mini_once.set(true);
                                 }
                                 let next_pl = player
                                     .active

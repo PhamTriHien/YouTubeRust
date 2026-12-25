@@ -275,6 +275,8 @@ fn write_settings_file(path: &Path, s: &Settings) -> Result<()> {
     Ok(())
 }
 
+const MAX_PLAYBACK_PROGRESS_ENTRIES: i64 = 500;
+
 const TABLES: &str = "
     CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY, value TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS downloads (id TEXT PRIMARY KEY, video_json TEXT NOT NULL, mode TEXT NOT NULL, quality_label TEXT NOT NULL, path TEXT NOT NULL, is_hls_bundle INTEGER NOT NULL DEFAULT 0, size_bytes INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL, error TEXT, created_at INTEGER NOT NULL, subtitle_path TEXT, subtitle_lang TEXT, audio_lang TEXT);
@@ -303,6 +305,13 @@ const TABLES: &str = "
         updated_at INTEGER NOT NULL,
         account_id TEXT NOT NULL DEFAULT ''
     );
+    CREATE TABLE IF NOT EXISTS playback_progress (
+        video_id TEXT PRIMARY KEY,
+        position_secs REAL NOT NULL,
+        duration_secs REAL NOT NULL,
+        updated_at INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_playback_progress_updated_at ON playback_progress(updated_at DESC);
 ";
 
 fn open_checked(path: &Path) -> Result<Connection> {
@@ -499,6 +508,18 @@ impl Store {
             }
             conn.execute_batch("PRAGMA user_version = 1;")?;
         }
+        if user_version < 2 {
+            conn.execute_batch(
+                "CREATE TABLE IF NOT EXISTS playback_progress (
+                    video_id TEXT PRIMARY KEY,
+                    position_secs REAL NOT NULL,
+                    duration_secs REAL NOT NULL,
+                    updated_at INTEGER NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_playback_progress_updated_at ON playback_progress(updated_at DESC);
+                PRAGMA user_version = 2;",
+            )?;
+        }
         let accounts_vault = load_accounts_vault_conn(&conn);
 
         let settings_path = data_dir.join("settings.json");
@@ -613,6 +634,75 @@ impl Store {
         let conn = self.db.lock();
         if let Err(err) = save_kv_json(&conn, key, &v) {
             tracing::warn!(key, error = %err, "failed to save kv entry");
+        }
+    }
+
+    pub fn save_playback_progress(&self, video_id: &str, position_secs: f64, duration_secs: f64) {
+        let video_id = video_id.trim();
+        if video_id.is_empty() || !position_secs.is_finite() || position_secs < 0.0 {
+            return;
+        }
+        let duration_secs = if duration_secs.is_finite() && duration_secs > 0.0 {
+            duration_secs
+        } else {
+            0.0
+        };
+        if position_secs < 5.0 || (duration_secs > 30.0 && position_secs / duration_secs >= 0.95) {
+            self.clear_playback_progress(video_id);
+            return;
+        }
+        let now = chrono::Utc::now().timestamp();
+        let conn = self.db.lock();
+        if let Err(err) = conn.execute(
+            "INSERT OR REPLACE INTO playback_progress(video_id, position_secs, duration_secs, updated_at) VALUES (?1, ?2, ?3, ?4)",
+            params![video_id, position_secs, duration_secs, now],
+        ) {
+            tracing::warn!(video_id, error = %err, "failed to save playback progress");
+            return;
+        }
+        let count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM playback_progress", [], |r| r.get(0))
+            .unwrap_or(0);
+        if count > MAX_PLAYBACK_PROGRESS_ENTRIES
+            && let Err(err) = conn.execute(
+                "DELETE FROM playback_progress WHERE video_id NOT IN (
+                    SELECT video_id FROM playback_progress ORDER BY updated_at DESC, rowid DESC LIMIT ?1
+                )",
+                [MAX_PLAYBACK_PROGRESS_ENTRIES],
+            )
+        {
+            tracing::warn!(error = %err, "failed to prune playback progress table");
+        }
+    }
+
+    pub fn get_playback_progress(&self, video_id: &str) -> Option<(f64, f64)> {
+        let video_id = video_id.trim();
+        if video_id.is_empty() {
+            return None;
+        }
+        let conn = self.db.lock();
+        conn.query_row(
+            "SELECT position_secs, duration_secs FROM playback_progress WHERE video_id = ?1",
+            [video_id],
+            |r| Ok((r.get::<_, f64>(0)?, r.get::<_, f64>(1)?)),
+        )
+        .optional()
+        .ok()
+        .flatten()
+        .filter(|(pos, dur)| pos.is_finite() && *pos >= 0.0 && dur.is_finite() && *dur >= 0.0)
+    }
+
+    pub fn clear_playback_progress(&self, video_id: &str) {
+        let video_id = video_id.trim();
+        if video_id.is_empty() {
+            return;
+        }
+        let conn = self.db.lock();
+        if let Err(err) = conn.execute(
+            "DELETE FROM playback_progress WHERE video_id = ?1",
+            [video_id],
+        ) {
+            tracing::warn!(video_id, error = %err, "failed to clear playback progress");
         }
     }
 
@@ -2619,7 +2709,7 @@ pub(crate) mod tests {
             .lock()
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 1);
+        assert_eq!(version, 2);
 
         let sess = yt_core::AuthSession {
             web: Some(yt_core::WebCookieSession {
@@ -2637,5 +2727,143 @@ pub(crate) mod tests {
 
         let reopened = Store::open(dir.path().to_path_buf()).unwrap();
         assert!(reopened.accounts_vault_load().accounts.is_empty());
+    }
+
+    #[test]
+    fn playback_progress_crud_thresholds_and_pruning() {
+        let dir = TempDir::new("playback_progress");
+        let store = Store::open(dir.path().to_path_buf()).unwrap();
+
+        store.save_playback_progress("", 25.0, 100.0);
+        store.save_playback_progress("   ", 25.0, 100.0);
+        store.save_playback_progress("bad_nan", f64::NAN, 100.0);
+        store.save_playback_progress("bad_inf", f64::INFINITY, 100.0);
+        store.save_playback_progress("bad_neg", -5.0, 100.0);
+        assert!(store.get_playback_progress("").is_none());
+        assert!(store.get_playback_progress("bad_nan").is_none());
+        assert!(store.get_playback_progress("bad_inf").is_none());
+        assert!(store.get_playback_progress("bad_neg").is_none());
+
+        store.save_playback_progress("vid1", 42.5, 300.0);
+        assert_eq!(store.get_playback_progress("vid1"), Some((42.5, 300.0)));
+
+        store.save_playback_progress("vid1", 120.25, 300.0);
+        assert_eq!(store.get_playback_progress("vid1"), Some((120.25, 300.0)));
+
+        store.clear_caches();
+        assert_eq!(store.get_playback_progress("vid1"), Some((120.25, 300.0)));
+
+        store.save_playback_progress("vid1", 4.9, 300.0);
+        assert!(store.get_playback_progress("vid1").is_none());
+
+        store.save_playback_progress("vid2", 50.0, 200.0);
+        assert_eq!(store.get_playback_progress("vid2"), Some((50.0, 200.0)));
+        store.save_playback_progress("vid2", 190.0, 200.0);
+        assert!(store.get_playback_progress("vid2").is_none());
+
+        store.save_playback_progress("short_vid", 29.0, 30.0);
+        assert_eq!(store.get_playback_progress("short_vid"), Some((29.0, 30.0)));
+
+        store.clear_playback_progress("short_vid");
+        assert!(store.get_playback_progress("short_vid").is_none());
+
+        for i in 0..520 {
+            store.save_playback_progress(&format!("v_{i:03}"), 15.0 + i as f64 * 0.1, 600.0);
+        }
+        let count: i64 = store
+            .db
+            .lock()
+            .query_row("SELECT COUNT(*) FROM playback_progress", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, MAX_PLAYBACK_PROGRESS_ENTRIES);
+        assert!(store.get_playback_progress("v_000").is_none());
+        assert!(store.get_playback_progress("v_019").is_none());
+        assert!(store.get_playback_progress("v_020").is_some());
+        assert!(store.get_playback_progress("v_519").is_some());
+
+        drop(store);
+        let reopened = Store::open(dir.path().to_path_buf()).unwrap();
+        assert!(reopened.get_playback_progress("v_519").is_some());
+    }
+
+    #[test]
+    fn open_migrates_v1_database_to_v2_without_data_loss() {
+        let dir = TempDir::new("migrate_v1_v2");
+        let db_path = dir.path().join("app.db");
+        {
+            let c = Connection::open(&db_path).unwrap();
+            c.execute_batch(
+                "CREATE TABLE kv (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                CREATE TABLE downloads (id TEXT PRIMARY KEY, video_json TEXT NOT NULL, mode TEXT NOT NULL, quality_label TEXT NOT NULL, path TEXT NOT NULL, is_hls_bundle INTEGER NOT NULL DEFAULT 0, size_bytes INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL, error TEXT, created_at INTEGER NOT NULL, subtitle_path TEXT, subtitle_lang TEXT, audio_lang TEXT);
+                CREATE TABLE uploads (
+                    id TEXT PRIMARY KEY,
+                    file_path TEXT NOT NULL,
+                    staged_file INTEGER NOT NULL DEFAULT 0,
+                    file_name TEXT NOT NULL,
+                    file_size INTEGER NOT NULL DEFAULT 0,
+                    mime_type TEXT NOT NULL,
+                    thumbnail_path TEXT,
+                    thumbnail_staged INTEGER NOT NULL DEFAULT 0,
+                    title TEXT NOT NULL,
+                    description TEXT NOT NULL,
+                    tags_json TEXT NOT NULL,
+                    category_id TEXT NOT NULL,
+                    privacy TEXT NOT NULL,
+                    made_for_kids INTEGER NOT NULL DEFAULT 0,
+                    publish_at TEXT,
+                    session_uri TEXT,
+                    uploaded_bytes INTEGER NOT NULL DEFAULT 0,
+                    status TEXT NOT NULL,
+                    video_id TEXT,
+                    error TEXT,
+                    created_at INTEGER NOT NULL,
+                    updated_at INTEGER NOT NULL,
+                    account_id TEXT NOT NULL DEFAULT ''
+                );
+                INSERT INTO kv VALUES ('keep_v1', '\"ok\"');
+                INSERT INTO uploads(id, file_path, staged_file, file_name, file_size, mime_type, thumbnail_path, thumbnail_staged, title, description, tags_json, category_id, privacy, made_for_kids, publish_at, session_uri, uploaded_bytes, status, video_id, error, created_at, updated_at, account_id)
+                VALUES ('up_v1', 'C:/v1.mp4', 0, 'v1.mp4', 12, 'video/mp4', NULL, 0, 'V1', '', '[]', '22', 'private', 0, NULL, NULL, 0, 'queued', NULL, NULL, 10, 10, '');
+                PRAGMA user_version = 1;",
+            )
+            .unwrap();
+            let dl_json = serde_json::to_string(&sample_video("v1", "Keep", false)).unwrap();
+            c.execute(
+                "INSERT INTO downloads(id, video_json, mode, quality_label, path, is_hls_bundle, size_bytes, status, error, created_at)
+                 VALUES ('dl_v1', ?1, 'video', '1080p', 'C:/v1.mp4', 0, 12, 'completed', NULL, 10)",
+                [dl_json],
+            )
+            .unwrap();
+        }
+
+        let store = Store::open(dir.path().to_path_buf()).unwrap();
+        let version: i64 = store
+            .db
+            .lock()
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, 2);
+
+        let index_exists: i64 = store
+            .db
+            .lock()
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name='idx_playback_progress_updated_at'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(index_exists, 1);
+
+        assert_eq!(store.kv_get("keep_v1").as_deref(), Some("ok"));
+        assert_eq!(store.downloads_list().len(), 1);
+        assert_eq!(store.downloads_list()[0].id, "dl_v1");
+        assert_eq!(store.uploads_list().len(), 1);
+        assert_eq!(store.uploads_list()[0].id, "up_v1");
+
+        store.save_playback_progress("migrated_vid", 88.5, 400.0);
+        assert_eq!(
+            store.get_playback_progress("migrated_vid"),
+            Some((88.5, 400.0))
+        );
     }
 }

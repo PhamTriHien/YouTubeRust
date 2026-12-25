@@ -177,7 +177,21 @@ pub fn ShortsPage(initial_id: Option<String>) -> Element {
     let mut nav = use_context::<NavState>();
     let mut player = use_context::<PlayerState>();
 
-    let mut list = use_signal(Vec::<VideoItem>::new);
+    let initial_valid_short = initial_id
+        .as_deref()
+        .filter(|id| yt_core::json::is_valid_video_id(id))
+        .map(|id| VideoItem {
+            id: id.to_string(),
+            thumbnail: default_thumb(id),
+            is_short: true,
+            ..Default::default()
+        });
+    let mut list = use_signal(|| {
+        initial_valid_short
+            .clone()
+            .into_iter()
+            .collect::<Vec<VideoItem>>()
+    });
     let idx = use_signal(|| 0usize);
     let mut continuation = use_signal(|| None::<String>);
     let mut shorts_search_cont = use_signal(|| None::<String>);
@@ -192,7 +206,8 @@ pub fn ShortsPage(initial_id: Option<String>) -> Element {
     let mut subscribed = use_signal(|| false);
     let mut rating = use_signal(|| 0i8);
     let mut base_rating = use_signal(|| 0i8);
-    let mut synced_vid = use_signal(|| None::<String>);
+    let mut synced_vid = use_signal(|| None::<(String, u64)>);
+    let mut last_auth_ver = use_signal(|| *auth.version.peek());
     let action_msg = use_signal(|| None::<String>);
     let action_msg_seq = use_signal(|| 0u64);
 
@@ -323,11 +338,24 @@ pub fn ShortsPage(initial_id: Option<String>) -> Element {
         }
     });
 
-    // Load initial Shorts feed on mount.
+    // Load initial Shorts feed on mount, starting the seeded Short immediately in parallel.
     let init_lang = nav.settings.peek().ui_language.clone();
-    let init_seed = initial_id.clone();
+    let init_seed = initial_id
+        .as_deref()
+        .filter(|id| yt_core::json::is_valid_video_id(id))
+        .map(str::to_string);
+    let init_short_item = initial_valid_short;
     let ctx_init = ctx.clone();
+    let alive_init = Arc::clone(&alive);
     use_hook(move || {
+        if let Some(seed_item) = init_short_item {
+            let auto_adv = nav.settings.peek().shorts_autoadvance;
+            player.loop_playback.set(!auto_adv);
+            let active_id = player.active.peek().as_ref().map(|a| a.video.id.clone());
+            if active_id.as_deref() != Some(seed_item.id.as_str()) {
+                player.open_short(seed_item);
+            }
+        }
         let yt = ctx_init.yt.clone();
         let seed_arg = init_seed.clone();
         let err_lang = init_lang.clone();
@@ -392,6 +420,9 @@ pub fn ShortsPage(initial_id: Option<String>) -> Element {
                 }
             }
 
+            if !alive_init.load(Ordering::SeqCst) {
+                return;
+            }
             if loaded.is_empty() {
                 feed_error.set(last_err.or_else(|| Some(tr(&err_lang, "No Shorts available.").into())));
             } else {
@@ -511,8 +542,11 @@ pub fn ShortsPage(initial_id: Option<String>) -> Element {
         }
     });
 
-    // Sync subscribed/rating states when watch info arrives for the active Short.
+    // Sync subscribed/rating states when watch info or auth state updates for the active Short.
+    let ctx_meta = ctx.clone();
+    let alive_meta = Arc::clone(&alive);
     use_effect(move || {
+        let auth_ver = *auth.version.read();
         let cur_short_id = list.read().get(*idx.read()).map(|v| v.id.clone());
         let Some(short_id) = cur_short_id else {
             return;
@@ -526,10 +560,42 @@ pub fn ShortsPage(initial_id: Option<String>) -> Element {
         let Some(active) = active_snap else {
             return;
         };
+
+        if auth_ver != *last_auth_ver.peek() {
+            last_auth_ver.set(auth_ver);
+            synced_vid.set(None);
+            if !*auth.signed_in.peek() {
+                subscribed.set(false);
+                base_rating.set(0);
+                rating.set(0);
+            }
+            let yt = ctx_meta.yt.clone();
+            let vid = short_id.clone();
+            let expected_epoch = *player.load_epoch.peek();
+            let alive_flag = Arc::clone(&alive_meta);
+            spawn(async move {
+                if let Ok(fresh) = yt.watch_next(&vid, None).await {
+                    if !alive_flag.load(Ordering::SeqCst)
+                        || *player.load_epoch.peek() != expected_epoch
+                        || *auth.version.peek() != auth_ver
+                    {
+                        return;
+                    }
+                    if let Some(a) = player.active.write().as_mut()
+                        && a.video.id == vid
+                    {
+                        a.watch = Some(fresh);
+                    }
+                }
+            });
+            return;
+        }
+
+        let sync_key = (short_id.clone(), auth_ver);
         if let Some(w) = &active.watch
-            && synced_vid.peek().as_deref() != Some(short_id.as_str())
+            && synced_vid.peek().as_ref() != Some(&sync_key)
         {
-            synced_vid.set(Some(short_id.clone()));
+            synced_vid.set(Some(sync_key));
             let is_signed = *auth.signed_in.peek();
             if is_signed {
                 if !w.channel.id.is_empty() {
@@ -545,13 +611,16 @@ pub fn ShortsPage(initial_id: Option<String>) -> Element {
                 base_rating.set(0);
                 rating.set(0);
             }
-        } else if synced_vid.peek().as_deref() != Some(short_id.as_str()) {
+        } else if synced_vid.peek().as_ref() != Some(&sync_key) {
             subscribed.set(false);
             rating.set(0);
             base_rating.set(0);
         }
 
-        if !active.loading && active.watch.is_none() && watch_wait_done.peek().as_deref() != Some(short_id.as_str()) {
+        if !active.loading
+            && active.watch.is_none()
+            && watch_wait_done.peek().as_deref() != Some(short_id.as_str())
+        {
             let sid = short_id.clone();
             spawn(async move {
                 tokio::time::sleep(Duration::from_millis(1200)).await;
@@ -578,7 +647,7 @@ pub fn ShortsPage(initial_id: Option<String>) -> Element {
     let stream = active_media.as_ref().and_then(|a| a.stream.clone());
     let ryd = active_media.as_ref().and_then(|a| a.ryd.clone());
     let active_loading = active_media.as_ref().is_some_and(|a| a.loading);
-    let active_error = active_media.as_ref().and_then(|a| a.error.clone());
+    let has_active_error = active_media.as_ref().is_some_and(|a| a.error.is_some());
     let is_muted = *player.muted.read();
 
     let display_title = watch
@@ -663,16 +732,31 @@ pub fn ShortsPage(initial_id: Option<String>) -> Element {
                 class: "shorts-frame",
                 onwheel: move |e| handle_shorts_wheel(e, last_wheel_at, list, idx, action_msg, action_msg_seq),
                 ontouchstart: move |e: TouchEvent| {
-                    if let Some(t) = e.touches().first() {
+                    let touches = e.touches();
+                    if touches.len() == 1
+                        && let Some(t) = touches.first()
+                    {
                         let c = t.client_coordinates();
                         touch_start_pos.set(Some((c.x, c.y)));
+                    } else {
+                        touch_start_pos.set(None);
                     }
+                },
+                ontouchcancel: move |_| {
+                    touch_start_pos.set(None);
                 },
                 ontouchend: move |e: TouchEvent| {
                     let Some((start_x, start_y)) = touch_start_pos.take() else {
                         return;
                     };
-                    if let Some(t) = e.touches_changed().first() {
+                    if !e.touches().is_empty() {
+                        return;
+                    }
+                    let changed = e.touches_changed();
+                    if changed.len() != 1 {
+                        return;
+                    }
+                    if let Some(t) = changed.first() {
                         let c = t.client_coordinates();
                         let dx = c.x - start_x;
                         let dy = start_y - c.y;
@@ -1097,25 +1181,21 @@ pub fn ShortsPage(initial_id: Option<String>) -> Element {
                                 comment_count_text: w.comment_count_text.clone(),
                                 create_comment_params: w.create_comment_params.clone(),
                             }
-                        } else if let Some(err) = active_error {
-                            div { class: "status-box status-err",
-                                p { {crate::i18n::tr_str(&ui_lang, &err)} }
-                                button {
-                                    class: "btn",
-                                    style: "margin-top: 0.5rem;",
-                                    r#type: "button",
-                                    onclick: move |_| player.reload_current(),
-                                    {tr(&ui_lang, "Retry")}
-                                }
-                            }
-                        } else if !active_loading && wait_done {
+                        } else if has_active_error || (!active_loading && wait_done) {
                             div { class: "status-box",
                                 p { {tr(&ui_lang, "Comments could not be loaded.")} }
                                 button {
                                     class: "btn",
                                     style: "margin-top: 0.5rem;",
                                     r#type: "button",
-                                    onclick: move |_| player.reload_current(),
+                                    onclick: {
+                                        let yt = ctx.yt.clone();
+                                        let vid = cur_short_id.clone();
+                                        move |_| {
+                                            yt.invalidate_stream(&vid);
+                                            player.reload_current();
+                                        }
+                                    },
                                     {tr(&ui_lang, "Retry")}
                                 }
                             }

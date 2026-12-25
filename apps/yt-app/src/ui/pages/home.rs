@@ -191,12 +191,6 @@ pub fn HomePage() -> Element {
                     }
                     Err(e) => {
                         if *load_seq.peek() == seq {
-                            if !signed && chip.is_none() {
-                                let fallback = explore_categories()[0].1.to_string();
-                                anon_home_fallback.set(true);
-                                selected_tab.set(fallback);
-                                return;
-                            }
                             error.set(Some(e.to_string()));
                             loading.set(false);
                         }

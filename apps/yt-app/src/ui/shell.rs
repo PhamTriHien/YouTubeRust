@@ -276,7 +276,6 @@ pub fn TopBar() -> Element {
     let mut show_account_menu = use_signal(|| false);
     let mut account_busy = use_signal(|| false);
     let mut account_error = use_signal(|| None::<String>);
-    let mut mobile_search_open = use_signal(|| false);
     let mut prev_escape = use_signal(|| *nav.escape_tick.peek());
 
     use_effect(move || {
@@ -291,7 +290,7 @@ pub fn TopBar() -> Element {
             show_suggest.set(false);
             show_notifs.set(false);
             show_account_menu.set(false);
-            mobile_search_open.set(false);
+            nav.mobile_search_open.set(false);
         }
     });
 
@@ -312,7 +311,7 @@ pub fn TopBar() -> Element {
         show_suggest.set(false);
         show_notifs.set(false);
         show_account_menu.set(false);
-        mobile_search_open.set(false);
+        nav.mobile_search_open.set(false);
     });
 
     let submit_search = {
@@ -330,7 +329,7 @@ pub fn TopBar() -> Element {
             show_suggest.set(false);
             show_notifs.set(false);
             show_account_menu.set(false);
-            mobile_search_open.set(false);
+            nav.mobile_search_open.set(false);
 
             if let Some(normalized) = normalize_youtube_input(&trimmed) {
                 if let Some(resolved) = parse_youtube_url(&normalized) {
@@ -397,7 +396,7 @@ pub fn TopBar() -> Element {
         .unwrap_or_else(|| "U".to_string());
 
     rsx! {
-        header { class: if mobile_search_open() { "top-bar mobile-search-active" } else { "top-bar" },
+        header { class: if (nav.mobile_search_open)() { "top-bar mobile-search-active" } else { "top-bar" },
             div { class: "nav-arrows",
                 button {
                     class: "icon-btn hamburger-btn",
@@ -462,7 +461,7 @@ pub fn TopBar() -> Element {
                     seq.set(next_seq);
                     highlighted_idx.set(None);
                     show_suggest.set(false);
-                    mobile_search_open.set(false);
+                    nav.mobile_search_open.set(false);
                 },
                 IconBack {}
             }
@@ -505,7 +504,7 @@ pub fn TopBar() -> Element {
                                     seq.set(next_seq);
                                     highlighted_idx.set(None);
                                     show_suggest.set(false);
-                                    mobile_search_open.set(false);
+                                    nav.mobile_search_open.set(false);
                                 }
                                 Key::ArrowDown if len > 0 => {
                                     e.prevent_default();
@@ -712,7 +711,7 @@ pub fn TopBar() -> Element {
                 onclick: move |_| {
                     show_notifs.set(false);
                     show_account_menu.set(false);
-                    mobile_search_open.set(true);
+                    nav.mobile_search_open.set(true);
                     let _ = document::eval(
                         "setTimeout(() => { const el = document.getElementById('yt-global-search'); if (el) el.focus(); }, 30);",
                     );
@@ -1256,8 +1255,7 @@ pub fn TopBar() -> Element {
                                                 session_index,
                                                 ch.name
                                             );
-                                            let yt = ctx.yt.clone();
-                                            let store = ctx.store.clone();
+                                            let ctx_sw = ctx.clone();
                                             rsx! {
                                                 button {
                                                     key: "ch-{ch_key}",
@@ -1267,11 +1265,10 @@ pub fn TopBar() -> Element {
                                                     onclick: move |_| {
                                                         account_busy.set(true);
                                                         account_error.set(None);
-                                                        let yt = yt.clone();
-                                                        let store = store.clone();
+                                                        let ctx_sw = ctx_sw.clone();
                                                         let page_id = page_id.clone();
                                                         spawn(async move {
-                                                            match yt.switch_channel(page_id, session_index).await {
+                                                            match ctx_sw.yt.switch_channel(page_id, session_index).await {
                                                                 Ok(_) => {
                                                                     let next_nseq = *notif_req_seq.peek() + 1;
                                                                     notif_req_seq.set(next_nseq);
@@ -1280,19 +1277,25 @@ pub fn TopBar() -> Element {
                                                                     notifs_error.set(None);
                                                                     notifs_loading.set(false);
                                                                     notifs_loading_more.set(false);
-                                                                    yt.clear_stream_cache();
-                                                                    store.clear_caches();
+                                                                    ctx_sw.yt.clear_stream_cache();
+                                                                    ctx_sw.yt.clear_page_cache();
+                                                                    ctx_sw.store.clear_caches();
+                                                                    ctx_sw.clear_feed_snapshots();
+                                                                    ctx_sw.proxy.clear_remote_entries();
                                                                     auth.unseen_notifs.set(0);
                                                                     auth.clear_cloud_data();
-                                                                    auth.refresh_from_client(&yt, &store);
+                                                                    auth.refresh_from_client(&ctx_sw.yt, &ctx_sw.store);
                                                                     nav.bump_subs();
-                                                                    if yt.has_web_auth()
-                                                                        && let Ok(cnt) = yt.unseen_notification_count().await
-                                                                    {
-                                                                        auth.unseen_notifs.set(cnt);
+                                                                    if ctx_sw.yt.has_web_auth() {
+                                                                        let auth_gen = ctx_sw.yt.auth_generation();
+                                                                        if let Ok(cnt) = ctx_sw.yt.unseen_notification_count().await
+                                                                            && ctx_sw.yt.auth_generation() == auth_gen
+                                                                        {
+                                                                            auth.unseen_notifs.set(cnt);
+                                                                        }
                                                                     }
                                                                     {
-                                                                        let yt_pl = yt.clone();
+                                                                        let yt_pl = ctx_sw.yt.clone();
                                                                         let nav_pl = nav;
                                                                         spawn(async move {
                                                                             crate::playlist_sync::refresh_all_cloud_lists(

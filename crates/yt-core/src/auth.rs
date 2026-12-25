@@ -742,14 +742,17 @@ impl YtClient {
         let url = format!("{INNERTUBE_BASE}/{clean_ep}?prettyPrint=false");
 
         let auth_gen = self.auth_generation();
-        for attempt in 0..2 {
+        let can_retry_transient = crate::innertube::is_idempotent_innertube_endpoint(clean_ep);
+        let mut refreshed_token = false;
+        let mut retried_transient = false;
+        loop {
             if self.auth_generation() != auth_gen {
                 return Err(YtError::AuthFailed(
                     "YouTube TV session changed during request".into(),
                 ));
             }
             let token = self.refresh_tv_token().await?;
-            let resp = self
+            let resp = match self
                 .http_client()
                 .post(&url)
                 .header("User-Agent", TV_UA)
@@ -759,10 +762,28 @@ impl YtClient {
                 .header("Origin", YOUTUBE_ORIGIN)
                 .json(&body)
                 .send()
-                .await?;
+                .await
+            {
+                Ok(r) => r,
+                Err(e) if can_retry_transient && !retried_transient && !e.is_builder() => {
+                    retried_transient = true;
+                    tokio::time::sleep(crate::innertube::INNERTUBE_RETRY_BACKOFF).await;
+                    continue;
+                }
+                Err(e) => return Err(e.into()),
+            };
             let status = resp.status().as_u16();
-            let text_body = resp.text().await?;
-            if status == 401 && attempt == 0 {
+            let text_body = match resp.text().await {
+                Ok(t) => t,
+                Err(_) if can_retry_transient && !retried_transient => {
+                    retried_transient = true;
+                    tokio::time::sleep(crate::innertube::INNERTUBE_RETRY_BACKOFF).await;
+                    continue;
+                }
+                Err(e) => return Err(e.into()),
+            };
+            if status == 401 && !refreshed_token {
+                refreshed_token = true;
                 let mut auth = self.inner.auth.write();
                 if self.auth_generation() != auth_gen {
                     return Err(YtError::AuthFailed(
@@ -781,6 +802,14 @@ impl YtClient {
                 )));
             }
             if status >= 400 {
+                if can_retry_transient
+                    && !retried_transient
+                    && crate::innertube::is_retryable_innertube_status(status)
+                {
+                    retried_transient = true;
+                    tokio::time::sleep(crate::innertube::INNERTUBE_RETRY_BACKOFF).await;
+                    continue;
+                }
                 return Err(YtError::HttpStatus {
                     status,
                     url,
@@ -789,9 +818,6 @@ impl YtClient {
             }
             return Ok(serde_json::from_str(&text_body)?);
         }
-        Err(YtError::AuthFailed(
-            "YouTube TV refused credentials after token refresh".into(),
-        ))
     }
 
     async fn fetch_tv_account_info(&self) -> Result<AccountInfo> {
@@ -1090,21 +1116,24 @@ impl YtClient {
                 ch.selected = ch.page_id == page_id && ch.session_index == session_index;
             }
         }
+        self.bump_auth_generation();
         self.inner.history_removal_tokens.lock().clear();
         self.inner.studio_bootstrap.write().take();
         self.clear_stream_cache();
+        self.clear_page_cache();
         self.set_auth_dirty(true);
         Ok(acc)
     }
 
-    fn clear_stale_web_session_if_gen(&self, expected_gen: Option<u64>) -> bool {
-        {
+    fn clear_stale_web_session_if_gen(&self, expected_gen: Option<u64>) -> Option<u64> {
+        let new_gen = {
             let mut auth = self.inner.auth.write();
             if let Some(auth_gen) = expected_gen
                 && self.auth_generation() != auth_gen
             {
-                return false;
+                return None;
             }
+            let next_gen = self.bump_auth_generation();
             auth.web = None;
             auth.active_page_id = None;
             auth.channels.clear();
@@ -1112,17 +1141,19 @@ impl YtClient {
                 auth.account = None;
             }
             self.set_auth_dirty(true);
-        }
-        if expected_gen.is_none_or(|auth_gen| self.auth_generation() == auth_gen) {
+            next_gen
+        };
+        if self.auth_generation() == new_gen {
             self.inner.history_removal_tokens.lock().clear();
             self.inner.studio_bootstrap.write().take();
             self.clear_stream_cache();
+            self.clear_page_cache();
         }
-        true
+        Some(new_gen)
     }
 
-    fn clear_stale_web_session(&self) {
-        self.clear_stale_web_session_if_gen(None);
+    fn clear_stale_web_session(&self) -> Option<u64> {
+        self.clear_stale_web_session_if_gen(None)
     }
 
     async fn refresh_account_from_tv_if_present(&self, expected_gen: Option<u64>) {
@@ -1197,8 +1228,8 @@ impl YtClient {
                 Ok(true)
             }
             Err(YtError::AuthFailed(_) | YtError::AuthRequired(_)) => {
-                if self.clear_stale_web_session_if_gen(Some(auth_gen)) {
-                    self.refresh_account_from_tv_if_present(Some(auth_gen)).await;
+                if let Some(new_gen) = self.clear_stale_web_session_if_gen(Some(auth_gen)) {
+                    self.refresh_account_from_tv_if_present(Some(new_gen)).await;
                 }
                 Ok(false)
             }
@@ -1207,10 +1238,9 @@ impl YtClient {
     }
 
     pub async fn disconnect_web(&self) -> Result<()> {
-        let auth_gen = self.auth_generation();
         self.inner.studio_bootstrap.write().take();
-        self.clear_stale_web_session();
-        self.refresh_account_from_tv_if_present(Some(auth_gen)).await;
+        let new_gen = self.clear_stale_web_session();
+        self.refresh_account_from_tv_if_present(new_gen).await;
         Ok(())
     }
 
@@ -1295,49 +1325,82 @@ impl YtClient {
 
         let clean_ep = endpoint.trim_start_matches('/');
         let url = format!("{INNERTUBE_BASE}/{clean_ep}?prettyPrint=false");
-        let mut req = self
-            .http_client()
-            .post(&url)
-            .header("User-Agent", user_agent)
-            .header("Cookie", cookie)
-            .header("Authorization", authorization)
-            .header("Origin", YOUTUBE_ORIGIN)
-            .header("X-Origin", YOUTUBE_ORIGIN)
-            .header("Referer", "https://www.youtube.com/")
-            .header("X-Goog-AuthUser", web.session_index.to_string())
-            .header("X-Youtube-Bootstrap-Logged-In", "true")
-            .header("X-YouTube-Client-Name", client_id)
-            .header("X-YouTube-Client-Version", client_version);
-        if let Some(page_id) = on_behalf {
-            req = req.header("X-Goog-PageId", page_id);
-        }
-
-        let resp = req.json(&body).send().await?;
-        let status = resp.status().as_u16();
-        let text_body = resp.text().await?;
-        if status == 401 || status == 403 {
-            if status == 401 || clean_ep == "account/account_menu" {
-                tracing::warn!(
-                    status,
-                    endpoint = clean_ep,
-                    "YouTube web session rejected credentials"
-                );
-                self.clear_stale_web_session_if_gen(Some(auth_gen));
+        let can_retry = crate::innertube::is_idempotent_innertube_endpoint(clean_ep);
+        let mut retried = false;
+        loop {
+            if self.auth_generation() != auth_gen {
+                return Err(YtError::AuthFailed(
+                    "YouTube web session changed during request".into(),
+                ));
             }
-            return Err(YtError::AuthFailed(format!(
-                "YouTube refused the browser session (HTTP {status}). Connect it again."
-            )));
+            let mut req = self
+                .http_client()
+                .post(&url)
+                .header("User-Agent", user_agent)
+                .header("Cookie", &cookie)
+                .header("Authorization", &authorization)
+                .header("Origin", YOUTUBE_ORIGIN)
+                .header("X-Origin", YOUTUBE_ORIGIN)
+                .header("Referer", "https://www.youtube.com/")
+                .header("X-Goog-AuthUser", web.session_index.to_string())
+                .header("X-Youtube-Bootstrap-Logged-In", "true")
+                .header("X-YouTube-Client-Name", client_id)
+                .header("X-YouTube-Client-Version", client_version);
+            if let Some(page_id) = on_behalf {
+                req = req.header("X-Goog-PageId", page_id);
+            }
+
+            let resp = match req.json(&body).send().await {
+                Ok(r) => r,
+                Err(e) if can_retry && !retried && !e.is_builder() => {
+                    retried = true;
+                    tokio::time::sleep(crate::innertube::INNERTUBE_RETRY_BACKOFF).await;
+                    continue;
+                }
+                Err(e) => return Err(e.into()),
+            };
+            let status = resp.status().as_u16();
+            let text_body = match resp.text().await {
+                Ok(t) => t,
+                Err(_) if can_retry && !retried => {
+                    retried = true;
+                    tokio::time::sleep(crate::innertube::INNERTUBE_RETRY_BACKOFF).await;
+                    continue;
+                }
+                Err(e) => return Err(e.into()),
+            };
+            if status == 401 || status == 403 {
+                if status == 401 || clean_ep == "account/account_menu" {
+                    tracing::warn!(
+                        status,
+                        endpoint = clean_ep,
+                        "YouTube web session rejected credentials"
+                    );
+                    self.clear_stale_web_session_if_gen(Some(auth_gen));
+                }
+                return Err(YtError::AuthFailed(format!(
+                    "YouTube refused the browser session (HTTP {status}). Connect it again."
+                )));
+            }
+            if status >= 400 {
+                if can_retry
+                    && !retried
+                    && crate::innertube::is_retryable_innertube_status(status)
+                {
+                    retried = true;
+                    tokio::time::sleep(crate::innertube::INNERTUBE_RETRY_BACKOFF).await;
+                    continue;
+                }
+                return Err(YtError::HttpStatus {
+                    status,
+                    url,
+                    body: text_body.chars().take(300).collect(),
+                });
+            }
+            let parsed: Value = serde_json::from_str(&text_body)?;
+            self.maybe_capture_visitor(&parsed);
+            return Ok(parsed);
         }
-        if status >= 400 {
-            return Err(YtError::HttpStatus {
-                status,
-                url,
-                body: text_body.chars().take(300).collect(),
-            });
-        }
-        let parsed: Value = serde_json::from_str(&text_body)?;
-        self.maybe_capture_visitor(&parsed);
-        Ok(parsed)
     }
 
     pub async fn call_web_authed(&self, endpoint: &str, body: Value) -> Result<Value> {
@@ -3453,20 +3516,27 @@ pub(crate) fn resolve_live_chat_params(
     Ok(encode_live_chat_params(cid, video_id))
 }
 
-fn browse_id_to_notification_target(id: &str) -> NotificationTarget {
-    if let Some(list_id) = id.strip_prefix("VL") {
-        return NotificationTarget::Playlist(list_id.to_string());
+fn browse_id_to_notification_target(id: &str) -> Option<NotificationTarget> {
+    let trimmed = id.trim();
+    if trimmed.is_empty() || crate::json::is_promo_browse_id(trimmed) {
+        return None;
     }
-    if id.starts_with("PL")
-        || id.starts_with("OLAK5uy_")
-        || id.starts_with("RD")
-        || id.starts_with("UU")
-        || id.starts_with("WL")
-        || id.starts_with("LL")
+    if let Some(list_id) = trimmed.strip_prefix("VL") {
+        if list_id.is_empty() || crate::json::is_promo_browse_id(list_id) {
+            return None;
+        }
+        return Some(NotificationTarget::Playlist(list_id.to_string()));
+    }
+    if trimmed.starts_with("PL")
+        || trimmed.starts_with("OLAK5uy_")
+        || trimmed.starts_with("RD")
+        || trimmed.starts_with("UU")
+        || trimmed.starts_with("WL")
+        || trimmed.starts_with("LL")
     {
-        return NotificationTarget::Playlist(id.to_string());
+        return Some(NotificationTarget::Playlist(trimmed.to_string()));
     }
-    NotificationTarget::Channel(id.to_string())
+    Some(NotificationTarget::Channel(trimmed.to_string()))
 }
 
 fn parse_notification_target(ep: &Value) -> Option<NotificationTarget> {
@@ -3489,7 +3559,7 @@ fn parse_notification_target(ep: &Value) -> Option<NotificationTarget> {
             .pointer("/browseEndpoint/browseId")
             .and_then(Value::as_str)
         {
-            return Some(browse_id_to_notification_target(id));
+            return browse_id_to_notification_target(id);
         }
         if let Some(u) = cmd.pointer("/urlEndpoint/url").and_then(Value::as_str) {
             return Some(NotificationTarget::Url(u.to_string()));
@@ -3525,7 +3595,7 @@ fn parse_notification_target(ep: &Value) -> Option<NotificationTarget> {
         .and_then(|be| be.get("browseId"))
         .and_then(Value::as_str)
     {
-        return Some(browse_id_to_notification_target(id));
+        return browse_id_to_notification_target(id);
     }
     find(ep, "urlEndpoint")
         .and_then(|ue| ue.get("url"))
@@ -3578,6 +3648,13 @@ fn parse_notifications_response(r: &Value) -> (Vec<NotificationItem>, Option<Str
     find_all(r, "notificationRenderer", &mut nodes);
     let mut items = Vec::with_capacity(nodes.len());
     for nr in nodes {
+        if crate::json::is_ad(nr) {
+            continue;
+        }
+        let nav = nr.get("navigationEndpoint");
+        if nav.is_some_and(crate::json::is_promo_or_non_watch_command) {
+            continue;
+        }
         let title = opt_text(nr.get("shortMessage"))
             .or_else(|| opt_text(nr.get("primaryText")))
             .unwrap_or_default();
@@ -3592,9 +3669,7 @@ fn parse_notifications_response(r: &Value) -> (Vec<NotificationItem>, Option<Str
         let sent_time = opt_text(nr.get("sentTimeText"));
         let channel_avatar = nr.get("thumbnail").and_then(small_thumb);
         let thumbnail = nr.get("videoThumbnail").and_then(best_thumb);
-        let target = nr
-            .get("navigationEndpoint")
-            .and_then(parse_notification_target);
+        let target = nav.and_then(parse_notification_target);
         let video_id = match &target {
             Some(NotificationTarget::Video(id)) | Some(NotificationTarget::Short(id)) => {
                 Some(id.clone())
@@ -5741,5 +5816,108 @@ youtube.com\tFALSE\t/\tTRUE\t1800000000\tSID\tsid_val
 
         let missing = json!({ "items": [{ "id": "abc" }] });
         assert_eq!(extract_continuation(&missing), None);
+    }
+
+    #[test]
+    fn notifications_skip_ad_and_promo_targets() {
+        for promo_id in [
+            "SPunlimited",
+            "SPunlimited_offer",
+            "FEpremium",
+            "SPyoutube_premium",
+            "FEcommerce",
+            "FEstorefront",
+        ] {
+            assert_eq!(browse_id_to_notification_target(promo_id), None);
+            let ep = json!({ "browseEndpoint": { "browseId": promo_id } });
+            assert_eq!(parse_notification_target(&ep), None);
+        }
+
+        let raw = json!({
+            "actions": [{
+                "openPopupAction": {
+                    "popup": {
+                        "multiPageMenuRenderer": {
+                            "sections": [{
+                                "multiPageMenuNotificationSectionRenderer": {
+                                    "items": [
+                                        {
+                                            "notificationRenderer": {
+                                                "notificationId": "promo_1",
+                                                "shortMessage": { "simpleText": "Try YouTube Premium" },
+                                                "navigationEndpoint": {
+                                                    "browseEndpoint": { "browseId": "SPunlimited_trial" }
+                                                }
+                                            }
+                                        },
+                                        {
+                                            "notificationRenderer": {
+                                                "notificationId": "promo_2",
+                                                "shortMessage": { "simpleText": "Special offer" },
+                                                "navigationEndpoint": {
+                                                    "ypcGetOffersEndpoint": { "params": "abc" }
+                                                }
+                                            }
+                                        },
+                                        {
+                                            "notificationRenderer": {
+                                                "notificationId": "ad_1",
+                                                "shortMessage": { "simpleText": "Sponsored" },
+                                                "promoId": "promo_xyz",
+                                                "navigationEndpoint": {
+                                                    "watchEndpoint": { "videoId": "dQw4w9WgXcQ" }
+                                                }
+                                            }
+                                        },
+                                        {
+                                            "notificationRenderer": {
+                                                "notificationId": "ok_1",
+                                                "shortMessage": { "simpleText": "Real upload" },
+                                                "navigationEndpoint": {
+                                                    "watchEndpoint": { "videoId": "dQw4w9WgXcQ" }
+                                                }
+                                            }
+                                        }
+                                    ]
+                                }
+                            }]
+                        }
+                    }
+                }
+            }]
+        });
+        let (items, _) = parse_notifications_response(&raw);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].id, "ok_1");
+        assert_eq!(
+            items[0].target,
+            Some(NotificationTarget::Video("dQw4w9WgXcQ".into()))
+        );
+    }
+
+    #[test]
+    fn clear_stale_web_session_clears_page_cache_and_bumps_generation() {
+        let client = YtClient::new(Default::default()).unwrap();
+        client.load_auth_session(AuthSession {
+            web: Some(WebCookieSession {
+                cookies: BTreeMap::from([
+                    ("SAPISID".into(), "s".into()),
+                    ("SID".into(), "d".into()),
+                ]),
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        let gen_before = client.auth_generation();
+        client.page_cache_put("home".into(), crate::PageCacheValue::Page(Page::default()));
+        assert!(client.page_cache_get("home").is_some());
+
+        let next_gen = client.clear_stale_web_session_if_gen(Some(gen_before));
+        assert_eq!(next_gen, Some(gen_before + 1));
+        assert_eq!(client.auth_generation(), gen_before + 1);
+        assert!(client.page_cache_get("home").is_none());
+        assert!(!client.has_web_auth());
+
+        assert_eq!(client.clear_stale_web_session_if_gen(Some(gen_before)), None);
     }
 }

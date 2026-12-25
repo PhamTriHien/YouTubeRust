@@ -80,6 +80,13 @@ pub struct FeedSnapshot {
     pub updated_at: std::time::Instant,
 }
 
+#[derive(Clone, Debug)]
+pub struct FeedSnapshotEntry {
+    pub snap: FeedSnapshot,
+    pub region: String,
+    pub language: String,
+}
+
 #[derive(Clone)]
 pub struct AppContext {
     pub store: Arc<Store>,
@@ -90,34 +97,45 @@ pub struct AppContext {
     pub uploads: Arc<UploadManager>,
     pub rt: Arc<tokio::runtime::Runtime>,
     pub network_gen: Arc<tokio::sync::watch::Sender<u64>>,
-    pub feed_snapshots: Arc<parking_lot::Mutex<std::collections::HashMap<String, FeedSnapshot>>>,
+    pub feed_snapshots:
+        Arc<parking_lot::Mutex<std::collections::HashMap<String, FeedSnapshotEntry>>>,
+    pub startup_warning: Arc<parking_lot::Mutex<Option<&'static str>>>,
 }
 
 impl AppContext {
     pub fn get_feed_snapshot(&self, key: &str, auth_ver: u64) -> Option<FeedSnapshot> {
+        let st = self.store.settings_snapshot();
         let guard = self.feed_snapshots.lock();
-        let snap = guard.get(key)?;
-        if snap.auth_ver == auth_ver
-            && snap.updated_at.elapsed() < std::time::Duration::from_secs(300)
+        let entry = guard.get(key)?;
+        if entry.snap.auth_ver == auth_ver
+            && entry.region == st.region
+            && entry.language == st.language
+            && entry.snap.updated_at.elapsed() < std::time::Duration::from_secs(300)
         {
-            Some(snap.clone())
+            Some(entry.snap.clone())
         } else {
             None
         }
     }
 
     pub fn put_feed_snapshot(&self, key: String, snap: FeedSnapshot) {
+        let st = self.store.settings_snapshot();
+        let entry = FeedSnapshotEntry {
+            snap,
+            region: st.region.clone(),
+            language: st.language.clone(),
+        };
         let mut guard = self.feed_snapshots.lock();
         if !guard.contains_key(&key)
             && guard.len() >= 12
             && let Some(oldest_key) = guard
                 .iter()
-                .min_by_key(|(_, v)| v.updated_at)
+                .min_by_key(|(_, v)| v.snap.updated_at)
                 .map(|(k, _)| k.clone())
         {
             guard.remove(&oldest_key);
         }
-        guard.insert(key, snap);
+        guard.insert(key, entry);
     }
 
     pub fn clear_feed_snapshots(&self) {
@@ -150,10 +168,13 @@ impl AppContext {
 
     pub fn refresh_network_on_change(&self, system_proxy_override: Option<Option<String>>) {
         self.reset_network_state(system_proxy_override);
+        self.clear_feed_snapshots();
+        self.proxy.clear_remote_entries();
         self.network_gen.send_modify(|v| *v = v.wrapping_add(1));
     }
 
     pub fn apply_settings(&self, f: impl FnOnce(&mut Settings)) -> Settings {
+        let prev = self.store.settings_snapshot();
         let updated = match self.store.update_settings(f) {
             Ok(s) => s,
             Err(err) => {
@@ -161,11 +182,18 @@ impl AppContext {
                 self.store.settings_snapshot()
             }
         };
+        let feed_invalidated = prev.region != updated.region
+            || prev.language != updated.language
+            || prev.hide_shorts != updated.hide_shorts
+            || prev.proxy != updated.proxy;
         let cfg = settings_to_client_config(&updated);
         if let Err(err) = self.yt.update_config(cfg) {
             tracing::warn!(error = %err, "failed to update HTTP client configuration");
         } else {
             self.sync_http_clients();
+        }
+        if feed_invalidated {
+            self.clear_feed_snapshots();
         }
         (*updated).clone()
     }
@@ -177,6 +205,7 @@ pub struct NavState {
     pub index: Signal<usize>,
     pub settings: Signal<Settings>,
     pub sidebar_collapsed: Signal<bool>,
+    pub mobile_search_open: Signal<bool>,
     pub subs_ver: Signal<u64>,
     pub playlists_ver: Signal<u64>,
     pub home_refresh_tick: Signal<u64>,
@@ -458,6 +487,7 @@ pub struct PlayerState {
     pub active: Signal<Option<ActiveMedia>>,
     pub theater: Signal<bool>,
     pub force_mini: Signal<bool>,
+    pub keep_mini_once: Signal<bool>,
     pub loop_playback: Signal<bool>,
     pub muted: Signal<bool>,
     pub is_fullscreen: Signal<bool>,
@@ -591,6 +621,113 @@ fn build_random_order(len: usize) -> Vec<usize> {
     }
     order
 }
+
+fn shuffle_insert_next(
+    order: &mut Vec<usize>,
+    shuffle_pos: &mut usize,
+    existing_idx: Option<usize>,
+    dst_idx: usize,
+    queue_detached: bool,
+) {
+    if let Some(existing) = existing_idx {
+        if let Some(old_spos) = order.iter().position(|&x| x == existing) {
+            order.remove(old_spos);
+            if old_spos < *shuffle_pos {
+                *shuffle_pos = shuffle_pos.saturating_sub(1);
+            }
+        }
+        for entry in order.iter_mut() {
+            let after_rm = if *entry > existing {
+                *entry - 1
+            } else {
+                *entry
+            };
+            *entry = if after_rm >= dst_idx {
+                after_rm + 1
+            } else {
+                after_rm
+            };
+        }
+    } else {
+        for entry in order.iter_mut() {
+            if *entry >= dst_idx {
+                *entry += 1;
+            }
+        }
+    }
+
+    if order.is_empty() {
+        order.push(dst_idx);
+        *shuffle_pos = 0;
+    } else {
+        let insert_at = if queue_detached {
+            (*shuffle_pos).min(order.len())
+        } else {
+            (*shuffle_pos + 1).min(order.len())
+        };
+        order.insert(insert_at, dst_idx);
+    }
+}
+
+fn shuffle_remove_at(order: &mut Vec<usize>, shuffle_pos: &mut usize, idx: usize) {
+    let removed_spos = order.iter().position(|&x| x == idx);
+    if let Some(sp) = removed_spos {
+        order.remove(sp);
+        if order.is_empty() {
+            *shuffle_pos = 0;
+        } else if sp < *shuffle_pos {
+            *shuffle_pos = shuffle_pos.saturating_sub(1);
+        }
+    }
+    for entry in order.iter_mut() {
+        if *entry > idx {
+            *entry -= 1;
+        }
+    }
+}
+
+fn shuffle_place_at_end(order: &mut Vec<usize>, shuffle_pos: &mut usize, idx: usize) {
+    order.retain(|&x| x != idx);
+    order.push(idx);
+    *shuffle_pos = order.len().saturating_sub(1);
+}
+
+fn shuffle_next_slot(
+    order: &[usize],
+    pos: usize,
+    q_len: usize,
+    cur: usize,
+    repeat_mode: u8,
+    detached: bool,
+) -> Option<(usize, Option<usize>)> {
+    if q_len == 0 {
+        return None;
+    }
+    if order.len() == q_len {
+        if detached && pos < order.len() {
+            return Some((order[pos], Some(pos)));
+        }
+        if !detached && pos + 1 < order.len() {
+            return Some((order[pos + 1], Some(pos + 1)));
+        }
+        if repeat_mode == 1 && !order.is_empty() {
+            return Some((order[0], Some(0)));
+        }
+        return None;
+    }
+    if detached && cur < q_len {
+        return Some((cur, None));
+    }
+    if let Some(next_idx) = (0..q_len).find(|&i| i != cur) {
+        return Some((next_idx, None));
+    }
+    if repeat_mode == 1 {
+        return Some((0, None));
+    }
+    None
+}
+
+type NextCandidate = (usize, VideoItem, Option<String>, bool, Option<usize>);
 
 impl PlayerState {
     pub fn active_video_id(&self) -> Option<String> {
@@ -780,6 +917,53 @@ impl PlayerState {
         self.load_epoch.set(next);
     }
 
+    pub fn ensure_active_in_watch_queue(&mut self) {
+        let active_video = {
+            let mut active = self.active.write();
+            let Some(a) = active.as_mut() else {
+                return;
+            };
+            a.video.is_short = false;
+            a.video.clone()
+        };
+        self.queue_detached.set(false);
+        let (target_idx, inserted_new, old_len) = {
+            let mut q = self.queue.write();
+            let prev_len = q.len();
+            if let Some(pos) = q.iter().position(|v| v.id == active_video.id) {
+                self.queue_index.set(pos);
+                (pos, false, prev_len)
+            } else if q.is_empty() {
+                q.push(active_video);
+                self.queue_index.set(0);
+                (0, true, prev_len)
+            } else {
+                let insert_at = (*self.queue_index.peek() + 1).min(q.len());
+                q.insert(insert_at, active_video);
+                self.queue_index.set(insert_at);
+                (insert_at, true, prev_len)
+            }
+        };
+        if *self.shuffle.peek() {
+            let q_len = self.queue.read().len();
+            if inserted_new && self.shuffle_order.peek().len() == old_len {
+                let mut order = self.shuffle_order.write();
+                let mut pos = *self.shuffle_pos.peek();
+                shuffle_insert_next(&mut order, &mut pos, None, target_idx, false);
+                if let Some(new_pos) = order.iter().position(|&x| x == target_idx) {
+                    pos = new_pos;
+                }
+                drop(order);
+                self.shuffle_pos.set(pos);
+            } else if let Some(pos) = self.shuffle_order.read().iter().position(|&x| x == target_idx) {
+                self.shuffle_pos.set(pos);
+            } else {
+                self.shuffle_order.set(build_shuffled_order(q_len, target_idx));
+                self.shuffle_pos.set(0);
+            }
+        }
+    }
+
     pub fn sync_playlist_queue(&mut self, videos: Vec<VideoItem>, active_id: &str) {
         if videos.is_empty() {
             return;
@@ -857,30 +1041,52 @@ impl PlayerState {
             self.open_video(v, None);
             return;
         }
-        let (dst_idx, adj_cur) = {
+        let detached = *self.queue_detached.peek();
+        let (existing_idx, dst_idx, adj_cur, old_len, new_len) = {
             let mut q = self.queue.write();
+            let old_len = q.len();
             let cur = *self.queue_index.peek();
             if let Some(existing) = q.iter().position(|x| x.id == v.id) {
-                if existing == cur {
+                if existing == cur && !detached {
                     return;
                 }
                 let removed = q.remove(existing);
                 let adj_cur = if existing < cur { cur - 1 } else { cur };
                 self.queue_index.set(adj_cur);
-                let dst = (adj_cur + 1).min(q.len());
+                let dst = if detached {
+                    adj_cur.min(q.len())
+                } else {
+                    (adj_cur + 1).min(q.len())
+                };
                 q.insert(dst, removed);
-                (dst, adj_cur)
+                (Some(existing), dst, adj_cur, old_len, q.len())
             } else {
-                let dst = (cur + 1).min(q.len());
+                let dst = if detached {
+                    cur.min(q.len())
+                } else {
+                    (cur + 1).min(q.len())
+                };
                 q.insert(dst, v);
-                (dst, cur)
+                (None, dst, cur, old_len, q.len())
             }
         };
         if *self.shuffle.peek() {
-            let len = self.queue.read().len();
-            self.shuffle_order.set(build_shuffled_order(len, adj_cur));
-            self.shuffle_pos.set(0);
-            let _ = dst_idx;
+            if self.shuffle_order.peek().len() == old_len {
+                let mut order = self.shuffle_order.write();
+                let mut pos = *self.shuffle_pos.peek();
+                shuffle_insert_next(&mut order, &mut pos, existing_idx, dst_idx, detached);
+                drop(order);
+                self.shuffle_pos.set(pos);
+            } else {
+                let mut order = build_shuffled_order(new_len, adj_cur);
+                if let Some(sp) = order.iter().position(|&x| x == dst_idx) {
+                    order.remove(sp);
+                    let ins = if detached { 0 } else { 1.min(order.len()) };
+                    order.insert(ins, dst_idx);
+                }
+                self.shuffle_order.set(order);
+                self.shuffle_pos.set(0);
+            }
         }
     }
 
@@ -909,11 +1115,12 @@ impl PlayerState {
     }
 
     pub fn remove_queue_at(&mut self, idx: usize) {
-        let new_len = {
+        let (old_len, new_len) = {
             let mut q = self.queue.write();
             if idx >= q.len() {
                 return;
             }
+            let old_len = q.len();
             q.remove(idx);
             let cur = *self.queue_index.peek();
             if q.is_empty() {
@@ -925,12 +1132,23 @@ impl PlayerState {
                 self.queue_index.set(cur.min(q.len() - 1));
                 self.queue_detached.set(true);
             }
-            q.len()
+            (old_len, q.len())
         };
         if *self.shuffle.peek() {
-            let cur = *self.queue_index.peek();
-            self.shuffle_order.set(build_shuffled_order(new_len, cur));
-            self.shuffle_pos.set(0);
+            if new_len == 0 {
+                self.shuffle_order.set(Vec::new());
+                self.shuffle_pos.set(0);
+            } else if self.shuffle_order.peek().len() == old_len {
+                let mut order = self.shuffle_order.write();
+                let mut pos = *self.shuffle_pos.peek();
+                shuffle_remove_at(&mut order, &mut pos, idx);
+                drop(order);
+                self.shuffle_pos.set(pos);
+            } else {
+                let cur = *self.queue_index.peek();
+                self.shuffle_order.set(build_shuffled_order(new_len, cur));
+                self.shuffle_pos.set(0);
+            }
         }
     }
 
@@ -1016,22 +1234,16 @@ impl PlayerState {
         let cur = *self.queue_index.peek();
         let rep = *self.repeat_mode.peek();
         let shuf = *self.shuffle.peek();
+        let detached = *self.queue_detached.peek();
 
         if !q.is_empty() {
-            if shuf && q.len() > 1 {
+            if shuf {
                 let order = self.shuffle_order.read();
                 let pos = *self.shuffle_pos.peek();
-                if order.len() == q.len() {
-                    if pos + 1 < order.len() || (rep == 1 && !order.is_empty()) {
-                        return true;
-                    }
-                } else if (0..q.len()).any(|i| i != cur) {
+                if shuffle_next_slot(&order, pos, q.len(), cur, rep, detached).is_some() {
                     return true;
                 }
-            } else if (*self.queue_detached.peek() && !shuf && cur < q.len())
-                || cur + 1 < q.len()
-                || rep == 1
-            {
+            } else if (detached && cur < q.len()) || cur + 1 < q.len() || rep == 1 {
                 return true;
             }
         }
@@ -1060,41 +1272,36 @@ impl PlayerState {
         false
     }
 
-    pub fn next_candidate(&self, autoplay_related: bool, hide_shorts: bool) -> Option<(usize, VideoItem, Option<String>)> {
+    fn next_candidate_internal(
+        &self,
+        autoplay_related: bool,
+        hide_shorts: bool,
+    ) -> Option<NextCandidate> {
         let q = self.queue.read();
         let cur = *self.queue_index.peek();
         let rep = *self.repeat_mode.peek();
         let shuf = *self.shuffle.peek();
+        let detached = *self.queue_detached.peek();
         let cur_pl = self.active.read().as_ref().and_then(|a| a.playlist_id.clone());
 
         if !q.is_empty() {
-            if shuf && q.len() > 1 {
+            if shuf {
                 let order = self.shuffle_order.read();
                 let pos = *self.shuffle_pos.peek();
-                if order.len() == q.len() {
-                    if pos + 1 < order.len() {
-                        let next_idx = order[pos + 1];
-                        return Some((next_idx, q[next_idx].clone(), cur_pl));
-                    }
-                    if rep == 1 && !order.is_empty() {
-                        let next_idx = order[0];
-                        return Some((next_idx, q[next_idx].clone(), cur_pl));
-                    }
-                } else {
-                    let candidates: Vec<usize> = (0..q.len()).filter(|i| *i != cur).collect();
-                    if let Some(&next_idx) = candidates.first() {
-                        return Some((next_idx, q[next_idx].clone(), cur_pl));
-                    }
+                if let Some((next_idx, next_spos)) =
+                    shuffle_next_slot(&order, pos, q.len(), cur, rep, detached)
+                {
+                    return Some((next_idx, q[next_idx].clone(), cur_pl, true, next_spos));
                 }
             } else {
-                if *self.queue_detached.peek() && !shuf && cur < q.len() {
-                    return Some((cur, q[cur].clone(), cur_pl));
+                if detached && cur < q.len() {
+                    return Some((cur, q[cur].clone(), cur_pl, true, None));
                 }
                 if cur + 1 < q.len() {
-                    return Some((cur + 1, q[cur + 1].clone(), cur_pl));
+                    return Some((cur + 1, q[cur + 1].clone(), cur_pl, true, None));
                 }
                 if rep == 1 {
-                    return Some((0, q[0].clone(), cur_pl));
+                    return Some((0, q[0].clone(), cur_pl, true, None));
                 }
             }
         }
@@ -1112,47 +1319,69 @@ impl PlayerState {
                 && let Some(pos) = pl.items.iter().position(|v| v.id == active.video.id)
                 && let Some(next_v) = pl.items.get(pos + 1)
             {
-                return Some((cur + 1, next_v.clone(), Some(pl.id.clone())));
+                return Some((cur + 1, next_v.clone(), Some(pl.id.clone()), false, None));
             }
             for it in &watch.related {
                 if let yt_core::Item::Video(v) = it
                     && v.id != active.video.id
                     && !(hide_shorts && v.is_short)
                 {
-                    return Some((cur + 1, v.clone(), None));
+                    return Some((cur + 1, v.clone(), None, false, None));
                 }
             }
         }
         None
     }
 
+    pub fn next_candidate(
+        &self,
+        autoplay_related: bool,
+        hide_shorts: bool,
+    ) -> Option<(usize, VideoItem, Option<String>)> {
+        self.next_candidate_internal(autoplay_related, hide_shorts)
+            .map(|(idx, vid, pl, _, _)| (idx, vid, pl))
+    }
+
     pub fn advance_next(&mut self, autoplay_related: bool, hide_shorts: bool) -> Option<VideoItem> {
-        let (idx, vid, pl) = self.next_candidate(autoplay_related, hide_shorts)?;
+        let (idx, vid, pl, from_queue, target_spos) =
+            self.next_candidate_internal(autoplay_related, hide_shorts)?;
         let shuf = *self.shuffle.peek();
-        if shuf {
-            let order_len = self.shuffle_order.read().len();
-            let q_len = self.queue.read().len();
-            if order_len == q_len && order_len > 1 {
-                let next_pos = (*self.shuffle_pos.peek() + 1) % order_len;
-                self.shuffle_pos.set(next_pos);
+        if from_queue {
+            self.queue_index.set(idx);
+            if shuf {
+                if let Some(spos) = target_spos {
+                    self.shuffle_pos.set(spos);
+                } else {
+                    let q_len = self.queue.read().len();
+                    self.shuffle_order.set(build_shuffled_order(q_len, idx));
+                    self.shuffle_pos.set(0);
+                }
             }
-        }
-        {
+        } else {
             let mut q = self.queue.write();
-            if idx < q.len() && q[idx].id == vid.id {
-                self.queue_index.set(idx);
-            } else if let Some(existing) = q.iter().position(|x| x.id == vid.id) {
+            if let Some(existing) = q.iter().position(|x| x.id == vid.id) {
                 self.queue_index.set(existing);
-            } else if !q.iter().any(|x| x.id == vid.id) {
+                if shuf {
+                    let q_len = q.len();
+                    let mut order = self.shuffle_order.write();
+                    if order.len() != q_len {
+                        *order = build_shuffled_order(q_len, existing);
+                    }
+                    let mut pos = *self.shuffle_pos.peek();
+                    shuffle_place_at_end(&mut order, &mut pos, existing);
+                    drop(order);
+                    self.shuffle_pos.set(pos);
+                }
+            } else {
                 q.push(vid.clone());
-                self.queue_index.set(q.len() - 1);
+                let new_i = q.len() - 1;
+                self.queue_index.set(new_i);
                 if shuf {
                     let mut order = self.shuffle_order.write();
-                    let new_i = q.len() - 1;
-                    if !order.contains(&new_i) {
-                        order.push(new_i);
-                    }
-                    self.shuffle_pos.set(order.len().saturating_sub(1));
+                    let mut pos = *self.shuffle_pos.peek();
+                    shuffle_place_at_end(&mut order, &mut pos, new_i);
+                    drop(order);
+                    self.shuffle_pos.set(pos);
                 }
             }
         }
@@ -1199,7 +1428,7 @@ impl PlayerState {
         let prev_idx = if shuf {
             let order = self.shuffle_order.read();
             let pos = *self.shuffle_pos.peek();
-            if pos > 0 && pos < order.len() {
+            if pos > 0 && pos <= order.len() {
                 drop(order);
                 self.shuffle_pos.set(pos - 1);
                 Some(self.shuffle_order.read()[pos - 1])
@@ -1310,8 +1539,88 @@ impl PlayerState {
         self.current_time.set(0.0);
         self.duration.set(0.0);
         self.force_mini.set(false);
+        self.keep_mini_once.set(false);
         self.sleep_timer_end.set(None);
         self.sleep_timer_end_of_video.set(false);
         self.queue_detached.set(false);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shuffle_insert_next_new_item_plays_next_without_requeuing_played() {
+        let mut order = vec![2, 0, 3, 1];
+        let mut pos = 1;
+        shuffle_insert_next(&mut order, &mut pos, None, 1, false);
+        assert_eq!(pos, 1);
+        assert_eq!(order, vec![3, 0, 1, 4, 2]);
+        assert_eq!(shuffle_next_slot(&order, pos, 5, 0, 0, false), Some((1, Some(2))));
+    }
+
+    #[test]
+    fn shuffle_insert_next_existing_played_item_moves_next_and_adjusts_pos() {
+        let mut order = vec![0, 3, 1, 2];
+        let mut pos = 1;
+        shuffle_insert_next(&mut order, &mut pos, Some(0), 3, false);
+        assert_eq!(pos, 0);
+        assert_eq!(order, vec![2, 3, 0, 1]);
+        assert_eq!(shuffle_next_slot(&order, pos, 4, 2, 0, false), Some((3, Some(1))));
+    }
+
+    #[test]
+    fn shuffle_insert_next_existing_upcoming_item_moves_next() {
+        let mut order = vec![0, 3, 1, 2];
+        let mut pos = 1;
+        shuffle_insert_next(&mut order, &mut pos, Some(2), 3, false);
+        assert_eq!(pos, 1);
+        assert_eq!(order, vec![0, 2, 3, 1]);
+        assert_eq!(shuffle_next_slot(&order, pos, 4, 2, 0, false), Some((3, Some(2))));
+    }
+
+    #[test]
+    fn shuffle_insert_next_when_detached_places_at_current_slot() {
+        let mut order = vec![0, 1];
+        let mut pos = 1;
+        shuffle_insert_next(&mut order, &mut pos, None, 2, true);
+        assert_eq!(pos, 1);
+        assert_eq!(order, vec![0, 2, 1]);
+        assert_eq!(shuffle_next_slot(&order, pos, 3, 1, 0, true), Some((2, Some(1))));
+    }
+
+    #[test]
+    fn shuffle_remove_at_before_and_at_pos_preserves_order_and_detached_next() {
+        let mut order = vec![2, 0, 1];
+        let mut pos = 1;
+        shuffle_remove_at(&mut order, &mut pos, 2);
+        assert_eq!(order, vec![0, 1]);
+        assert_eq!(pos, 0);
+
+        let mut order2 = vec![2, 0, 1];
+        let mut pos2 = 1;
+        shuffle_remove_at(&mut order2, &mut pos2, 0);
+        assert_eq!(order2, vec![1, 0]);
+        assert_eq!(pos2, 1);
+        assert_eq!(shuffle_next_slot(&order2, pos2, 2, 0, 0, true), Some((0, Some(1))));
+
+        let mut order3 = vec![0, 1];
+        let mut pos3 = 0;
+        shuffle_remove_at(&mut order3, &mut pos3, 0);
+        assert_eq!(order3, vec![0]);
+        assert_eq!(pos3, 0);
+        assert_eq!(shuffle_next_slot(&order3, pos3, 1, 0, 0, true), Some((0, Some(0))));
+    }
+
+    #[test]
+    fn shuffle_place_at_end_avoids_repeat_all_wrap_on_autoplay() {
+        let mut order = vec![2, 0, 1];
+        let mut pos = 2;
+        shuffle_place_at_end(&mut order, &mut pos, 2);
+        assert_eq!(order, vec![0, 1, 2]);
+        assert_eq!(pos, 2);
+        assert_eq!(shuffle_next_slot(&order, pos, 3, 2, 0, false), None);
+        assert_eq!(shuffle_next_slot(&order, pos, 3, 2, 1, false), Some((0, Some(0))));
     }
 }

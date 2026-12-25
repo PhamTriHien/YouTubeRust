@@ -23,6 +23,8 @@ import android.net.ProxyInfo
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.provider.OpenableColumns
 import android.provider.Settings
 import android.util.Rational
@@ -66,6 +68,9 @@ class MainActivity : WryActivity() {
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
 
     private val networkCacheLock = Any()
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private var pendingNetworkNotify: Runnable? = null
+    private var hasEstablishedNetwork = false
 
     @Volatile
     private var lastNetworkFingerprint: String? = null
@@ -125,44 +130,52 @@ class MainActivity : WryActivity() {
         try {
             val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
             if (cm != null) {
+                synchronized(networkCacheLock) {
+                    hasEstablishedNetwork = cm.activeNetwork == null
+                }
                 val callback = object : ConnectivityManager.NetworkCallback() {
                     override fun onAvailable(network: Network) {
-                        notifyNetworkChange(cm, network, null, null, false)
                     }
 
                     override fun onCapabilitiesChanged(
                         network: Network,
                         networkCapabilities: NetworkCapabilities
                     ) {
-                        val cachedLp = synchronized(networkCacheLock) {
+                        synchronized(networkCacheLock) {
                             lastNetworkCaps = networkCapabilities
                             lastNetworkCapsNetwork = network
-                            if (lastLinkPropertiesNetwork == network) lastLinkProperties else null
                         }
-                        notifyNetworkChange(cm, network, networkCapabilities, cachedLp, false)
+                        scheduleNetworkNotify(cm, network)
                     }
 
                     override fun onLinkPropertiesChanged(
                         network: Network,
                         linkProperties: LinkProperties
                     ) {
-                        val cachedCaps = synchronized(networkCacheLock) {
+                        synchronized(networkCacheLock) {
                             lastLinkProperties = linkProperties
                             lastLinkPropertiesNetwork = network
-                            if (lastNetworkCapsNetwork == network) lastNetworkCaps else null
                         }
-                        notifyNetworkChange(cm, network, cachedCaps, linkProperties, false)
+                        scheduleNetworkNotify(cm, network)
                     }
 
                     override fun onLost(network: Network) {
+                        var lostTracked = false
                         synchronized(networkCacheLock) {
                             if (lastLinkPropertiesNetwork == network) {
                                 lastLinkProperties = null
                                 lastLinkPropertiesNetwork = null
+                                lostTracked = true
                             }
                             if (lastNetworkCapsNetwork == network) {
                                 lastNetworkCaps = null
                                 lastNetworkCapsNetwork = null
+                                lostTracked = true
+                            }
+                            if (lostTracked || (lastLinkPropertiesNetwork == null && lastNetworkCapsNetwork == null)) {
+                                lastNetworkFingerprint = null
+                                pendingNetworkNotify?.let { mainHandler.removeCallbacks(it) }
+                                pendingNetworkNotify = null
                             }
                         }
                     }
@@ -273,10 +286,14 @@ class MainActivity : WryActivity() {
         networkCallback = null
         connectivityManager = null
         synchronized(networkCacheLock) {
+            pendingNetworkNotify?.let { mainHandler.removeCallbacks(it) }
+            pendingNetworkNotify = null
             lastLinkProperties = null
             lastLinkPropertiesNetwork = null
             lastNetworkCaps = null
             lastNetworkCapsNetwork = null
+            lastNetworkFingerprint = null
+            hasEstablishedNetwork = false
         }
         lastPipPlaying = null
         lastPipAudioOnly = null
@@ -352,25 +369,38 @@ class MainActivity : WryActivity() {
         return "$handle|$hasVpn|$hasWifi|$hasCell|$proxyUrl|$addrs"
     }
 
+    private fun scheduleNetworkNotify(cm: ConnectivityManager, network: Network) {
+        lateinit var task: Runnable
+        task = Runnable {
+            val snapshot = synchronized(networkCacheLock) {
+                if (pendingNetworkNotify === task) {
+                    pendingNetworkNotify = null
+                }
+                if (lastNetworkCapsNetwork == network && lastLinkPropertiesNetwork == network) {
+                    Pair(lastNetworkCaps, lastLinkProperties)
+                } else {
+                    null
+                }
+            } ?: return@Runnable
+            val caps = snapshot.first ?: return@Runnable
+            val linkProps = snapshot.second ?: return@Runnable
+            notifyNetworkChange(cm, network, caps, linkProps)
+        }
+        synchronized(networkCacheLock) {
+            pendingNetworkNotify?.let { mainHandler.removeCallbacks(it) }
+            pendingNetworkNotify = task
+        }
+        mainHandler.postDelayed(task, 300L)
+    }
+
     private fun notifyNetworkChange(
         cm: ConnectivityManager,
-        network: Network?,
-        networkCapabilities: NetworkCapabilities?,
-        linkProperties: LinkProperties?,
-        isLost: Boolean
+        network: Network,
+        caps: NetworkCapabilities,
+        linkProps: LinkProperties
     ) {
-        if (isLost || network == null) return
-        val caps = networkCapabilities ?: try {
-            cm.getNetworkCapabilities(network)?.also { fetched ->
-                synchronized(networkCacheLock) {
-                    lastNetworkCaps = fetched
-                    lastNetworkCapsNetwork = network
-                }
-            }
-        } catch (_: Exception) {
-            null
-        }
-        if (caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) != true) {
+        if (isFinishing || isDestroyed) return
+        if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) {
             return
         }
         val proxyUrl = try {
@@ -378,24 +408,20 @@ class MainActivity : WryActivity() {
         } catch (_: Exception) {
             ""
         }
-        val linkProps = linkProperties ?: try {
-            cm.getLinkProperties(network)?.also { fetched ->
-                synchronized(networkCacheLock) {
-                    lastLinkProperties = fetched
-                    lastLinkPropertiesNetwork = network
-                }
-            }
-        } catch (_: Exception) {
-            null
-        }
         val fp = buildNetworkFingerprint(network, caps, proxyUrl, linkProps)
-        val prev = lastNetworkFingerprint
-        if (prev == null) {
-            lastNetworkFingerprint = fp
-            return
+        val shouldEmit = synchronized(networkCacheLock) {
+            if (!hasEstablishedNetwork) {
+                hasEstablishedNetwork = true
+                lastNetworkFingerprint = fp
+                false
+            } else if (lastNetworkFingerprint != fp) {
+                lastNetworkFingerprint = fp
+                true
+            } else {
+                false
+            }
         }
-        if (prev != fp) {
-            lastNetworkFingerprint = fp
+        if (shouldEmit) {
             try {
                 onNetworkChanged(proxyUrl)
             } catch (_: UnsatisfiedLinkError) {

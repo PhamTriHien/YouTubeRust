@@ -170,6 +170,10 @@ impl StreamHttpClients {
         self.default.clone()
     }
 
+    pub fn ipv4_client(&self) -> Option<reqwest::Client> {
+        self.ipv4.clone()
+    }
+
     pub fn client_for_url(&self, url: &str) -> (reqwest::Client, bool) {
         match extract_url_ip_family(url) {
             Some(IpFamily::V4) => {
@@ -267,18 +271,6 @@ pub fn build_http_client(cfg: &ClientConfig) -> Result<reqwest::Client> {
     build_client_inner(
         cfg,
         None,
-        Some(Duration::from_secs(cfg.timeout_secs.max(5))),
-        None,
-    )
-}
-
-pub(crate) fn build_api_http_client(
-    cfg: &ClientConfig,
-    system_proxy: Option<&str>,
-) -> Result<reqwest::Client> {
-    build_client_inner(
-        cfg,
-        system_proxy,
         Some(Duration::from_secs(cfg.timeout_secs.max(5))),
         None,
     )

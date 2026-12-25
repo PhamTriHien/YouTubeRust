@@ -10,6 +10,27 @@ use std::collections::{HashMap, HashSet, VecDeque};
 
 pub const INNERTUBE_BASE: &str = "https://www.youtube.com/youtubei/v1";
 pub const WEB_CLIENT_VERSION: &str = "2.20260623.01.00";
+pub(crate) const INNERTUBE_RETRY_BACKOFF: std::time::Duration =
+    std::time::Duration::from_millis(250);
+
+pub(crate) fn is_idempotent_innertube_endpoint(endpoint: &str) -> bool {
+    matches!(
+        endpoint.trim_start_matches('/'),
+        "browse"
+            | "next"
+            | "search"
+            | "player"
+            | "get_transcript"
+            | "guide"
+            | "notification/get_unseen_count"
+            | "account/account_menu"
+            | "navigation/resolve_url"
+    )
+}
+
+pub(crate) fn is_retryable_innertube_status(status: u16) -> bool {
+    matches!(status, 429 | 502 | 503 | 504)
+}
 const MULTI_CONT_PREFIX: &str = "ytmr:";
 const REG_CONT_PREFIX: &str = "ytreg:";
 
@@ -164,29 +185,56 @@ impl YtClient {
         lang_override: Option<&str>,
     ) -> Result<Value> {
         body["context"] = self.web_context_override(region_override, lang_override);
-        let url = format!("{INNERTUBE_BASE}/{endpoint}?prettyPrint=false");
-        let resp = self
-            .http_client()
-            .post(&url)
-            .header("X-YouTube-Client-Name", "1")
-            .header("X-YouTube-Client-Version", WEB_CLIENT_VERSION)
-            .header("Origin", "https://www.youtube.com")
-            .json(&body)
-            .send()
-            .await?;
+        let clean_ep = endpoint.trim_start_matches('/');
+        let url = format!("{INNERTUBE_BASE}/{clean_ep}?prettyPrint=false");
+        let can_retry = is_idempotent_innertube_endpoint(clean_ep);
+        let mut retried = false;
+        loop {
+            let resp = match self
+                .http_client()
+                .post(&url)
+                .header("X-YouTube-Client-Name", "1")
+                .header("X-YouTube-Client-Version", WEB_CLIENT_VERSION)
+                .header("Origin", "https://www.youtube.com")
+                .json(&body)
+                .send()
+                .await
+            {
+                Ok(r) => r,
+                Err(e) if can_retry && !retried && !e.is_builder() => {
+                    retried = true;
+                    tokio::time::sleep(INNERTUBE_RETRY_BACKOFF).await;
+                    continue;
+                }
+                Err(e) => return Err(e.into()),
+            };
 
-        let status = resp.status().as_u16();
-        let text_body = resp.text().await?;
-        if status >= 400 {
-            return Err(YtError::HttpStatus {
-                status,
-                url,
-                body: text_body.chars().take(300).collect(),
-            });
+            let status = resp.status().as_u16();
+            let text_body = match resp.text().await {
+                Ok(t) => t,
+                Err(_) if can_retry && !retried => {
+                    retried = true;
+                    tokio::time::sleep(INNERTUBE_RETRY_BACKOFF).await;
+                    continue;
+                }
+                Err(e) => return Err(e.into()),
+            };
+            if status >= 400 {
+                if can_retry && !retried && is_retryable_innertube_status(status) {
+                    retried = true;
+                    tokio::time::sleep(INNERTUBE_RETRY_BACKOFF).await;
+                    continue;
+                }
+                return Err(YtError::HttpStatus {
+                    status,
+                    url,
+                    body: text_body.chars().take(300).collect(),
+                });
+            }
+            let parsed: Value = serde_json::from_str(&text_body)?;
+            self.maybe_capture_visitor(&parsed);
+            return Ok(parsed);
         }
-        let parsed: Value = serde_json::from_str(&text_body)?;
-        self.maybe_capture_visitor(&parsed);
-        Ok(parsed)
     }
 
     pub async fn explore(&self, channel_id: &str) -> Result<Page> {
@@ -304,11 +352,12 @@ impl YtClient {
                 }
             }
         };
-        if matches!(r0, Some(Ok(_))) {
-            let _ = tokio::time::timeout(std::time::Duration::from_millis(1200), collect_rest).await;
+        let rest_timeout = if matches!(r0, Some(Ok(_))) {
+            std::time::Duration::from_millis(1200)
         } else {
-            collect_rest.await;
-        }
+            std::time::Duration::from_millis(2500)
+        };
+        let _ = tokio::time::timeout(rest_timeout, collect_rest).await;
 
         let results = [r0, r1, r2, r3, r4];
         let meta = vec![
@@ -882,15 +931,19 @@ impl YtClient {
         seed: Option<&str>,
     ) -> Result<(Vec<VideoItem>, Option<String>)> {
         let mut ids: Vec<String> = Vec::new();
-        let seq = match token {
-            Some(t) => t.to_string(),
-            None if seed.is_some() => {
-                let id = seed.unwrap_or_default();
+        let seq = match (token, seed) {
+            (Some(t), _) => t.to_string(),
+            (None, Some(id)) => {
+                if !is_valid_video_id(id) {
+                    return Err(YtError::UnexpectedResponse(format!(
+                        "invalid shorts seed video ID: {id}"
+                    )));
+                }
                 let mut pb = vec![0x0a, id.len() as u8];
                 pb.extend(id.as_bytes());
                 base64::engine::general_purpose::URL_SAFE.encode(&pb)
             }
-            None => {
+            (None, None) => {
                 let body = json!({
                     "params": "CA8%3D",
                     "disablePlayerResponse": true,
@@ -2689,9 +2742,15 @@ fn parse_lockup(l: &Value) -> Option<Item> {
                 .filter(|s| !s.is_empty())
                 .unwrap_or(id.trim())
                 .to_string();
+            if is_promo_browse_id(&id) {
+                return None;
+            }
             let resolved_id = ep_playlist_id
                 .or(browse_pl_id)
                 .unwrap_or(normalized_content_id);
+            if !is_valid_playlist_id(&resolved_id) {
+                return None;
+            }
             let first_video_id = watch_ep
                 .and_then(|w| w.get("videoId"))
                 .and_then(Value::as_str)
@@ -2712,15 +2771,66 @@ fn parse_lockup(l: &Value) -> Option<Item> {
                 first_video_id,
             }))
         }
-        "LOCKUP_CONTENT_TYPE_CHANNEL" => Some(Item::Channel(ChannelItem {
-            id,
-            name: title,
-            avatar: thumbnail,
-            is_verified,
-            ..Default::default()
-        })),
+        "LOCKUP_CONTENT_TYPE_CHANNEL" => {
+            let resolved_id = id.trim();
+            if !is_valid_channel_id(resolved_id) {
+                return None;
+            }
+            Some(Item::Channel(ChannelItem {
+                id: resolved_id.to_string(),
+                name: title,
+                avatar: thumbnail,
+                is_verified,
+                ..Default::default()
+            }))
+        }
         _ => None,
     }
+}
+
+fn is_valid_playlist_id(id: &str) -> bool {
+    let id = id.trim();
+    if id.len() < 2 || id.len() > 128 || is_promo_browse_id(id) {
+        return false;
+    }
+    if !id
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return false;
+    }
+    matches!(id, "WL" | "LL" | "LM")
+        || id.starts_with("PL")
+        || id.starts_with("RD")
+        || id.starts_with("OLAK5uy_")
+        || id.starts_with("UU")
+        || id.starts_with("FL")
+        || id.starts_with("EL")
+        || id.starts_with("EC")
+        || id.starts_with("PU")
+        || id.starts_with("TL")
+        || id.starts_with("MPREb_")
+}
+
+fn is_valid_channel_id(id: &str) -> bool {
+    let id = id.trim();
+    if id.is_empty() || is_promo_browse_id(id) {
+        return false;
+    }
+    if id.starts_with("UC") {
+        return id.len() >= 4
+            && id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+    }
+    if let Some(handle) = id.strip_prefix('@') {
+        return !handle.is_empty()
+            && handle.len() <= 64
+            && handle
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'));
+    }
+    false
 }
 
 fn parse_channel_renderer(r: &Value) -> Option<ChannelItem> {
@@ -6289,5 +6399,98 @@ mod tests {
                 .first_video_id,
             None
         );
+    }
+
+    #[test]
+    fn parse_lockup_rejects_promo_and_invalid_playlist_or_channel_ids() {
+        let meta = json!({
+            "lockupMetadataViewModel": {
+                "title": { "content": "Promo Card" }
+            }
+        });
+        for bad_pl_id in [
+            "SPunlimited",
+            "FEpremium",
+            "SPyoutube_premium",
+            "FEcommerce",
+            "sb-acq-c-projectemu-wn-NNDc",
+            "bad!id",
+            "",
+        ] {
+            let lockup = json!({
+                "contentId": bad_pl_id,
+                "contentType": "LOCKUP_CONTENT_TYPE_PLAYLIST",
+                "metadata": meta
+            });
+            assert!(
+                parse_lockup(&lockup).is_none(),
+                "playlist lockup should reject {bad_pl_id}"
+            );
+        }
+        for bad_ch_id in [
+            "SPunlimited",
+            "FEpremium",
+            "FEcommerce",
+            "sb-acq-c-projectemu-wn-NNDc",
+            "UC",
+            "invalid channel!",
+            "",
+        ] {
+            let lockup = json!({
+                "contentId": bad_ch_id,
+                "contentType": "LOCKUP_CONTENT_TYPE_CHANNEL",
+                "metadata": meta
+            });
+            assert!(
+                parse_lockup(&lockup).is_none(),
+                "channel lockup should reject {bad_ch_id}"
+            );
+        }
+        let valid_ch = json!({
+            "contentId": "UC_x5XG1OV2P6uZZ5FSM9Ttw",
+            "contentType": "LOCKUP_CONTENT_TYPE_CHANNEL",
+            "metadata": meta
+        });
+        assert!(matches!(parse_lockup(&valid_ch), Some(Item::Channel(_))));
+    }
+
+    #[tokio::test]
+    async fn shorts_feed_rejects_invalid_seed_video_id() {
+        let client = YtClient::new(Default::default()).unwrap();
+        let err = client
+            .shorts_feed(None, Some("sb-acq-c-projectemu-wn-NNDc"))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, YtError::UnexpectedResponse(_)));
+    }
+
+    #[test]
+    fn idempotent_innertube_endpoint_allowlist_excludes_mutations() {
+        for ep in [
+            "browse",
+            "/browse",
+            "next",
+            "search",
+            "player",
+            "get_transcript",
+            "guide",
+            "notification/get_unseen_count",
+            "account/account_menu",
+            "navigation/resolve_url",
+        ] {
+            assert!(is_idempotent_innertube_endpoint(ep), "should retry {ep}");
+        }
+        for ep in [
+            "like/like",
+            "like/dislike",
+            "subscription/subscribe",
+            "comment/create_comment",
+            "browse/edit_playlist",
+            "playlist/create",
+            "feedback",
+            "live_chat/send_message",
+        ] {
+            assert!(!is_idempotent_innertube_endpoint(ep), "must not retry {ep}");
+        }
     }
 }

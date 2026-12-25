@@ -84,7 +84,24 @@ fn has_valid_watch_endpoint(val: &Value) -> bool {
     }
 }
 
-fn contains_promo_command(val: &Value) -> bool {
+pub const PROMO_BROWSE_PREFIXES: &[&str] = &[
+    "SPunlimited",
+    "FEunlimited",
+    "SPmembership",
+    "FEstorefront",
+    "FEpremium",
+    "SPyoutube_premium",
+    "FEcommerce",
+];
+
+pub fn is_promo_browse_id(id: &str) -> bool {
+    let trimmed = id.trim();
+    PROMO_BROWSE_PREFIXES
+        .iter()
+        .any(|prefix| trimmed.starts_with(prefix))
+}
+
+pub fn contains_promo_command(val: &Value) -> bool {
     const PROMO_KEYS: &[&str] = &[
         "urlEndpoint",
         "ypcGetOffersEndpoint",
@@ -92,19 +109,13 @@ fn contains_promo_command(val: &Value) -> bool {
         "showDialogCommand",
         "openPopupAction",
     ];
-    const PROMO_BROWSE_PREFIXES: &[&str] = &[
-        "SPunlimited",
-        "FEunlimited",
-        "SPmembership",
-        "FEstorefront",
-    ];
     match val {
         Value::Object(m) => m.iter().any(|(k, c)| {
             PROMO_KEYS.contains(&k.as_str())
                 || (k == "browseEndpoint"
                     && c.get("browseId")
                         .and_then(Value::as_str)
-                        .is_some_and(|id| PROMO_BROWSE_PREFIXES.iter().any(|p| id.starts_with(p))))
+                        .is_some_and(is_promo_browse_id))
                 || contains_promo_command(c)
         }),
         Value::Array(a) => a.iter().any(contains_promo_command),
@@ -524,5 +535,26 @@ mod tests {
         }
         assert!(!is_ad_renderer("videoRenderer"));
         assert!(!is_ad_marker("videoId"));
+    }
+
+    #[test]
+    fn promo_browse_prefixes_detect_premium_and_commerce() {
+        for id in [
+            "SPunlimited",
+            "FEunlimited_music",
+            "SPmembership",
+            "FEstorefront",
+            "FEpremium",
+            "FEpremium_offer",
+            "SPyoutube_premium",
+            "FEcommerce",
+        ] {
+            assert!(is_promo_browse_id(id), "expected promo browse id: {id}");
+            let cmd = serde_json::json!({ "browseEndpoint": { "browseId": id } });
+            assert!(contains_promo_command(&cmd), "expected promo command: {id}");
+            assert!(is_promo_or_non_watch_command(&cmd));
+        }
+        assert!(!is_promo_browse_id("UC_x5XG1OV2P6uZZ5FSM9Ttw"));
+        assert!(!is_promo_browse_id("FEwhat_to_watch"));
     }
 }

@@ -176,11 +176,34 @@ pub fn run() {
     let store = Store::open(app_data_dir()).expect("open application store");
     let settings = store.settings_snapshot();
     let cfg = settings_to_client_config(&settings);
+    let mut startup_proxy_warning: Option<&'static str> = None;
     #[cfg(target_os = "android")]
-    let yt = YtClient::new_with_system_proxy(cfg, android::default_system_proxy())
-        .expect("initialize YouTube client");
+    let yt = match YtClient::new_with_system_proxy(cfg.clone(), android::default_system_proxy()) {
+        Ok(client) => client,
+        Err(err) => {
+            tracing::warn!(
+                "invalid proxy configuration ({err}); falling back to direct connection"
+            );
+            startup_proxy_warning = Some("Invalid proxy configuration");
+            let mut direct_cfg = cfg;
+            direct_cfg.proxy_url = None;
+            YtClient::new_with_system_proxy(direct_cfg, None)
+                .expect("initialize direct YouTube client")
+        }
+    };
     #[cfg(not(target_os = "android"))]
-    let yt = YtClient::new(cfg).expect("initialize YouTube client");
+    let yt = match YtClient::new(cfg.clone()) {
+        Ok(client) => client,
+        Err(err) => {
+            tracing::warn!(
+                "invalid proxy configuration ({err}); falling back to direct connection"
+            );
+            startup_proxy_warning = Some("Invalid proxy configuration");
+            let mut direct_cfg = cfg;
+            direct_cfg.proxy_url = None;
+            YtClient::new(direct_cfg).expect("initialize direct YouTube client")
+        }
+    };
     let initial_vault = store.accounts_vault_load();
     if let Some(active) = initial_vault
         .active_id
@@ -216,6 +239,10 @@ pub fn run() {
         ))
         .expect("start local stream proxy");
     let css_url = proxy.style_css_url();
+    let hls_js_url = proxy.hls_js_url();
+    let hls_script_tag = format!(
+        r#"<script defer src="{hls_js_url}" onload="this.dataset.ytHlsState='loaded'" onerror="this.dataset.ytHlsState='error'"></script>"#
+    );
 
     let initial_theme = settings.theme.clone();
     let init_w = settings.window_width.clamp(640, 7680) as f64;
@@ -234,6 +261,7 @@ pub fn run() {
         rt,
         network_gen: Arc::new(tokio::sync::watch::channel(0u64).0),
         feed_snapshots: Arc::new(parking_lot::Mutex::new(std::collections::HashMap::new())),
+        startup_warning: Arc::new(parking_lot::Mutex::new(startup_proxy_warning)),
     };
 
     #[cfg(target_os = "android")]
@@ -288,7 +316,7 @@ pub fn run() {
             .with_close_behaviour(close_behav)
             .with_menu(None)
             .with_custom_head(format!(
-                "{DESKTOP_FAVICON_HEAD}<link rel=\"stylesheet\" href=\"{css_url}\">"
+                "{DESKTOP_FAVICON_HEAD}<link rel=\"stylesheet\" href=\"{css_url}\">{hls_script_tag}"
             ));
         #[cfg(target_os = "windows")]
         {
@@ -302,13 +330,23 @@ pub fn run() {
 
     #[cfg(not(feature = "desktop"))]
     {
-        let _ = (initial_theme, init_w, init_h, init_x, init_y, init_max, init_tray);
+        let _ = (
+            initial_theme,
+            init_w,
+            init_h,
+            init_x,
+            init_y,
+            init_max,
+            init_tray,
+            &css_url,
+            &hls_script_tag,
+        );
         #[allow(unused_mut)]
         let mut builder = dioxus::LaunchBuilder::new().with_context(app_ctx);
         #[cfg(all(feature = "mobile", any(target_os = "ios", target_os = "android")))]
         {
             let mobile_cfg = dioxus::mobile::Config::new().with_custom_head(format!(
-                r#"<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover"><link rel="stylesheet" href="{css_url}">"#
+                r#"<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover"><link rel="stylesheet" href="{css_url}">{hls_script_tag}"#
             ));
             builder = builder.with_cfg(mobile_cfg);
         }
@@ -325,12 +363,12 @@ pub fn App() -> Element {
     let initial_speed = initial_settings.default_speed.clamp(0.25, 3.0);
     #[cfg(all(feature = "desktop", target_os = "windows"))]
     let initial_is_light = initial_settings.theme == "light";
-    let hls_js_url = ctx.proxy.hls_js_url();
 
     let history = use_signal(|| vec![Route::Home]);
     let index = use_signal(|| 0usize);
     let settings = use_signal(|| initial_settings);
     let sidebar_collapsed = use_signal(|| false);
+    let mobile_search_open = use_signal(|| false);
     let subs_ver = use_signal(|| 0u64);
     let playlists_ver = use_signal(|| 0u64);
     let home_refresh_tick = use_signal(|| 0u64);
@@ -342,6 +380,7 @@ pub fn App() -> Element {
         index,
         settings,
         sidebar_collapsed,
+        mobile_search_open,
         subs_ver,
         playlists_ver,
         home_refresh_tick,
@@ -395,6 +434,7 @@ pub fn App() -> Element {
         active: use_signal(|| None::<ActiveMedia>),
         theater: use_signal(|| initial_theater),
         force_mini: use_signal(|| false),
+        keep_mini_once: use_signal(|| false),
         loop_playback: use_signal(|| false),
         muted: use_signal(|| false),
         is_fullscreen: use_signal(|| false),
@@ -440,13 +480,14 @@ pub fn App() -> Element {
     #[cfg(target_os = "android")]
     {
         use_effect(move || {
+            let mobile_search = (nav.mobile_search_open)();
             let show_modal = (auth.show_auth_modal)();
             let queue_open = (player.show_queue)();
             let is_fs = (player.is_fullscreen)();
             let can_back = nav.can_back();
             let in_media = matches!(nav.current(), Route::Watch { .. } | Route::Shorts { .. });
             android::set_can_handle_back(
-                show_modal || queue_open || is_fs || can_back || in_media,
+                mobile_search || show_modal || queue_open || is_fs || can_back || in_media,
             );
         });
 
@@ -457,6 +498,10 @@ pub fn App() -> Element {
             let mut nav = nav;
             spawn(async move {
                 while rx.recv().await.is_some() {
+                    if *nav.mobile_search_open.peek() {
+                        nav.mobile_search_open.set(false);
+                        continue;
+                    }
                     if *auth.show_auth_modal.peek() {
                         auth.show_auth_modal.set(false);
                     } else if *player.show_queue.peek() {
@@ -578,11 +623,13 @@ pub fn App() -> Element {
                 if *auth.active_uploads.peek() != up_cnt {
                     auth.active_uploads.set(up_cnt);
                 }
-                if ticks.is_multiple_of(18)
-                    && ctx_auth_sync.yt.has_web_auth()
-                    && let Ok(count) = ctx_auth_sync.yt.unseen_notification_count().await
-                {
-                    auth.unseen_notifs.set(count);
+                if ticks.is_multiple_of(18) && ctx_auth_sync.yt.has_web_auth() {
+                    let auth_gen = ctx_auth_sync.yt.auth_generation();
+                    if let Ok(count) = ctx_auth_sync.yt.unseen_notification_count().await
+                        && ctx_auth_sync.yt.auth_generation() == auth_gen
+                    {
+                        auth.unseen_notifs.set(count);
+                    }
                 }
             }
         });
@@ -744,7 +791,6 @@ pub fn App() -> Element {
     }
 
     rsx! {
-        StaticAppAssets { hls_js_url }
         AppShell { native_glass }
     }
 }
@@ -770,16 +816,16 @@ fn persist_window_geometry(
 }
 
 #[component]
-fn StaticAppAssets(hls_js_url: String) -> Element {
-    rsx! {
-        script { src: "{hls_js_url}", defer: true }
-    }
-}
-
-#[component]
 fn AppShell(native_glass: Signal<bool>) -> Element {
-    let nav = use_context::<NavState>();
+    let ctx = use_context::<AppContext>();
+    let mut nav = use_context::<NavState>();
     let player = use_context::<PlayerState>();
+    use_hook(move || {
+        if let Some(warn_key) = ctx.startup_warning.lock().take() {
+            let lang = nav.settings.peek().ui_language.clone();
+            nav.show_toast(crate::i18n::tr(&lang, warn_key), true);
+        }
+    });
     let settings_render = nav.settings.read().clone();
     let is_light = settings_render.theme == "light";
 

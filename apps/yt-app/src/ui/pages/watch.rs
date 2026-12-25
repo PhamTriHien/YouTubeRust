@@ -39,6 +39,18 @@ fn push_unique_related(dst: &mut Vec<Item>, incoming: impl IntoIterator<Item = I
     }
 }
 
+fn is_terminal_video_error(video_id: &str, err: &str) -> bool {
+    if !yt_core::json::is_valid_video_id(video_id) {
+        return true;
+    }
+    let low = err.trim().to_ascii_lowercase();
+    low.contains("video is unavailable")
+        || low.contains("video unavailable")
+        || low.contains("private video")
+        || low.contains("has been removed")
+        || low.contains("invalid video id")
+}
+
 #[component]
 fn ActiveChaptersPanel(chapters: Vec<Chapter>) -> Element {
     let nav = use_context::<NavState>();
@@ -598,7 +610,8 @@ pub fn WatchPage(
     let mut chat_send_params = use_signal(|| None::<String>);
 
     let mut membership_loaded_for = use_signal(|| None::<(String, u64)>);
-    let mut synced_watch_for = use_signal(|| None::<String>);
+    let mut synced_watch_for = use_signal(|| None::<(String, u64)>);
+    let mut last_auth_ver = use_signal(|| *auth.version.peek());
     let mut last_escape_tick = use_signal(|| *nav.escape_tick.peek());
 
     let mut dl_snapshot = use_signal(|| ctx.downloads.snapshot());
@@ -717,14 +730,28 @@ pub fn WatchPage(
     // Sync route (video_id, playlist_id, start_secs) with persistent player state.
     let vid_sync = video_id.clone();
     let pl_sync = playlist_id.clone();
+    let ctx_sync = ctx.clone();
+    let alive_sync = Arc::clone(&alive);
     use_effect(move || {
         let req_start = prop_start();
         player.loop_playback.set(false);
-        if *player.force_mini.peek() {
+        if *player.keep_mini_once.peek() {
+            player.keep_mini_once.set(false);
+        } else if *player.force_mini.peek() {
             player.force_mini.set(false);
         }
-        let active_id = player.active.peek().as_ref().map(|a| a.video.id.clone());
-        if active_id.as_deref() != Some(vid_sync.as_str()) {
+        let active_snap = player.active.peek().as_ref().map(|a| {
+            (
+                a.video.id.clone(),
+                a.playlist_id.clone(),
+                a.video.is_short,
+                a.offline_playback.is_some(),
+            )
+        });
+        let active_matches_vid = active_snap
+            .as_ref()
+            .is_some_and(|(id, _, _, _)| id == &vid_sync);
+        if !active_matches_vid {
             last_applied_start.set(req_start);
             let offline_hit = if *player.is_offline_session.peek() {
                 player
@@ -758,10 +785,48 @@ pub fn WatchPage(
                     req_start,
                 );
             }
-        } else if req_start != *last_applied_start.peek() {
-            last_applied_start.set(req_start);
-            if let Some(secs) = req_start.filter(|s| *s > 0.5) {
-                player.request_seek(secs);
+        } else if let Some((_, cur_pl, was_short, is_offline)) = active_snap {
+            if was_short && !is_offline {
+                player.ensure_active_in_watch_queue();
+            }
+            if pl_sync.is_some() && !is_offline && cur_pl != pl_sync {
+                if let Some(a) = player.active.write().as_mut()
+                    && a.video.id == vid_sync
+                {
+                    a.playlist_id = pl_sync.clone();
+                }
+                synced_watch_for.set(None);
+                let yt = ctx_sync.yt.clone();
+                let vid = vid_sync.clone();
+                let target_pl = pl_sync.clone();
+                let expected_epoch = *player.load_epoch.peek();
+                let alive_flag = Arc::clone(&alive_sync);
+                spawn(async move {
+                    if let Ok(fresh) = yt.watch_next(&vid, target_pl.as_deref()).await {
+                        if !alive_flag.load(Ordering::SeqCst)
+                            || *player.load_epoch.peek() != expected_epoch
+                        {
+                            return;
+                        }
+                        if let Some(pl) = &fresh.playlist
+                            && !pl.items.is_empty()
+                        {
+                            player.sync_playlist_queue(pl.items.clone(), &vid);
+                        }
+                        if let Some(a) = player.active.write().as_mut()
+                            && a.video.id == vid
+                            && a.playlist_id == target_pl
+                        {
+                            a.watch = Some(fresh);
+                        }
+                    }
+                });
+            }
+            if req_start != *last_applied_start.peek() {
+                last_applied_start.set(req_start);
+                if let Some(secs) = req_start.filter(|s| *s > 0.5) {
+                    player.request_seek(secs);
+                }
             }
         }
     });
@@ -769,7 +834,10 @@ pub fn WatchPage(
     // Sync watch metadata, initial subscription/like states, related list, and transcript track.
     let vid_meta = video_id.clone();
     let pl_meta = playlist_id.clone();
+    let ctx_meta = ctx.clone();
+    let alive_meta = Arc::clone(&alive);
     use_effect(move || {
+        let auth_ver = *auth.version.read();
         let active_snap = player
             .active
             .read()
@@ -780,6 +848,40 @@ pub fn WatchPage(
             return;
         };
 
+        if auth_ver != *last_auth_ver.peek() {
+            last_auth_ver.set(auth_ver);
+            synced_watch_for.set(None);
+            if !*auth.signed_in.peek() {
+                subscribed.set(false);
+                notif_pref.set(None);
+                base_rating.set(0);
+                rating.set(0);
+            }
+            if active.offline_playback.is_none() {
+                let yt = ctx_meta.yt.clone();
+                let vid = vid_meta.clone();
+                let pl = active.playlist_id.clone().or_else(|| pl_meta.clone());
+                let expected_epoch = *player.load_epoch.peek();
+                let alive_flag = Arc::clone(&alive_meta);
+                spawn(async move {
+                    if let Ok(fresh) = yt.watch_next(&vid, pl.as_deref()).await {
+                        if !alive_flag.load(Ordering::SeqCst)
+                            || *player.load_epoch.peek() != expected_epoch
+                            || *auth.version.peek() != auth_ver
+                        {
+                            return;
+                        }
+                        if let Some(a) = player.active.write().as_mut()
+                            && a.video.id == vid
+                        {
+                            a.watch = Some(fresh);
+                        }
+                    }
+                });
+            }
+            return;
+        }
+
         if let Some(stream) = &active.stream
             && active.watch.is_none()
             && !stream.channel_id.is_empty()
@@ -788,10 +890,11 @@ pub fn WatchPage(
             subscribed.set(is_sub);
         }
 
+        let sync_key = (vid_meta.clone(), auth_ver);
         if let Some(w) = &active.watch
-            && synced_watch_for.peek().as_deref() != Some(vid_meta.as_str())
+            && synced_watch_for.peek().as_ref() != Some(&sync_key)
         {
-            synced_watch_for.set(Some(vid_meta.clone()));
+            synced_watch_for.set(Some(sync_key));
             let is_signed = *auth.signed_in.peek();
             if !w.channel.id.is_empty() {
                 if is_signed {
@@ -801,7 +904,7 @@ pub fn WatchPage(
                     subscribed.set(false);
                 }
             }
-            notif_pref.set(w.notification_pref);
+            notif_pref.set(if is_signed { w.notification_pref } else { None });
             if is_signed {
                 base_rating.set(w.like_status);
                 rating.set(w.like_status);
@@ -1265,42 +1368,53 @@ pub fn WatchPage(
                 .map(|(p, is_hls, sub)| (current_video_item.clone(), p, is_hls, sub))
         });
 
+    let is_invalid_id = !is_offline && !yt_core::json::is_valid_video_id(&video_id);
+    let is_terminal_err = is_invalid_id
+        || active_error
+            .as_deref()
+            .is_some_and(|e| is_terminal_video_error(&video_id, e));
+    let hide_unavailable_meta = is_invalid_id
+        || (watch.is_none() && stream.is_none() && active_error.is_some() && !is_offline);
     let player_undocked = *player.force_mini.read();
     let meta_panel = rsx! {
         if player_undocked && let Some(err) = active_error.filter(|_| stream.is_none() && !is_offline) {
             div { class: "status-box status-err",
                 p { {crate::i18n::tr_str(&ui_lang, &err)} }
-                div { class: "row-gap", style: "margin-top: 0.625rem;",
-                    button {
-                        class: "btn",
-                        r#type: "button",
-                        onclick: {
-                            let yt = ctx.yt.clone();
-                            let vid = video_id.clone();
-                            move |_| {
-                                yt.invalidate_stream(&vid);
-                                player.reload_current();
+                if !is_terminal_err || offline_fallback.is_some() {
+                    div { class: "row-gap", style: "margin-top: 0.625rem;",
+                        if !is_terminal_err {
+                            button {
+                                class: "btn",
+                                r#type: "button",
+                                onclick: {
+                                    let yt = ctx.yt.clone();
+                                    let vid = video_id.clone();
+                                    move |_| {
+                                        yt.invalidate_stream(&vid);
+                                        player.reload_current();
+                                    }
+                                },
+                                {tr(&ui_lang, "Retry")}
                             }
-                        },
-                        {tr(&ui_lang, "Retry")}
-                    }
-                    if let Some((ov, opath, ohls, osub)) = offline_fallback.clone() {
-                        {
-                            let entries = offline_entries.clone();
-                            rsx! {
-                                button {
-                                    class: "btn btn-primary",
-                                    r#type: "button",
-                                    onclick: move |_| {
-                                        let idx = entries
-                                            .iter()
-                                            .position(|(v, _)| v.id == ov.id)
-                                            .unwrap_or(0);
-                                        player.set_offline_queue(entries.clone(), idx);
-                                        player.open_offline(ov.clone(), opath.clone(), ohls, osub.clone());
-                                    },
-                                    IconPlay { size: 15 }
-                                    span { {tr(&ui_lang, "Play Offline")} }
+                        }
+                        if let Some((ov, opath, ohls, osub)) = offline_fallback.clone() {
+                            {
+                                let entries = offline_entries.clone();
+                                rsx! {
+                                    button {
+                                        class: "btn btn-primary",
+                                        r#type: "button",
+                                        onclick: move |_| {
+                                            let idx = entries
+                                                .iter()
+                                                .position(|(v, _)| v.id == ov.id)
+                                                .unwrap_or(0);
+                                            player.set_offline_queue(entries.clone(), idx);
+                                            player.open_offline(ov.clone(), opath.clone(), ohls, osub.clone());
+                                        },
+                                        IconPlay { size: 15 }
+                                        span { {tr(&ui_lang, "Play Offline")} }
+                                    }
                                 }
                             }
                         }
@@ -1311,47 +1425,53 @@ pub fn WatchPage(
             div { class: "status-box", {tr(&ui_lang, "Loading...")} }
         }
 
-        h1 { class: "watch-title", "{title}" }
+        if !hide_unavailable_meta {
+            h1 { class: "watch-title", "{title}" }
 
-        div { class: "watch-actions-row",
-            div { class: "channel-chip",
-                if let Some(av) = &channel_avatar {
-                    img {
-                        class: "avatar-sm",
-                        src: "{av}",
-                        decoding: "async",
-                        style: "width: 2.5rem; height: 2.5rem; cursor: pointer;",
-                        onclick: {
-                            let cid = channel_id.clone();
-                            move |_| {
-                                if !cid.is_empty() {
-                                    nav.navigate(Route::Channel { channel_id: cid.clone() });
+            div { class: "watch-actions-row",
+                div { class: "channel-chip",
+                    if let Some(av) = &channel_avatar {
+                        img {
+                            class: "avatar-sm",
+                            src: "{av}",
+                            decoding: "async",
+                            style: "width: 2.5rem; height: 2.5rem; cursor: pointer; flex-shrink: 0;",
+                            onclick: {
+                                let cid = channel_id.clone();
+                                move |_| {
+                                    if !cid.is_empty() {
+                                        nav.navigate(Route::Channel { channel_id: cid.clone() });
+                                    }
                                 }
                             }
                         }
                     }
-                }
-                div {
-                    div {
-                        style: "font-weight: 600; cursor: pointer;",
-                        onclick: {
-                            let cid = channel_id.clone();
-                            move |_| {
-                                if !cid.is_empty() {
-                                    nav.navigate(Route::Channel { channel_id: cid.clone() });
+                    div { style: "min-width: 0; flex: 1;",
+                        div {
+                            style: "font-weight: 600; cursor: pointer; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;",
+                            onclick: {
+                                let cid = channel_id.clone();
+                                move |_| {
+                                    if !cid.is_empty() {
+                                        nav.navigate(Route::Channel { channel_id: cid.clone() });
+                                    }
                                 }
+                            },
+                            "{channel_name}"
+                        }
+                        if let Some(subs) = &channel_subs {
+                            div {
+                                class: "card-sub",
+                                style: "overflow: hidden; text-overflow: ellipsis; white-space: nowrap;",
+                                "{subs}"
                             }
-                        },
-                        "{channel_name}"
+                        }
                     }
-                    if let Some(subs) = &channel_subs {
-                        div { class: "card-sub", "{subs}" }
-                    }
-                }
-                if !channel_id.is_empty() {
-                    button {
-                        class: if subscribed() { "btn" } else { "btn btn-primary" },
-                        onclick: {
+                    if !channel_id.is_empty() {
+                        button {
+                            class: if subscribed() { "btn" } else { "btn btn-primary" },
+                            style: "flex-shrink: 0;",
+                            onclick: {
                             let yt = ctx.yt.clone();
                             let cid = channel_id.clone();
                             let cname = channel_name.clone();
@@ -1409,7 +1529,7 @@ pub fn WatchPage(
                             let pers_p = w.notification_pref_personalized_params.clone();
                             let none_p = w.notification_pref_none_params.clone();
                             rsx! {
-                                div { class: "popover-anchor",
+                                div { class: "popover-anchor", style: "flex-shrink: 0;",
                                     button {
                                         class: "btn",
                                         r#type: "button",
@@ -2223,6 +2343,7 @@ pub fn WatchPage(
                     }
                 }
             }
+        }
         }
 
         if let Some((is_err, msg)) = action_status() {

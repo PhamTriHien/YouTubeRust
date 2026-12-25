@@ -108,6 +108,7 @@ fn apply_synced_state(
     player.volume.set((updated.volume / 100.0).clamp(0.0, 1.0));
     player.playback_rate.set(updated.default_speed);
     nav.settings.set(updated);
+    ctx.clear_feed_snapshots();
     if auth_updated {
         let vault = ctx.store.accounts_vault_load();
         let active = vault
@@ -122,6 +123,8 @@ fn apply_synced_state(
         );
         ctx.store.clear_caches();
         ctx.proxy.clear_remote_entries();
+        auth.unseen_notifs.set(0);
+        auth.sync_status.set(None);
         auth.apply_vault(vault, &ctx.yt);
         auth.clear_cloud_data();
         if ctx.yt.is_signed_in() {

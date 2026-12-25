@@ -12,7 +12,6 @@ pub mod types;
 #[cfg(feature = "browser-login")]
 pub use auth::detected_browser_name;
 pub use auth::{AuthSession, TvOAuthTokens, WatchtimeSession, WebCookieSession};
-use config::build_api_http_client;
 pub use config::{
     BROWSER_UA, ClientConfig, IpFamily, REGION_ALL, StreamHttpClients, WORLD_REGIONS,
     build_api_http_clients, build_http_client, build_stream_http_clients, effective_gl,
@@ -46,6 +45,7 @@ const PAGE_CACHE_TTL: Duration = Duration::from_secs(120);
 pub(crate) struct CachedStreamEntry {
     pub(crate) info: StreamInfo,
     pub(crate) inserted_at: Instant,
+    pub(crate) ttl: Duration,
     pub(crate) earliest_expire: Option<u64>,
 }
 
@@ -58,12 +58,13 @@ pub(crate) enum PageCacheValue {
 }
 
 pub(crate) struct YtClientInner {
-    pub(crate) api_client: RwLock<reqwest::Client>,
+    pub(crate) api_clients: RwLock<config::StreamHttpClients>,
+    pub(crate) prefer_ipv4_api: AtomicBool,
     pub(crate) stream_clients: RwLock<config::StreamHttpClients>,
     pub(crate) system_proxy: RwLock<Option<String>>,
     pub(crate) network_epoch: AtomicU64,
     pub(crate) config: RwLock<ClientConfig>,
-    pub(crate) visitor_cache: tokio::sync::Mutex<Option<(String, Instant, u64)>>,
+    pub(crate) visitor_cache: Mutex<Option<(String, Instant, u64)>>,
     pub(crate) ios_visitor: Mutex<String>,
     pub(crate) stream_cache: Mutex<HashMap<String, CachedStreamEntry>>,
     pub(crate) page_cache: RwLock<HashMap<String, (Instant, PageCacheValue)>>,
@@ -98,11 +99,11 @@ impl YtClient {
         let normalized = system_proxy
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
-        let api_client = build_api_http_client(&config, normalized.as_deref())?;
+        let api_clients = build_api_http_clients(&config, normalized.as_deref())?;
         let stream_clients = build_stream_http_clients(&config, normalized.as_deref())?;
         Ok(Self::from_parts(
             config,
-            api_client,
+            api_clients,
             stream_clients,
             normalized,
             Arc::new(ColdStartPoTokenProvider),
@@ -111,19 +112,20 @@ impl YtClient {
 
     fn from_parts(
         config: ClientConfig,
-        api_client: reqwest::Client,
+        api_clients: StreamHttpClients,
         stream_clients: StreamHttpClients,
         system_proxy: Option<String>,
         po_provider: Arc<dyn PoTokenProvider>,
     ) -> Self {
         Self {
             inner: Arc::new(YtClientInner {
-                api_client: RwLock::new(api_client),
+                api_clients: RwLock::new(api_clients),
+                prefer_ipv4_api: AtomicBool::new(false),
                 stream_clients: RwLock::new(stream_clients),
                 system_proxy: RwLock::new(system_proxy),
                 network_epoch: AtomicU64::new(1),
                 config: RwLock::new(config),
-                visitor_cache: tokio::sync::Mutex::new(None),
+                visitor_cache: Mutex::new(None),
                 ios_visitor: Mutex::new(String::new()),
                 stream_cache: Mutex::new(HashMap::new()),
                 page_cache: RwLock::new(HashMap::new()),
@@ -147,11 +149,11 @@ impl YtClient {
         config: ClientConfig,
         po_provider: Arc<dyn PoTokenProvider>,
     ) -> Result<Self> {
-        let api_client = build_api_http_client(&config, None)?;
+        let api_clients = build_api_http_clients(&config, None)?;
         let stream_clients = build_stream_http_clients(&config, None)?;
         Ok(Self::from_parts(
             config,
-            api_client,
+            api_clients,
             stream_clients,
             None,
             po_provider,
@@ -169,13 +171,13 @@ impl YtClient {
     pub fn detached_client(&self) -> Self {
         let config = self.config();
         let system_proxy = self.inner.system_proxy.read().clone();
-        let api_client = build_api_http_client(&config, system_proxy.as_deref())
-            .unwrap_or_else(|_| self.http_client());
+        let api_clients = build_api_http_clients(&config, system_proxy.as_deref())
+            .unwrap_or_else(|_| self.inner.api_clients.read().clone());
         let stream_clients = build_stream_http_clients(&config, system_proxy.as_deref())
             .unwrap_or_else(|_| self.stream_http_clients());
         Self::from_parts(
             config,
-            api_client,
+            api_clients,
             stream_clients,
             system_proxy,
             Arc::clone(&self.inner.po_provider),
@@ -231,6 +233,8 @@ impl YtClient {
         *self.inner.studio_oauth.write() = studio_oauth;
         self.clear_stream_cache();
         self.clear_page_cache();
+        self.clear_visitor_cache();
+        self.inner.ios_visitor.lock().clear();
         self.inner.history_removal_tokens.lock().clear();
         *self.inner.studio_bootstrap.write() = None;
         self.inner.auth_dirty.store(false, Ordering::SeqCst);
@@ -255,8 +259,31 @@ impl YtClient {
             .store(dirty, Ordering::Release);
     }
 
+    pub(crate) fn api_client(&self) -> reqwest::Client {
+        let use_ipv4 = self.inner.prefer_ipv4_api.load(Ordering::Acquire)
+            && !self.inner.config.read().ipv4_only;
+        let clients = self.inner.api_clients.read();
+        if use_ipv4 && let Some(v4) = clients.ipv4_client() {
+            return v4;
+        }
+        clients.default_client()
+    }
+
+    pub(crate) fn prefer_ipv4_api(&self) -> bool {
+        self.inner.prefer_ipv4_api.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn set_prefer_ipv4_api(&self, prefer: bool) {
+        self.inner.prefer_ipv4_api.store(prefer, Ordering::Release);
+    }
+
+    pub(crate) fn has_ipv4_api_client(&self) -> bool {
+        !self.inner.config.read().ipv4_only
+            && self.inner.api_clients.read().ipv4_client().is_some()
+    }
+
     pub fn http_client(&self) -> reqwest::Client {
-        self.inner.api_client.read().clone()
+        self.api_client()
     }
 
     pub fn stream_http_clients(&self) -> StreamHttpClients {
@@ -272,9 +299,9 @@ impl YtClient {
     }
 
     fn rebuild_clients(&self, cfg: &ClientConfig, sys_proxy: Option<&str>) -> Result<()> {
-        let api_client = build_api_http_client(cfg, sys_proxy)?;
+        let api_clients = build_api_http_clients(cfg, sys_proxy)?;
         let stream_clients = build_stream_http_clients(cfg, sys_proxy)?;
-        *self.inner.api_client.write() = api_client;
+        *self.inner.api_clients.write() = api_clients;
         *self.inner.stream_clients.write() = stream_clients;
         Ok(())
     }
@@ -289,9 +316,11 @@ impl YtClient {
         let cfg = self.config();
         self.rebuild_clients(&cfg, normalized.as_deref())?;
         *self.inner.system_proxy.write() = normalized;
+        self.set_prefer_ipv4_api(false);
         self.bump_network_epoch();
         self.clear_stream_cache();
         self.clear_page_cache();
+        self.clear_visitor_cache();
         self.inner.ios_visitor.lock().clear();
         Ok(true)
     }
@@ -300,9 +329,11 @@ impl YtClient {
         let cfg = self.config();
         let sys_proxy = self.inner.system_proxy.read().clone();
         self.rebuild_clients(&cfg, sys_proxy.as_deref())?;
+        self.set_prefer_ipv4_api(false);
         self.bump_network_epoch();
         self.clear_stream_cache();
         self.clear_page_cache();
+        self.clear_visitor_cache();
         self.inner.ios_visitor.lock().clear();
         Ok(())
     }
@@ -324,8 +355,10 @@ impl YtClient {
             self.rebuild_clients(&new_config, sys_proxy.as_deref())?;
         }
         if network_changed {
+            self.set_prefer_ipv4_api(false);
             self.bump_network_epoch();
             self.clear_stream_cache();
+            self.clear_visitor_cache();
             self.inner.ios_visitor.lock().clear();
         }
         self.clear_page_cache();
@@ -432,9 +465,12 @@ mod tests {
             CachedStreamEntry {
                 info: StreamInfo::default(),
                 inserted_at: Instant::now(),
+                ttl: Duration::from_secs(4 * 3600),
                 earliest_expire: None,
             },
         );
+        *client.inner.visitor_cache.lock() = Some(("vis_old".into(), Instant::now(), 1));
+        *client.inner.ios_visitor.lock() = "ios_vis_old".into();
         client
             .inner
             .history_removal_tokens
@@ -476,6 +512,8 @@ mod tests {
         assert_eq!(client.auth_session(), next_auth);
         assert_eq!(client.studio_oauth(), Some(next_studio));
         assert!(client.inner.stream_cache.lock().is_empty());
+        assert!(client.inner.visitor_cache.lock().is_none());
+        assert!(client.inner.ios_visitor.lock().is_empty());
         assert!(client.inner.history_removal_tokens.lock().is_empty());
         assert!(client.inner.studio_bootstrap.read().is_none());
         assert!(!client.take_auth_dirty());
@@ -522,7 +560,10 @@ mod tests {
         assert!(client.page_cache_get("k3").is_none());
 
         client.page_cache_put("k4".into(), PageCacheValue::Page(Page::default()));
+        client.set_prefer_ipv4_api(true);
+        assert!(client.prefer_ipv4_api());
         client.reset_network_state().unwrap();
         assert!(client.page_cache_get("k4").is_none());
+        assert!(!client.prefer_ipv4_api());
     }
 }

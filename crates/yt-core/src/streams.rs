@@ -8,9 +8,12 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const STREAM_CACHE_TTL: Duration = Duration::from_secs(4 * 3600);
+const STREAM_EXCLUDED_CACHE_TTL: Duration = Duration::from_secs(5 * 60);
 const STREAM_CACHE_MAX_ENTRIES: usize = 128;
 const STREAM_EXPIRE_MARGIN_SECS: u64 = 300;
 const VISITOR_CACHE_TTL: Duration = Duration::from_secs(6 * 3600);
+const STREAM_CASCADE_DEADLINE: Duration = Duration::from_secs(22);
+const STREAM_IPV4_FALLBACK_MIN_BUDGET: Duration = Duration::from_secs(12);
 
 const VISION_VERSION: &str = "1.02";
 const VISION_UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15";
@@ -60,6 +63,8 @@ pub fn stream_user_agent(url: &str) -> &'static str {
         VISION_UA
     } else if url.contains("c=TVHTML5") || url.contains("/c/TVHTML5") {
         crate::auth::TV_UA
+    } else if url.contains("c=MWEB") || url.contains("/c/MWEB") {
+        MWEB_UA
     } else if url.contains("c=IOS") || url.contains("/c/IOS") {
         IOS_UA
     } else {
@@ -176,13 +181,18 @@ impl YtClient {
         cache
             .get(video_id)
             .filter(|entry| {
-                entry.inserted_at.elapsed() < STREAM_CACHE_TTL
+                entry.inserted_at.elapsed() < entry.ttl
                     && !earliest_expire_is_expired(entry.earliest_expire, now_unix)
             })
             .map(|entry| entry.info.clone())
     }
 
+    #[cfg(test)]
     fn cache_put_stream(&self, video_id: &str, info: &StreamInfo) {
+        self.cache_put_stream_with_ttl(video_id, info, STREAM_CACHE_TTL);
+    }
+
+    fn cache_put_stream_with_ttl(&self, video_id: &str, info: &StreamInfo, ttl: Duration) {
         if info.is_live {
             return;
         }
@@ -190,7 +200,7 @@ impl YtClient {
         let now_unix = current_unix_secs();
         let mut cache = self.inner.stream_cache.lock();
         cache.retain(|_, entry| {
-            entry.inserted_at.elapsed() < STREAM_CACHE_TTL
+            entry.inserted_at.elapsed() < entry.ttl
                 && !earliest_expire_is_expired(entry.earliest_expire, now_unix)
         });
         if cache.len() >= STREAM_CACHE_MAX_ENTRIES
@@ -207,6 +217,7 @@ impl YtClient {
             crate::CachedStreamEntry {
                 info: info.clone(),
                 inserted_at: Instant::now(),
+                ttl,
                 earliest_expire,
             },
         );
@@ -220,14 +231,15 @@ impl YtClient {
         map.entry(video_id.to_string()).or_default().clone()
     }
 
-    pub(crate) async fn clear_visitor_cache(&self) {
-        *self.inner.visitor_cache.lock().await = None;
+    pub(crate) fn clear_visitor_cache(&self) {
+        *self.inner.visitor_cache.lock() = None;
     }
 
     pub async fn visitor_data(&self) -> Option<String> {
         let epoch = self.network_epoch();
+        let auth_gen = self.auth_generation();
         {
-            let guard = self.inner.visitor_cache.lock().await;
+            let guard = self.inner.visitor_cache.lock();
             if let Some((val, ts, cached_epoch)) = guard.as_ref()
                 && *cached_epoch == epoch
                 && ts.elapsed() < VISITOR_CACHE_TTL
@@ -284,9 +296,8 @@ impl YtClient {
                 .pointer("/responseContext/visitorData")
                 .and_then(Value::as_str)?
                 .to_string();
-            if self.network_epoch() == epoch {
-                *self.inner.visitor_cache.lock().await =
-                    Some((visitor.clone(), Instant::now(), epoch));
+            if self.network_epoch() == epoch && self.auth_generation() == auth_gen {
+                *self.inner.visitor_cache.lock() = Some((visitor.clone(), Instant::now(), epoch));
             }
             return Some(visitor);
         }
@@ -321,7 +332,12 @@ impl YtClient {
             return Ok(cached);
         }
         let info = self.resolve_streams_cascade_inner(video_id, excluded).await?;
-        self.cache_put_stream(video_id, &info);
+        let ttl = if excluded.is_empty() {
+            STREAM_CACHE_TTL
+        } else {
+            STREAM_EXCLUDED_CACHE_TTL
+        };
+        self.cache_put_stream_with_ttl(video_id, &info, ttl);
         Ok(info)
     }
 
@@ -330,100 +346,218 @@ impl YtClient {
         video_id: &str,
         excluded: &[StreamSource],
     ) -> Result<StreamInfo> {
-        let mut debug_errs = Vec::new();
-        let mut raw_errs = Vec::new();
-        if !excluded.contains(&StreamSource::VisionOs) {
-            match self.visionos_streams(video_id).await {
+        let can_ipv4_fallback = !self.config().ipv4_only
+            && !self.prefer_ipv4_api()
+            && self.has_ipv4_api_client();
+        let deadline = Instant::now() + STREAM_CASCADE_DEADLINE;
+
+        let mut outcome = match self
+            .resolve_streams_cascade_pass(video_id, excluded, 0, deadline, can_ipv4_fallback)
+            .await
+        {
+            Ok(info) => return Ok(info),
+            Err(outcome) => outcome,
+        };
+
+        if outcome.ipv6_stream_failed && can_ipv4_fallback {
+            tracing::info!(
+                video_id,
+                "IPv6 stream fetch/probe failed; switching API requests to IPv4 for fallback pass"
+            );
+            self.set_prefer_ipv4_api(true);
+            self.inner.ios_visitor.lock().clear();
+            self.clear_visitor_cache();
+
+            let fallback_deadline =
+                deadline.max(Instant::now() + STREAM_IPV4_FALLBACK_MIN_BUDGET);
+            match self
+                .resolve_streams_cascade_pass(video_id, excluded, 0, fallback_deadline, false)
+                .await
+            {
                 Ok(info) => return Ok(info),
-                Err(e) => {
-                    debug_errs.push(format!("visionOS: {e}"));
-                    raw_errs.push(e);
-                }
-            }
-        }
-        if !excluded.contains(&StreamSource::Ios) {
-            match self.ios_streams(video_id).await {
-                Ok(info) => return Ok(info),
-                Err(e) => {
-                    debug_errs.push(format!("iOS: {e}"));
-                    raw_errs.push(e);
-                }
-            }
-        }
-        if !excluded.contains(&StreamSource::IosProducer) {
-            match self.ios_producer_streams(video_id).await {
-                Ok(info) => return Ok(info),
-                Err(e) => {
-                    debug_errs.push(format!("iOSProducer: {e}"));
-                    raw_errs.push(e);
-                }
-            }
-        }
-        if !excluded.contains(&StreamSource::Android) {
-            match self.android_streams(video_id).await {
-                Ok(info)
-                    if !info.video.is_empty()
-                        || !info.muxed.is_empty()
-                        || info.hls_url.is_some() =>
-                {
-                    return Ok(info);
-                }
-                Ok(_) => {
-                    debug_errs.push("Android: no playable formats".into());
-                    raw_errs.push(YtError::Playability {
-                        client: "Android",
-                        reason: "no playable HLS or direct formats in response".into(),
-                    });
-                }
-                Err(e) => {
-                    debug_errs.push(format!("Android: {e}"));
-                    raw_errs.push(e);
-                }
-            }
-        }
-        if !excluded.contains(&StreamSource::AndroidVr) {
-            match self.android_vr_streams(video_id).await {
-                Ok(info)
-                    if !info.video.is_empty()
-                        || !info.muxed.is_empty()
-                        || info.hls_url.is_some() =>
-                {
-                    return Ok(info);
-                }
-                Ok(_) => {
-                    debug_errs.push("AndroidVR: no playable formats".into());
-                    raw_errs.push(YtError::Playability {
-                        client: "AndroidVR",
-                        reason: "no playable HLS or direct formats in response".into(),
-                    });
-                }
-                Err(e) => {
-                    debug_errs.push(format!("AndroidVR: {e}"));
-                    raw_errs.push(e);
-                }
-            }
-        }
-        if self.has_tv_auth() || self.has_web_auth() {
-            match self.authed_player_streams_inner(video_id, excluded).await {
-                Ok(info) => return Ok(info),
-                Err(errs) => {
-                    for (label, e) in errs {
-                        debug_errs.push(format!("{label}: {e}"));
-                        raw_errs.push(e);
+                Err(v4_outcome) => {
+                    let v4_only_transport = !v4_outcome.raw_errs.is_empty()
+                        && v4_outcome
+                            .raw_errs
+                            .iter()
+                            .all(is_transport_or_timeout_error);
+                    outcome.debug_errs.extend(v4_outcome.debug_errs);
+                    outcome.raw_errs.extend(v4_outcome.raw_errs);
+
+                    if v4_only_transport {
+                        self.set_prefer_ipv4_api(false);
+                        self.inner.ios_visitor.lock().clear();
+                        self.clear_visitor_cache();
+                        if outcome.next_unauthed_idx < 5
+                            && let Some(rem) = deadline.checked_duration_since(Instant::now())
+                            && !rem.is_zero()
+                        {
+                            match self
+                                .resolve_streams_cascade_pass(
+                                    video_id,
+                                    excluded,
+                                    outcome.next_unauthed_idx,
+                                    deadline,
+                                    false,
+                                )
+                                .await
+                            {
+                                Ok(info) => return Ok(info),
+                                Err(rest) => {
+                                    outcome.debug_errs.extend(rest.debug_errs);
+                                    outcome.raw_errs.extend(rest.raw_errs);
+                                }
+                            }
+                        }
                     }
                 }
             }
         }
-        let user_msg = select_user_stream_error(&raw_errs);
+
+        let user_msg = select_user_stream_error(&outcome.raw_errs);
         tracing::warn!(
             video_id,
-            clients = %debug_errs.join(" | "),
+            clients = %outcome.debug_errs.join(" | "),
             user_msg = %user_msg,
             "stream resolution failed"
         );
         Err(YtError::StreamUnavailable {
             video_id: video_id.to_string(),
             details: user_msg,
+        })
+    }
+
+    async fn resolve_streams_cascade_pass(
+        &self,
+        video_id: &str,
+        excluded: &[StreamSource],
+        start_unauthed_idx: usize,
+        deadline: Instant,
+        stop_on_ipv6_stream_err: bool,
+    ) -> std::result::Result<StreamInfo, CascadePassOutcome> {
+        const UNAUTHED_CLIENTS: [(StreamSource, &str); 5] = [
+            (StreamSource::VisionOs, "visionOS"),
+            (StreamSource::Ios, "iOS"),
+            (StreamSource::IosProducer, "iOSProducer"),
+            (StreamSource::Android, "Android"),
+            (StreamSource::AndroidVr, "AndroidVR"),
+        ];
+
+        let mut debug_errs = Vec::new();
+        let mut raw_errs = Vec::new();
+        let mut consecutive_transport_errs: u8 = 0;
+        let mut ipv6_stream_failed = false;
+        let mut aborted_by_transport = false;
+        let mut deadline_exceeded = false;
+        let mut next_unauthed_idx = UNAUTHED_CLIENTS.len();
+
+        for (idx, &(source, label)) in UNAUTHED_CLIENTS
+            .iter()
+            .enumerate()
+            .skip(start_unauthed_idx)
+        {
+            if excluded.contains(&source) {
+                continue;
+            }
+            let Some(remaining) = deadline
+                .checked_duration_since(Instant::now())
+                .filter(|d| !d.is_zero())
+            else {
+                deadline_exceeded = true;
+                debug_errs.push(format!("{label}: cascade deadline exceeded"));
+                raw_errs.push(YtError::Timeout);
+                break;
+            };
+
+            let res = tokio::time::timeout(remaining, async {
+                let info = match source {
+                    StreamSource::VisionOs => self.visionos_streams(video_id).await?,
+                    StreamSource::Ios => self.ios_streams(video_id).await?,
+                    StreamSource::IosProducer => self.ios_producer_streams(video_id).await?,
+                    StreamSource::Android => self.android_streams(video_id).await?,
+                    StreamSource::AndroidVr => self.android_vr_streams(video_id).await?,
+                    _ => unreachable!(),
+                };
+                if !info.video.is_empty() || !info.muxed.is_empty() || info.hls_url.is_some() {
+                    Ok(info)
+                } else {
+                    Err(YtError::Playability {
+                        client: label,
+                        reason: "no playable HLS or direct formats in response".into(),
+                    })
+                }
+            })
+            .await;
+
+            match res {
+                Ok(Ok(info)) => return Ok(info),
+                Err(_) => {
+                    deadline_exceeded = true;
+                    debug_errs.push(format!("{label}: cascade deadline exceeded"));
+                    raw_errs.push(YtError::Timeout);
+                    break;
+                }
+                Ok(Err(e)) => {
+                    let ipv6_err = is_ipv6_stream_error(&e);
+                    if ipv6_err {
+                        ipv6_stream_failed = true;
+                    }
+                    if is_transport_or_timeout_error(&e) {
+                        consecutive_transport_errs = consecutive_transport_errs.saturating_add(1);
+                    } else {
+                        consecutive_transport_errs = 0;
+                    }
+                    let terminal = is_terminal_playability_error(&e);
+                    debug_errs.push(format!("{label}: {e}"));
+                    raw_errs.push(e);
+                    if ipv6_err && stop_on_ipv6_stream_err {
+                        next_unauthed_idx = idx + 1;
+                        break;
+                    }
+                    if consecutive_transport_errs >= 2 {
+                        aborted_by_transport = true;
+                        break;
+                    }
+                    if terminal {
+                        break;
+                    }
+                }
+            }
+        }
+
+        if (self.has_tv_auth() || self.has_web_auth())
+            && !deadline_exceeded
+            && !aborted_by_transport
+            && !(ipv6_stream_failed && stop_on_ipv6_stream_err)
+        {
+            match self
+                .authed_player_streams_inner(
+                    video_id,
+                    excluded,
+                    Some(deadline),
+                    consecutive_transport_errs,
+                    stop_on_ipv6_stream_err,
+                )
+                .await
+            {
+                Ok(info) => return Ok(info),
+                Err(errs) => {
+                    for (label, e) in errs {
+                        if is_ipv6_stream_error(&e) {
+                            ipv6_stream_failed = true;
+                        }
+                        debug_errs.push(format!("{label}: {e}"));
+                        raw_errs.push(e);
+                    }
+                }
+            }
+        }
+
+        Err(CascadePassOutcome {
+            debug_errs,
+            raw_errs,
+            ipv6_stream_failed,
+            next_unauthed_idx,
         })
     }
 
@@ -545,35 +679,155 @@ impl YtClient {
         })
     }
 
+    async fn probe_audio_formats(&self, info: &mut StreamInfo, ua: &str) -> Result<()> {
+        if info.audio.is_empty() {
+            return Ok(());
+        }
+        let first_url = info.audio[0].url.clone();
+        match self.probe_stream_url(&first_url, ua).await {
+            Ok(()) => Ok(()),
+            Err(first_err) => {
+                if is_format_specific_probe_error(&first_err) && info.audio.len() > 1 {
+                    let first_mime = info.audio[0].mime.clone();
+                    let mut candidates: Vec<usize> = Vec::with_capacity(2);
+                    if let Some(diff_mime_idx) = info
+                        .audio
+                        .iter()
+                        .enumerate()
+                        .skip(1)
+                        .find(|(_, f)| f.mime != first_mime && f.url != first_url)
+                        .map(|(i, _)| i)
+                    {
+                        candidates.push(diff_mime_idx);
+                    }
+                    let last_idx = info.audio.len() - 1;
+                    if !candidates.contains(&last_idx) && info.audio[last_idx].url != first_url {
+                        candidates.push(last_idx);
+                    }
+                    for idx in candidates {
+                        let url = info.audio[idx].url.clone();
+                        if self.probe_stream_url(&url, ua).await.is_ok() {
+                            let ok_mime = info.audio[idx].mime.clone();
+                            let ok_bitrate = info.audio[idx].bitrate;
+                            if ok_mime != first_mime {
+                                info.audio
+                                    .retain(|f| f.mime == ok_mime && f.bitrate <= ok_bitrate);
+                            } else {
+                                info.audio.drain(..idx);
+                            }
+                            return Ok(());
+                        }
+                    }
+                }
+                Err(first_err)
+            }
+        }
+    }
+
     async fn probe_stream_info(&self, info: &mut StreamInfo, ua: &str) -> Result<()> {
         if !info.video.is_empty() {
             let first_url = info.video[0].url.clone();
-            match self.probe_stream_url(&first_url, ua).await {
-                Ok(()) => return Ok(()),
+            let video_err = match self.probe_stream_url(&first_url, ua).await {
+                Ok(()) => None,
                 Err(first_err) => {
-                    if info.video.len() > 1 {
-                        let last_url = info.video[info.video.len() - 1].url.clone();
-                        if last_url != first_url
-                            && self.probe_stream_url(&last_url, ua).await.is_ok()
+                    let mut recovered = false;
+                    if is_format_specific_probe_error(&first_err) && info.video.len() > 1 {
+                        let first_height = info.video[0].height;
+                        let mut candidates: Vec<usize> = Vec::with_capacity(3);
+                        let push_candidate =
+                            |list: &mut Vec<usize>, idx: usize| {
+                                if idx > 0
+                                    && idx < info.video.len()
+                                    && !list.contains(&idx)
+                                    && info.video[idx].url != first_url
+                                {
+                                    list.push(idx);
+                                }
+                            };
+                        if first_height > 1080
+                            && let Some(idx) = info
+                                .video
+                                .iter()
+                                .enumerate()
+                                .skip(1)
+                                .find(|(_, f)| f.height <= 1080)
+                                .map(|(i, _)| i)
                         {
-                            info.video.retain(|f| f.url != first_url);
-                            return Ok(());
+                            push_candidate(&mut candidates, idx);
+                        }
+                        if first_height > 720
+                            && let Some(idx) = info
+                                .video
+                                .iter()
+                                .enumerate()
+                                .skip(1)
+                                .find(|(_, f)| f.height <= 720)
+                                .map(|(i, _)| i)
+                        {
+                            push_candidate(&mut candidates, idx);
+                        }
+                        if candidates.is_empty()
+                            && first_height > 0
+                            && let Some(idx) = info
+                                .video
+                                .iter()
+                                .enumerate()
+                                .skip(1)
+                                .find(|(_, f)| f.height < first_height)
+                                .map(|(i, _)| i)
+                        {
+                            push_candidate(&mut candidates, idx);
+                        }
+                        push_candidate(&mut candidates, info.video.len() - 1);
+                        candidates.sort_unstable();
+
+                        for idx in candidates {
+                            let url = info.video[idx].url.clone();
+                            if self.probe_stream_url(&url, ua).await.is_ok() {
+                                let ok_height = info.video[idx].height;
+                                info.video.drain(..idx);
+                                if ok_height > 0 {
+                                    info.video.retain(|f| f.height <= ok_height);
+                                }
+                                recovered = true;
+                                break;
+                            }
                         }
                     }
-                    if !info.muxed.is_empty() {
-                        let muxed_url = info.muxed[0].url.clone();
-                        if self.probe_stream_url(&muxed_url, ua).await.is_ok() {
-                            info.video.clear();
-                            return Ok(());
-                        }
-                    }
-                    return Err(first_err);
+                    if recovered { None } else { Some(first_err) }
                 }
+            };
+
+            if let Some(first_err) = video_err {
+                if is_format_specific_probe_error(&first_err) && !info.muxed.is_empty() {
+                    let muxed_url = info.muxed[0].url.clone();
+                    if self.probe_stream_url(&muxed_url, ua).await.is_ok() {
+                        info.video.clear();
+                        info.audio.clear();
+                        return Ok(());
+                    }
+                }
+                return Err(first_err);
             }
+
+            if let Err(audio_err) = self.probe_audio_formats(info, ua).await {
+                if is_format_specific_probe_error(&audio_err) && !info.muxed.is_empty() {
+                    let muxed_url = info.muxed[0].url.clone();
+                    if self.probe_stream_url(&muxed_url, ua).await.is_ok() {
+                        info.video.clear();
+                        info.audio.clear();
+                        return Ok(());
+                    }
+                }
+                return Err(audio_err);
+            }
+            return Ok(());
         }
-        if let Some(fmt) = info.muxed.first().or_else(|| info.audio.first()) {
+        if let Some(fmt) = info.muxed.first() {
             let url = fmt.url.clone();
             self.probe_stream_url(&url, ua).await?;
+        } else if !info.audio.is_empty() {
+            self.probe_audio_formats(info, ua).await?;
         }
         Ok(())
     }
@@ -634,7 +888,7 @@ impl YtClient {
                 Ok(resp) => resp,
                 Err(err @ YtError::Playability { .. }) if !is_terminal_playability_error(&err) => {
                     if !vd.is_empty() {
-                        self.clear_visitor_cache().await;
+                        self.clear_visitor_cache();
                     }
                     if let Some(vd2) = self.visitor_data().await
                         && !vd2.is_empty()
@@ -660,15 +914,11 @@ impl YtClient {
                 match call(vd.clone()).await {
                     Ok(resp) => {
                         let has_hls = resp.pointer("/streamingData/hlsManifestUrl").is_some();
-                        let has_formats = resp
-                            .pointer("/streamingData/formats")
-                            .and_then(Value::as_array)
-                            .is_some_and(|a| !a.is_empty())
-                            || resp
-                                .pointer("/streamingData/adaptiveFormats")
-                                .and_then(Value::as_array)
-                                .is_some_and(|a| !a.is_empty());
-                        if has_hls {
+                        let has_playable_direct = !has_hls && {
+                            let preview = parse_player(&resp);
+                            !preview.muxed.is_empty() || !preview.video.is_empty()
+                        };
+                        if has_hls || has_playable_direct {
                             if vd.is_empty()
                                 && let Some(v) = resp
                                     .pointer("/responseContext/visitorData")
@@ -679,10 +929,10 @@ impl YtClient {
                             last_ok = Some(resp);
                             break;
                         }
-                        last_ok = Some(resp);
-                        if has_formats && attempt >= 1 {
-                            break;
+                        if !kept.is_empty() && vd == kept {
+                            self.inner.ios_visitor.lock().clear();
                         }
+                        last_ok = Some(resp);
                     }
                     Err(e) => {
                         if !kept.is_empty() && vd == kept {
@@ -735,11 +985,11 @@ impl YtClient {
                         return Ok(info);
                     }
                     Err(probe_err) => {
-                        if matches!(
+                        let hls_is_concrete = matches!(
                             &hls_err,
-                            YtError::Playability { reason, .. }
-                                if reason.trim() == "no playable HLS or direct formats in response"
-                        ) {
+                            YtError::Http(_) | YtError::Timeout | YtError::HttpStatus { .. }
+                        );
+                        if !hls_is_concrete {
                             return Err(probe_err);
                         }
                     }
@@ -765,7 +1015,10 @@ impl YtClient {
         ua: &str,
     ) -> Result<(String, String, Vec<StreamFormat>, Vec<StreamFormat>)> {
         for attempt in 0..2 {
-            match self.send_get_ip_matched(master_url, ua, None, None).await {
+            match self
+                .send_get_ip_matched(master_url, ua, None, Some(Duration::from_secs(12)))
+                .await
+            {
                 Ok(resp) => {
                     let status = resp.status().as_u16();
                     let resolved_url = resp.url().to_string();
@@ -794,7 +1047,8 @@ impl YtClient {
                     return Ok((resolved_url, text, video, audio));
                 }
                 Err(e) => {
-                    if attempt == 0 {
+                    let timed_out = matches!(&e, YtError::Http(re) if re.is_timeout());
+                    if attempt == 0 && !timed_out {
                         tokio::time::sleep(Duration::from_millis(300)).await;
                         continue;
                     }
@@ -865,7 +1119,7 @@ impl YtClient {
             Ok(resp) => resp,
             Err(err @ YtError::Playability { .. }) if !is_terminal_playability_error(&err) => {
                 if !vd.is_empty() {
-                    self.clear_visitor_cache().await;
+                    self.clear_visitor_cache();
                 }
                 if let Some(vd2) = self.visitor_data().await
                     && !vd2.is_empty()
@@ -882,14 +1136,16 @@ impl YtClient {
         if info.video.is_empty()
             && info.muxed.is_empty()
             && let Some(hls) = info.hls_url.clone()
-            && let Ok((resolved_url, text, video, audio)) = self.fetch_hls_variants(&hls, ANDROID_UA).await
-            && !video.is_empty()
         {
-            info.audio = audio;
-            info.muxed.clear();
-            info.video = video;
-            info.hls_only = true;
-            info.hls_master_manifest = Some((resolved_url, text));
+            let (resolved_url, text, video, audio) =
+                self.fetch_hls_variants(&hls, ANDROID_UA).await?;
+            if !video.is_empty() {
+                info.audio = audio;
+                info.muxed.clear();
+                info.video = video;
+                info.hls_only = true;
+                info.hls_master_manifest = Some((resolved_url, text));
+            }
         }
         if !info.hls_only && (!info.video.is_empty() || !info.muxed.is_empty()) {
             self.probe_stream_info(&mut info, ANDROID_UA).await?;
@@ -958,7 +1214,7 @@ impl YtClient {
             Ok(resp) => resp,
             Err(err @ YtError::Playability { .. }) if !is_terminal_playability_error(&err) => {
                 if !vd.is_empty() {
-                    self.clear_visitor_cache().await;
+                    self.clear_visitor_cache();
                 }
                 if let Some(vd2) = self.visitor_data().await
                     && !vd2.is_empty()
@@ -975,14 +1231,15 @@ impl YtClient {
         if info.video.is_empty()
             && info.muxed.is_empty()
             && let Some(hls) = info.hls_url.clone()
-            && let Ok((resolved_url, text, video, audio)) = self.fetch_hls_variants(&hls, VR_UA).await
-            && !video.is_empty()
         {
-            info.audio = audio;
-            info.muxed.clear();
-            info.video = video;
-            info.hls_only = true;
-            info.hls_master_manifest = Some((resolved_url, text));
+            let (resolved_url, text, video, audio) = self.fetch_hls_variants(&hls, VR_UA).await?;
+            if !video.is_empty() {
+                info.audio = audio;
+                info.muxed.clear();
+                info.video = video;
+                info.hls_only = true;
+                info.hls_master_manifest = Some((resolved_url, text));
+            }
         }
         if !info.hls_only && (!info.video.is_empty() || !info.muxed.is_empty()) {
             self.probe_stream_info(&mut info, VR_UA).await?;
@@ -992,7 +1249,11 @@ impl YtClient {
     }
 
     pub async fn authed_player_streams(&self, video_id: &str) -> Result<StreamInfo> {
-        match self.authed_player_streams_inner(video_id, &[]).await {
+        let deadline = Some(Instant::now() + STREAM_CASCADE_DEADLINE);
+        match self
+            .authed_player_streams_inner(video_id, &[], deadline, 0, false)
+            .await
+        {
             Ok(info) => Ok(info),
             Err(errs) => {
                 let debug_errs: Vec<String> = errs
@@ -1019,6 +1280,9 @@ impl YtClient {
         &self,
         video_id: &str,
         excluded: &[StreamSource],
+        deadline: Option<Instant>,
+        mut consecutive_transport_errs: u8,
+        stop_on_ipv6_stream_err: bool,
     ) -> std::result::Result<StreamInfo, Vec<(&'static str, YtError)>> {
         if !self.has_tv_auth() && !self.has_web_auth() {
             return Err(vec![(
@@ -1029,40 +1293,71 @@ impl YtClient {
             )]);
         }
 
+        let remaining_budget = |dl: Option<Instant>| -> Option<Duration> {
+            dl.map(|d| d.saturating_duration_since(Instant::now()))
+        };
+
         let po_token = self
             .inner
             .po_provider
             .mint_token(video_id)
             .await
             .map(|tok| tok.to_websafe_base64());
-        let sts = self.signature_timestamp().await;
+        let sts = match remaining_budget(deadline) {
+            Some(rem) if rem.is_zero() => {
+                return Err(vec![("Authed", YtError::Timeout)]);
+            }
+            Some(rem) => tokio::time::timeout(rem, self.signature_timestamp())
+                .await
+                .ok()
+                .flatten(),
+            None => self.signature_timestamp().await,
+        };
         let mut errs = Vec::new();
 
         if self.has_tv_auth() && !excluded.contains(&StreamSource::TvHtml5) {
-            let body = build_player_payload(video_id, None, po_token.as_deref(), sts);
-            match self.call_tv("player", body).await {
-                Ok(r) => match self
+            let fut = async {
+                let body = build_player_payload(video_id, None, po_token.as_deref(), sts);
+                let r = self.call_tv("player", body).await?;
+                let mut info = self
                     .finalize_authed_player(
                         &r,
                         "TVHTML5",
                         StreamSource::TvHtml5,
                         crate::auth::TV_UA,
                     )
-                    .await
-                {
-                    Ok(mut info) => {
-                        if !info.hls_only
-                            && let Err(e) =
-                                self.probe_stream_info(&mut info, crate::auth::TV_UA).await
-                        {
-                            errs.push(("TVHTML5", e));
-                        } else {
-                            return Ok(info);
-                        }
-                    }
-                    Err(e) => errs.push(("TVHTML5", e)),
+                    .await?;
+                if !info.hls_only {
+                    self.probe_stream_info(&mut info, crate::auth::TV_UA).await?;
+                }
+                Ok::<StreamInfo, YtError>(info)
+            };
+            let res = match remaining_budget(deadline) {
+                Some(rem) if rem.is_zero() => Err(YtError::Timeout),
+                Some(rem) => match tokio::time::timeout(rem, fut).await {
+                    Ok(inner) => inner,
+                    Err(_) => Err(YtError::Timeout),
                 },
-                Err(e) => errs.push(("TVHTML5", e)),
+                None => fut.await,
+            };
+            match res {
+                Ok(info) => return Ok(info),
+                Err(e) => {
+                    let ipv6_err = is_ipv6_stream_error(&e);
+                    let timed_out = matches!(e, YtError::Timeout);
+                    if is_transport_or_timeout_error(&e) {
+                        consecutive_transport_errs = consecutive_transport_errs.saturating_add(1);
+                    } else {
+                        consecutive_transport_errs = 0;
+                    }
+                    errs.push(("TVHTML5", e));
+                    if timed_out
+                        || consecutive_transport_errs >= 2
+                        || (ipv6_err && stop_on_ipv6_stream_err)
+                    {
+                        return Err(errs);
+                    }
+                }
             }
         }
 
@@ -1094,34 +1389,54 @@ impl YtClient {
                 if excluded.contains(&source) {
                     continue;
                 }
-                let body = build_player_payload(video_id, None, po_token.as_deref(), sts);
-                let resp = if source == StreamSource::WebAuthed {
-                    self.call_web_authed("player", body).await
-                } else {
-                    self.call_web_authed_with_client(
-                        "player",
-                        body,
-                        client_name,
-                        client_id,
-                        WEB_CLIENT_VERSION,
-                        ua,
-                    )
-                    .await
+                let fut = async {
+                    let body = build_player_payload(video_id, None, po_token.as_deref(), sts);
+                    let r = if source == StreamSource::WebAuthed {
+                        self.call_web_authed("player", body).await?
+                    } else {
+                        self.call_web_authed_with_client(
+                            "player",
+                            body,
+                            client_name,
+                            client_id,
+                            WEB_CLIENT_VERSION,
+                            ua,
+                        )
+                        .await?
+                    };
+                    let mut info = self.finalize_authed_player(&r, label, source, ua).await?;
+                    if !info.hls_only {
+                        self.probe_stream_info(&mut info, ua).await?;
+                    }
+                    Ok::<StreamInfo, YtError>(info)
                 };
-                match resp {
-                    Ok(r) => match self.finalize_authed_player(&r, label, source, ua).await {
-                        Ok(mut info) => {
-                            if !info.hls_only
-                                && let Err(e) = self.probe_stream_info(&mut info, ua).await
-                            {
-                                errs.push((label, e));
-                                continue;
-                            }
-                            return Ok(info);
-                        }
-                        Err(e) => errs.push((label, e)),
+                let res = match remaining_budget(deadline) {
+                    Some(rem) if rem.is_zero() => Err(YtError::Timeout),
+                    Some(rem) => match tokio::time::timeout(rem, fut).await {
+                        Ok(inner) => inner,
+                        Err(_) => Err(YtError::Timeout),
                     },
-                    Err(e) => errs.push((label, e)),
+                    None => fut.await,
+                };
+                match res {
+                    Ok(info) => return Ok(info),
+                    Err(e) => {
+                        let ipv6_err = is_ipv6_stream_error(&e);
+                        let timed_out = matches!(e, YtError::Timeout);
+                        if is_transport_or_timeout_error(&e) {
+                            consecutive_transport_errs =
+                                consecutive_transport_errs.saturating_add(1);
+                        } else {
+                            consecutive_transport_errs = 0;
+                        }
+                        errs.push((label, e));
+                        if timed_out
+                            || consecutive_transport_errs >= 2
+                            || (ipv6_err && stop_on_ipv6_stream_err)
+                        {
+                            break;
+                        }
+                    }
                 }
             }
         }
@@ -1170,6 +1485,43 @@ fn should_probe_url(raw_url: &str) -> bool {
     host.ends_with("googlevideo.com") || host == "127.0.0.1"
 }
 
+struct CascadePassOutcome {
+    debug_errs: Vec<String>,
+    raw_errs: Vec<YtError>,
+    ipv6_stream_failed: bool,
+    next_unauthed_idx: usize,
+}
+
+fn is_ipv6_stream_error(err: &YtError) -> bool {
+    match err {
+        YtError::HttpStatus { status, url, .. } => {
+            (*status == 403 || *status == 408 || (500..=599).contains(status))
+                && crate::config::extract_url_ip_family(url) == Some(crate::config::IpFamily::V6)
+        }
+        YtError::Http(e) => {
+            e.url()
+                .and_then(|u| crate::config::extract_url_ip_family(u.as_str()))
+                == Some(crate::config::IpFamily::V6)
+        }
+        _ => false,
+    }
+}
+
+fn is_transport_or_timeout_error(err: &YtError) -> bool {
+    match err {
+        YtError::Http(_) | YtError::Timeout => true,
+        YtError::HttpStatus { status, .. } => *status == 408,
+        _ => false,
+    }
+}
+
+fn is_format_specific_probe_error(err: &YtError) -> bool {
+    matches!(
+        err,
+        YtError::HttpStatus { status, .. } if matches!(*status, 403 | 404 | 410)
+    )
+}
+
 fn is_terminal_playability_error(err: &YtError) -> bool {
     let YtError::Playability { reason, .. } = err else {
         return false;
@@ -1182,7 +1534,11 @@ fn is_terminal_playability_error(err: &YtError) -> bool {
     low.contains("video is unavailable")
         || low.contains("video unavailable")
         || low.contains("private video")
+        || low.contains("video is private")
         || low.contains("has been removed")
+        || low.contains("confirm your age")
+        || low.contains("members-only")
+        || low.contains("members only")
 }
 
 fn classify_stream_reason(raw: &str) -> Option<(u8, String)> {
@@ -1244,8 +1600,30 @@ fn select_user_stream_error(errs: &[YtError]) -> String {
                 429 => saw_rate_limit = true,
                 403 => saw_forbidden = true,
                 408 | 500..=599 => saw_network = true,
+                451 => consider(
+                    2,
+                    "This video is unavailable due to regional or legal restrictions (HTTP 451)"
+                        .to_string(),
+                ),
+                401 => consider(1, "Stream authorization required (HTTP 401)".to_string()),
+                400 => consider(1, "Stream request rejected (HTTP 400)".to_string()),
+                404 => consider(1, "Video stream unavailable (HTTP 404)".to_string()),
+                410 => consider(1, "Video stream expired (HTTP 410)".to_string()),
                 _ => {}
             },
+            YtError::UnexpectedResponse(msg) => {
+                let low = msg.to_ascii_lowercase();
+                if low.contains("hls")
+                    || low.contains("fetch")
+                    || low.contains("timeout")
+                    || low.contains("timed out")
+                    || low.contains("retry")
+                    || low.contains("retries")
+                    || low.contains("exhausted")
+                {
+                    saw_network = true;
+                }
+            }
             _ => {}
         }
     }
@@ -2533,5 +2911,206 @@ v60.m3u8
         assert_eq!(cache.len(), STREAM_CACHE_MAX_ENTRIES);
         assert!(cache.contains_key(&format!("vid_{}", STREAM_CACHE_MAX_ENTRIES + 19)));
         assert!(!cache.contains_key("vid_0"));
+    }
+
+    #[test]
+    fn stream_user_agent_recognizes_mweb() {
+        assert_eq!(
+            stream_user_agent("https://r1.googlevideo.com/videoplayback?c=MWEB&itag=18"),
+            MWEB_UA
+        );
+        assert_eq!(
+            stream_user_agent("https://manifest.googlevideo.com/api/manifest/hls_playlist/c/MWEB"),
+            MWEB_UA
+        );
+    }
+
+    #[test]
+    fn select_user_stream_error_classifies_client_statuses_and_hls_exhaustion() {
+        assert_eq!(
+            select_user_stream_error(&[YtError::HttpStatus {
+                status: 400,
+                url: "https://www.youtube.com/youtubei/v1/player".into(),
+                body: String::new(),
+            }]),
+            "Stream request rejected (HTTP 400)"
+        );
+        assert_eq!(
+            select_user_stream_error(&[YtError::HttpStatus {
+                status: 401,
+                url: "https://r1.googlevideo.com/videoplayback".into(),
+                body: String::new(),
+            }]),
+            "Stream authorization required (HTTP 401)"
+        );
+        assert_eq!(
+            select_user_stream_error(&[YtError::HttpStatus {
+                status: 404,
+                url: "https://r1.googlevideo.com/videoplayback".into(),
+                body: String::new(),
+            }]),
+            "Video stream unavailable (HTTP 404)"
+        );
+        assert_eq!(
+            select_user_stream_error(&[YtError::HttpStatus {
+                status: 410,
+                url: "https://r1.googlevideo.com/videoplayback".into(),
+                body: String::new(),
+            }]),
+            "Video stream expired (HTTP 410)"
+        );
+        assert_eq!(
+            select_user_stream_error(&[YtError::HttpStatus {
+                status: 451,
+                url: "https://r1.googlevideo.com/videoplayback".into(),
+                body: String::new(),
+            }]),
+            "This video is unavailable due to regional or legal restrictions (HTTP 451)"
+        );
+        assert_eq!(
+            select_user_stream_error(&[YtError::UnexpectedResponse(
+                "HLS playlist fetch exhausted retries".into()
+            )]),
+            "Network error while loading video stream"
+        );
+        assert_eq!(
+            select_user_stream_error(&[YtError::UnexpectedResponse(
+                "stream fetch timeout".into()
+            )]),
+            "Network error while loading video stream"
+        );
+    }
+
+    #[test]
+    fn exclude_aware_stream_cache_caps_ttl_to_five_minutes() {
+        let client = YtClient::new(Default::default()).unwrap();
+        let info = StreamInfo {
+            id: "dQw4w9WgXcQ".into(),
+            source: StreamSource::Android,
+            ..Default::default()
+        };
+        client.cache_put_stream_with_ttl("dQw4w9WgXcQ", &info, STREAM_EXCLUDED_CACHE_TTL);
+        assert!(client.cache_get_stream("dQw4w9WgXcQ").is_some());
+        {
+            let mut cache = client.inner.stream_cache.lock();
+            let entry = cache.get_mut("dQw4w9WgXcQ").unwrap();
+            assert_eq!(entry.ttl, STREAM_EXCLUDED_CACHE_TTL);
+            entry.inserted_at = Instant::now() - STREAM_EXCLUDED_CACHE_TTL - Duration::from_secs(1);
+        }
+        assert!(client.cache_get_stream("dQw4w9WgXcQ").is_none());
+    }
+
+    #[test]
+    fn ipv6_stream_error_and_terminal_playability_detection() {
+        let v6_403 = YtError::HttpStatus {
+            status: 403,
+            url: "https://rr1---sn-a.googlevideo.com/videoplayback?ip=2001%3Adb8%3A%3A1".into(),
+            body: String::new(),
+        };
+        let v4_403 = YtError::HttpStatus {
+            status: 403,
+            url: "https://rr1---sn-a.googlevideo.com/videoplayback?ip=203.0.113.5".into(),
+            body: String::new(),
+        };
+        assert!(is_ipv6_stream_error(&v6_403));
+        assert!(!is_ipv6_stream_error(&v4_403));
+
+        assert!(is_terminal_playability_error(&YtError::Playability {
+            client: "visionOS",
+            reason: "This video is private".into(),
+        }));
+        assert!(is_terminal_playability_error(&YtError::Playability {
+            client: "visionOS",
+            reason: "Sign in to confirm your age".into(),
+        }));
+        assert!(is_terminal_playability_error(&YtError::Playability {
+            client: "visionOS",
+            reason: "Join this channel to get access to members-only content".into(),
+        }));
+        assert!(!is_terminal_playability_error(&YtError::Playability {
+            client: "visionOS",
+            reason: "Sign in to confirm you're not a bot".into(),
+        }));
+    }
+
+    #[tokio::test]
+    async fn probe_stream_info_prunes_unverified_high_res_and_probes_audio() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            for _ in 0..5 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 1024];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let resp = if req.contains("GET /v2160 ")
+                    || req.contains("GET /v1080 ")
+                    || req.contains("GET /a_opus ")
+                {
+                    "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                } else {
+                    "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-0/10\r\nContent-Length: 1\r\nConnection: close\r\n\r\na"
+                };
+                sock.write_all(resp.as_bytes()).await.unwrap();
+            }
+        });
+
+        let client = YtClient::new(Default::default()).unwrap();
+        let mut info = StreamInfo {
+            video: vec![
+                StreamFormat {
+                    height: 2160,
+                    url: format!("http://{addr}/v2160"),
+                    ..Default::default()
+                },
+                StreamFormat {
+                    height: 1440,
+                    url: format!("http://{addr}/v1440"),
+                    ..Default::default()
+                },
+                StreamFormat {
+                    height: 1080,
+                    url: format!("http://{addr}/v1080"),
+                    ..Default::default()
+                },
+                StreamFormat {
+                    height: 720,
+                    url: format!("http://{addr}/v720"),
+                    ..Default::default()
+                },
+                StreamFormat {
+                    height: 360,
+                    url: format!("http://{addr}/v360"),
+                    ..Default::default()
+                },
+            ],
+            audio: vec![
+                StreamFormat {
+                    mime: "audio/webm".into(),
+                    bitrate: 160_000,
+                    is_audio: true,
+                    url: format!("http://{addr}/a_opus"),
+                    ..Default::default()
+                },
+                StreamFormat {
+                    mime: "audio/mp4".into(),
+                    bitrate: 128_000,
+                    is_audio: true,
+                    url: format!("http://{addr}/a_aac"),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+
+        client.probe_stream_info(&mut info, ANDROID_UA).await.unwrap();
+        let heights: Vec<u32> = info.video.iter().map(|v| v.height).collect();
+        assert_eq!(heights, vec![720, 360]);
+        assert_eq!(info.audio.len(), 1);
+        assert_eq!(info.audio[0].mime, "audio/mp4");
+        server.await.unwrap();
     }
 }

@@ -1403,7 +1403,7 @@ html:has(.app-shell.native-glass) body {
     display: flex;
     flex-direction: column;
     align-items: center;
-    justify-content: center;
+    justify-content: safe center;
     gap: 0.7143rem;
     background: rgba(6, 12, 22, 0.78);
     backdrop-filter: blur(8px);
@@ -1417,6 +1417,22 @@ html:has(.app-shell.native-glass) body {
     word-break: break-word;
     z-index: 12;
     animation: backdropFadeIn 170ms var(--ease-out) backwards;
+}
+
+.player-status-overlay > :first-child {
+    margin-top: auto;
+}
+
+.player-status-overlay > :last-child {
+    margin-bottom: auto;
+}
+
+.player-status-overlay.is-buffering {
+    pointer-events: none;
+    background: rgba(6, 10, 18, 0.25);
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+    z-index: 4;
 }
 
 .player-status-msg {
@@ -2333,6 +2349,25 @@ html:has(.app-shell.native-glass) body {
     gap: 0.7143rem;
     min-width: 0;
     max-width: 100%;
+    flex: 0 1 auto;
+}
+
+.channel-chip > img,
+.channel-chip > .btn,
+.channel-chip > .popover-anchor {
+    flex-shrink: 0;
+}
+
+.channel-chip > div:not(.popover-anchor) {
+    min-width: 0;
+    flex: 1 1 auto;
+    overflow: hidden;
+}
+
+.channel-chip > div:not(.popover-anchor) > div {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
 }
 
 .action-pills {
@@ -4745,6 +4780,20 @@ input[type="checkbox"]:not(.toggle-switch):disabled {
         max-width: calc(100vw - 0.9rem);
     }
 
+    .popover-menu {
+        position: fixed;
+        left: 0.75rem;
+        right: 0.75rem;
+        bottom: calc(var(--mobile-nav-h, 58px) + env(safe-area-inset-bottom, 0px) + 0.75rem);
+        top: auto;
+        min-width: 0 !important;
+        max-width: none;
+        max-height: 55dvh !important;
+        overflow-y: auto;
+        z-index: 95 !important;
+        transform-origin: bottom center;
+    }
+
     .player-overlay-controls {
         padding: 0.75rem 0.55rem 0.45rem;
         gap: 0.25rem;
@@ -5205,15 +5254,17 @@ video::cue {
         height: 2.4rem;
     }
 
-    .ctrl-btn {
-        min-width: 2.25rem;
-        height: 2.25rem;
-    }
-
     .shorts-rail-circle:not(.active) {
         backdrop-filter: none;
         -webkit-backdrop-filter: none;
         background-color: rgba(10, 18, 34, 0.74);
+    }
+}
+
+@media (pointer: coarse) and (min-width: 641px) {
+    .ctrl-btn {
+        min-width: 2.25rem;
+        height: 2.25rem;
     }
 }
 

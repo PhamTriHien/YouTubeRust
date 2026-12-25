@@ -16,6 +16,7 @@ const MAX_BRANDING_CACHE: usize = 4_000;
 const MAX_SPONSOR_CACHE: usize = 256;
 const MAX_RYD_CACHE: usize = 256;
 const SERVICE_CACHE_TTL: Duration = Duration::from_secs(15 * 60);
+const BRANDING_NONE_CACHE_TTL: Duration = Duration::from_secs(5 * 60);
 const DEARROW_CONCURRENCY: usize = 8;
 
 fn cache_get_ttl<V: Clone>(
@@ -49,11 +50,21 @@ fn cache_put_ttl<V>(
     cache.insert(key, (Instant::now(), val));
 }
 
+fn branding_entry_fresh(val: &Option<DeArrowBranding>, inserted_at: Instant) -> bool {
+    let ttl = if val.is_some() {
+        SERVICE_CACHE_TTL
+    } else {
+        BRANDING_NONE_CACHE_TTL
+    };
+    inserted_at.elapsed() < ttl
+}
+
 fn branding_cache_insert(
     cache: &mut HashMap<String, (Option<DeArrowBranding>, Instant)>,
     key: String,
     val: Option<DeArrowBranding>,
 ) {
+    cache.retain(|_, (v, ts)| branding_entry_fresh(v, *ts));
     if cache.len() >= MAX_BRANDING_CACHE && !cache.contains_key(&key) {
         let mut oldest: Vec<(String, Instant)> = cache
             .iter()
@@ -220,9 +231,8 @@ impl ServicesClient {
         if video_id.is_empty() || categories.is_empty() {
             return Ok(Vec::new());
         }
-        let cats_json = serde_json::to_string(categories)?;
+        let (cache_key, cats_json) = sponsor_cache_key_and_json(server, categories, video_id)?;
         let trimmed_server = server.trim_end_matches('/');
-        let cache_key = format!("{trimmed_server}|{cats_json}|{video_id}");
         if let Some(cached) = cache_get_ttl(&self.sponsor_cache.lock(), &cache_key, SERVICE_CACHE_TTL) {
             return Ok(cached);
         }
@@ -369,10 +379,14 @@ impl ServicesClient {
     }
 
     pub fn branding_cached(&self, video_id: &str) -> Option<Option<DeArrowBranding>> {
-        self.branding_cache
-            .lock()
-            .get(video_id)
-            .map(|(val, _)| val.clone())
+        let mut cache = self.branding_cache.lock();
+        let (val, inserted_at) = cache.get(video_id)?;
+        if branding_entry_fresh(val, *inserted_at) {
+            Some(val.clone())
+        } else {
+            cache.remove(video_id);
+            None
+        }
     }
 
     pub async fn dearrow_branding(&self, video_id: &str) -> Option<DeArrowBranding> {
@@ -544,6 +558,19 @@ fn build_sponsor_submit_request(
         "userAgent": format!("YouTubeRust/{}", env!("CARGO_PKG_VERSION")),
     });
     Ok((url, payload))
+}
+
+fn sponsor_cache_key_and_json(
+    server: &str,
+    categories: &[String],
+    video_id: &str,
+) -> Result<(String, String)> {
+    let mut sorted: Vec<&str> = categories.iter().map(String::as_str).collect();
+    sorted.sort_unstable();
+    sorted.dedup();
+    let cats_json = serde_json::to_string(&sorted)?;
+    let trimmed_server = server.trim_end_matches('/');
+    Ok((format!("{trimmed_server}|{cats_json}|{video_id}"), cats_json))
 }
 
 fn sha_prefix(id: &str) -> String {
@@ -974,5 +1001,69 @@ mod tests {
         let parsed = parse_dearrow_entry(&v_thumb_neg, "vid2").unwrap();
         assert_eq!(parsed.title.as_deref(), Some("Good Title"));
         assert_eq!(parsed.thumbnail_time, Some(15.0));
+    }
+
+    #[test]
+    fn sponsor_cache_key_sorts_and_deduplicates_categories() {
+        let a = vec![
+            "outro".to_string(),
+            "sponsor".to_string(),
+            "intro".to_string(),
+        ];
+        let b = vec![
+            "intro".to_string(),
+            "outro".to_string(),
+            "sponsor".to_string(),
+            "sponsor".to_string(),
+        ];
+        let (key_a, json_a) =
+            sponsor_cache_key_and_json("https://sponsor.ajay.app/", &a, "dQw4w9WgXcQ").unwrap();
+        let (key_b, json_b) =
+            sponsor_cache_key_and_json("https://sponsor.ajay.app", &b, "dQw4w9WgXcQ").unwrap();
+        assert_eq!(key_a, key_b);
+        assert_eq!(json_a, r#"["intro","outro","sponsor"]"#);
+        assert_eq!(json_a, json_b);
+    }
+
+    #[test]
+    fn branding_cached_enforces_some_and_none_ttls() {
+        let client = ServicesClient::new(reqwest::Client::new());
+        let now = Instant::now();
+        let sample = DeArrowBranding {
+            title: Some("Clean Title".into()),
+            thumbnail_time: Some(5.0),
+        };
+        {
+            let mut cache = client.branding_cache.lock();
+            cache.insert(
+                "fresh_some".into(),
+                (Some(sample.clone()), now - Duration::from_secs(60)),
+            );
+            cache.insert(
+                "expired_some".into(),
+                (
+                    Some(sample.clone()),
+                    now - SERVICE_CACHE_TTL - Duration::from_secs(1),
+                ),
+            );
+            cache.insert(
+                "fresh_none".into(),
+                (None, now - Duration::from_secs(60)),
+            );
+            cache.insert(
+                "expired_none".into(),
+                (
+                    None,
+                    now - BRANDING_NONE_CACHE_TTL - Duration::from_secs(1),
+                ),
+            );
+        }
+
+        assert_eq!(client.branding_cached("fresh_some"), Some(Some(sample)));
+        assert_eq!(client.branding_cached("expired_some"), None);
+        assert_eq!(client.branding_cached("fresh_none"), Some(None));
+        assert_eq!(client.branding_cached("expired_none"), None);
+        assert!(!client.branding_cache.lock().contains_key("expired_some"));
+        assert!(!client.branding_cache.lock().contains_key("expired_none"));
     }
 }

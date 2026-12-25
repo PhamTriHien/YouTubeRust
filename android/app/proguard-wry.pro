@@ -26,6 +26,8 @@
   void loadUrlMainThread(...);
   void loadHTMLMainThread(...);
   void evalScript(...);
+  void clearAllBrowsingData();
+  java.lang.String getCookies(java.lang.String);
 }
 
 -keep class dev.dioxus.main.RustWebChromeClient,dev.dioxus.main.RustWebViewClient {
