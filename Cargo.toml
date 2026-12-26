@@ -6,10 +6,11 @@ members = [
     "crates/yt-services",
     "crates/yt-store",
     "apps/yt-app",
+    "apps/yt-desktop",
 ]
 
 [workspace.package]
-version = "0.1.21"
+version = "0.2.0"
 edition = "2024"
 license = "MIT"
 

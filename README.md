@@ -1,12 +1,12 @@
 # YouTubeRust
 
-Cross-platform YouTube client written in Rust with Dioxus desktop/mobile UI, local SQLite storage, multi-account login and channel switching, LAN device synchronization, multi-region search, native Android playback integration, and automatic in-app updates.
+Cross-platform YouTube client written in Rust with a pure native `egui` + `libmpv` Desktop UI (`apps/yt-desktop`), Dioxus Mobile UI (`apps/yt-app`), local SQLite storage, multi-account login and channel switching, LAN device synchronization, multi-region search, native Android playback integration, and automatic in-app updates.
 
 ## Supported Platforms
 
-- **Windows** (`x86_64`) — `.zip` archive with native `YouTubeRust.exe`
-- **Linux** (`x86_64`) — `.tar.gz` archive and `.deb` package (WebKit2GTK 4.1)
-- **macOS** (`arm64` & `x86_64`) — `.dmg` disk image with `.app` bundle
+- **Windows** (`x86_64`) — `.zip` archive with native `YouTubeRust.exe` + `libmpv-2.dll` (zero WebView2 dependency)
+- **Linux** (`x86_64`) — `.tar.gz` archive and `.deb` package (native OpenGL + `libmpv2`, zero WebKit2GTK dependency)
+- **macOS** (`arm64` & `x86_64`) — `.dmg` disk image with `.app` bundle (bundled `libmpv.2.dylib`)
 - **Android** (`arm64-v8a`) — signed release `.apk` with Picture-in-Picture and MediaSession controls
 - **iOS** (`arm64`) — `.ipa` package (`Payload/YouTubeRust.app`) for iPhone/iPad (iOS 15.0+) with WKWebView Picture-in-Picture and background audio
 
@@ -24,7 +24,7 @@ Desktop and Android builds automatically check GitHub Releases for newer version
 ### Windows
 
 1. Download `YouTubeRust-<version>-windows-x86_64.zip` from Releases and verify its SHA-256 hash against `SHA256SUMS.txt`.
-2. Extract the archive and run `YouTubeRust.exe`.
+2. Extract the archive (keep `YouTubeRust.exe` and `libmpv-2.dll` in the same folder) and run `YouTubeRust.exe`.
 
 ### Linux
 
@@ -32,7 +32,7 @@ Desktop and Android builds automatically check GitHub Releases for newer version
   ```bash
   sudo apt install ./YouTubeRust-<version>-linux-x86_64.deb
   ```
-- **Tarball:** Extract `YouTubeRust-<version>-linux-x86_64.tar.gz` and run `./youtuberust`. Requires `libwebkit2gtk-4.1-0`, `libgtk-3-0`, and `libayatana-appindicator3-1`.
+- **Tarball:** Extract `YouTubeRust-<version>-linux-x86_64.tar.gz` and run `./youtuberust`. Requires `libmpv2`, `libgl1`, and `libxkbcommon0`.
 
 ### macOS
 
@@ -60,13 +60,13 @@ Desktop and Android builds automatically check GitHub Releases for newer version
 ```bash
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
-cargo build --release --bin yt-app -p yt-app
+cargo build --release --bin yt-desktop -p yt-desktop
 ```
 
-On Ubuntu/Debian, install build dependencies first:
+On Ubuntu/Debian, install build & runtime dependencies first:
 
 ```bash
-sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev libxdo-dev libsoup-3.0-dev libjavascriptcoregtk-4.1-dev libssl-dev pkg-config
+sudo apt-get install -y libgl1-mesa-dev libx11-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev libwayland-dev libssl-dev pkg-config libmpv2
 ```
 
 ### Android (ARM64)

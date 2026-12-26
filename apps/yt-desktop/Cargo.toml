@@ -1,0 +1,37 @@
+[package]
+name = "yt-desktop"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "yt-desktop"
+path = "src/main.rs"
+
+[dependencies]
+yt-core = { workspace = true, features = ["browser-login"] }
+yt-proxy.workspace = true
+yt-services.workspace = true
+yt-store.workspace = true
+eframe = { version = "0.38.1", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "glow", "links", "system_fonts", "wayland", "x11"] }
+libloading = "0.9.1"
+image = { version = "0.25.10", default-features = false, features = ["jpeg", "png", "webp"] }
+open = "5.4.5"
+rfd = "0.18.0"
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+futures-util.workspace = true
+base64.workspace = true
+chrono.workspace = true
+parking_lot.workspace = true
+url.workspace = true
+reqwest.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+tray-icon = { version = "0.29.0", default-features = false, features = ["ksni"] }
+
+[target.'cfg(not(target_os = "linux"))'.dependencies]
+tray-icon = { version = "0.29.0", default-features = false }

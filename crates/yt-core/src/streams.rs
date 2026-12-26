@@ -456,6 +456,9 @@ impl YtClient {
         let mut skip_authed = false;
         let mut next_unauthed_idx = UNAUTHED_CLIENTS.len();
 
+        let saw_ipv6_api_peer = std::sync::atomic::AtomicBool::new(false);
+        let mut consecutive_ipv6_playability: u8 = 0;
+
         for (idx, &(source, label)) in UNAUTHED_CLIENTS
             .iter()
             .enumerate()
@@ -476,11 +479,26 @@ impl YtClient {
 
             let res = tokio::time::timeout(remaining, async {
                 let info = match source {
-                    StreamSource::VisionOs => self.visionos_streams(video_id).await?,
-                    StreamSource::Ios => self.ios_streams(video_id).await?,
-                    StreamSource::IosProducer => self.ios_producer_streams(video_id).await?,
-                    StreamSource::Android => self.android_streams(video_id).await?,
-                    StreamSource::AndroidVr => self.android_vr_streams(video_id).await?,
+                    StreamSource::VisionOs => {
+                        self.visionos_streams_tracked(video_id, Some(&saw_ipv6_api_peer))
+                            .await?
+                    }
+                    StreamSource::Ios => {
+                        self.ios_streams_tracked(video_id, Some(&saw_ipv6_api_peer))
+                            .await?
+                    }
+                    StreamSource::IosProducer => {
+                        self.ios_producer_streams_tracked(video_id, Some(&saw_ipv6_api_peer))
+                            .await?
+                    }
+                    StreamSource::Android => {
+                        self.android_streams_tracked(video_id, Some(&saw_ipv6_api_peer))
+                            .await?
+                    }
+                    StreamSource::AndroidVr => {
+                        self.android_vr_streams_tracked(video_id, Some(&saw_ipv6_api_peer))
+                            .await?
+                    }
                     _ => unreachable!(),
                 };
                 if !info.video.is_empty() || !info.muxed.is_empty() || info.hls_url.is_some() {
@@ -514,9 +532,19 @@ impl YtClient {
                     }
                     let live_offline = is_live_stream_offline_error(&e);
                     let terminal = is_terminal_playability_error(&e);
+                    let non_terminal_playability_on_v6 = matches!(e, YtError::Playability { .. })
+                        && !terminal
+                        && saw_ipv6_api_peer.load(std::sync::atomic::Ordering::Relaxed);
+                    if non_terminal_playability_on_v6 {
+                        consecutive_ipv6_playability =
+                            consecutive_ipv6_playability.saturating_add(1);
+                    } else {
+                        consecutive_ipv6_playability = 0;
+                    }
                     debug_errs.push(format!("{label}: {e}"));
                     raw_errs.push(e);
-                    if ipv6_err && stop_on_ipv6_stream_err {
+                    if (ipv6_err || consecutive_ipv6_playability >= 2) && stop_on_ipv6_stream_err {
+                        ipv6_stream_failed = true;
                         next_unauthed_idx = idx + 1;
                         break;
                     }
@@ -564,6 +592,15 @@ impl YtClient {
             }
         }
 
+        if !ipv6_stream_failed
+            && stop_on_ipv6_stream_err
+            && saw_ipv6_api_peer.load(std::sync::atomic::Ordering::Relaxed)
+            && !raw_errs.is_empty()
+            && !raw_errs.iter().any(is_terminal_playability_error)
+        {
+            ipv6_stream_failed = true;
+        }
+
         Err(CascadePassOutcome {
             debug_errs,
             raw_errs,
@@ -572,7 +609,11 @@ impl YtClient {
         })
     }
 
-    async fn visionos_streams(&self, video_id: &str) -> Result<StreamInfo> {
+    async fn visionos_streams_tracked(
+        &self,
+        video_id: &str,
+        ipv6_peer: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<StreamInfo> {
         self.hls_client(
             video_id,
             HlsClientSpec {
@@ -591,11 +632,16 @@ impl YtClient {
                 }),
                 use_cached_visitor: true,
             },
+            ipv6_peer,
         )
         .await
     }
 
-    async fn ios_streams(&self, video_id: &str) -> Result<StreamInfo> {
+    async fn ios_streams_tracked(
+        &self,
+        video_id: &str,
+        ipv6_peer: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<StreamInfo> {
         self.hls_client(
             video_id,
             HlsClientSpec {
@@ -614,11 +660,16 @@ impl YtClient {
                 }),
                 use_cached_visitor: false,
             },
+            ipv6_peer,
         )
         .await
     }
 
-    async fn ios_producer_streams(&self, video_id: &str) -> Result<StreamInfo> {
+    async fn ios_producer_streams_tracked(
+        &self,
+        video_id: &str,
+        ipv6_peer: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<StreamInfo> {
         self.hls_client(
             video_id,
             HlsClientSpec {
@@ -637,8 +688,100 @@ impl YtClient {
                 }),
                 use_cached_visitor: true,
             },
+            ipv6_peer,
         )
         .await
+    }
+
+    async fn send_head_ip_matched(
+        &self,
+        url: &str,
+        ua: &str,
+        timeout: Option<Duration>,
+    ) -> Result<reqwest::Response> {
+        let clients = self.stream_http_clients();
+        let (client, pinned) = clients.client_for_url(url);
+        let send = |c: &reqwest::Client, req_timeout: Option<Duration>| {
+            let mut req = c.head(url).header("User-Agent", ua);
+            if let Some(t) = req_timeout {
+                req = req.timeout(t);
+            }
+            req.send()
+        };
+        let attempt_timeout = if pinned {
+            timeout.map(|t| t.min(Duration::from_secs(6)))
+        } else {
+            timeout
+        };
+        match send(&client, attempt_timeout).await {
+            Ok(resp) => Ok(resp),
+            Err(_) if pinned => Ok(send(&clients.default_client(), timeout).await?),
+            Err(err) => Err(err.into()),
+        }
+    }
+
+    async fn probe_hls_segment_url(&self, url: &str, ua: &str) -> Result<()> {
+        if !should_probe_url(url) {
+            return Ok(());
+        }
+        let resp = self
+            .send_head_ip_matched(url, ua, Some(Duration::from_secs(8)))
+            .await?;
+        let status = resp.status().as_u16();
+        if status == 405 || status == 501 {
+            return self.probe_stream_url(url, ua).await;
+        }
+        if status < 400 || status == 416 {
+            return Ok(());
+        }
+        Err(YtError::HttpStatus {
+            status,
+            url: url.to_string(),
+            body: String::new(),
+        })
+    }
+
+    async fn probe_hls_variants(
+        &self,
+        resolved_master_url: &str,
+        video: &[StreamFormat],
+        ua: &str,
+    ) -> Result<()> {
+        let master_base = url::Url::parse(resolved_master_url).ok();
+        let resolve_variant = |raw: &str| -> String {
+            let trimmed = raw.trim();
+            if let Some(base) = master_base.as_ref()
+                && let Ok(joined) = base.join(trimmed)
+            {
+                return joined.into();
+            }
+            trimmed.to_string()
+        };
+        let preferred = video
+            .iter()
+            .find(|v| v.height <= 1080 && !is_hdr_codecs(&v.codecs) && should_probe_url(&resolve_variant(&v.url)))
+            .or_else(|| video.iter().find(|v| should_probe_url(&resolve_variant(&v.url))));
+        let Some(fmt) = preferred else {
+            return Ok(());
+        };
+        let variant_url = resolve_variant(&fmt.url);
+        let resp = self
+            .send_get_ip_matched(&variant_url, ua, None, Some(Duration::from_secs(8)))
+            .await?;
+        let status = resp.status().as_u16();
+        let sub_resolved = resp.url().to_string();
+        let sub_text = resp.text().await?;
+        if status >= 400 {
+            return Err(YtError::HttpStatus {
+                status,
+                url: variant_url,
+                body: sub_text.chars().take(200).collect(),
+            });
+        }
+        if let Some(seg_url) = extract_first_hls_segment_uri(&sub_text, &sub_resolved) {
+            self.probe_hls_segment_url(&seg_url, ua).await?;
+        }
+        Ok(())
     }
 
     async fn send_get_ip_matched(
@@ -989,7 +1132,12 @@ impl YtClient {
         Ok(())
     }
 
-    async fn hls_client(&self, video_id: &str, spec: HlsClientSpec) -> Result<StreamInfo> {
+    async fn hls_client(
+        &self,
+        video_id: &str,
+        spec: HlsClientSpec,
+        ipv6_peer: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<StreamInfo> {
         let cfg = self.config();
         let http = self.http_client();
         let url = format!("{INNERTUBE_BASE}/player?prettyPrint=false");
@@ -1024,6 +1172,11 @@ impl YtClient {
             let label = spec.label;
             async move {
                 let resp = req.json(&body).send().await?;
+                if let Some(flag) = ipv6_peer
+                    && resp.remote_addr().is_some_and(|a| a.is_ipv6())
+                {
+                    flag.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
                 let status_code = resp.status().as_u16();
                 let txt = resp.text().await?;
                 if status_code >= 400 {
@@ -1201,6 +1354,9 @@ impl YtClient {
                         });
                     }
                     let (video, audio) = parse_hls_master(&text);
+                    if !video.is_empty() {
+                        self.probe_hls_variants(&resolved_url, &video, ua).await?;
+                    }
                     return Ok((resolved_url, text, video, audio));
                 }
                 Err(e) => {
@@ -1218,7 +1374,11 @@ impl YtClient {
         ))
     }
 
-    async fn android_streams(&self, video_id: &str) -> Result<StreamInfo> {
+    async fn android_streams_tracked(
+        &self,
+        video_id: &str,
+        ipv6_peer: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<StreamInfo> {
         let cfg = self.config();
         let http = self.http_client();
         let url = format!("{INNERTUBE_BASE}/player?prettyPrint=false");
@@ -1256,6 +1416,11 @@ impl YtClient {
             let url_ref = url.clone();
             async move {
                 let resp = req.json(&body).send().await?;
+                if let Some(flag) = ipv6_peer
+                    && resp.remote_addr().is_some_and(|a| a.is_ipv6())
+                {
+                    flag.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
                 let status_code = resp.status().as_u16();
                 let txt = resp.text().await?;
                 if status_code >= 400 {
@@ -1312,6 +1477,14 @@ impl YtClient {
     }
 
     pub async fn android_vr_streams(&self, video_id: &str) -> Result<StreamInfo> {
+        self.android_vr_streams_tracked(video_id, None).await
+    }
+
+    async fn android_vr_streams_tracked(
+        &self,
+        video_id: &str,
+        ipv6_peer: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<StreamInfo> {
         let cfg = self.config();
         let http = self.http_client();
         let url = format!("{INNERTUBE_BASE}/player?prettyPrint=false");
@@ -1351,6 +1524,11 @@ impl YtClient {
             let url_ref = url.clone();
             async move {
                 let resp = req.json(&body).send().await?;
+                if let Some(flag) = ipv6_peer
+                    && resp.remote_addr().is_some_and(|a| a.is_ipv6())
+                {
+                    flag.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
                 let status_code = resp.status().as_u16();
                 let txt = resp.text().await?;
                 if status_code >= 400 {
@@ -1644,6 +1822,42 @@ fn should_probe_url(raw_url: &str) -> bool {
     };
     let host = host.to_ascii_lowercase();
     host.ends_with("googlevideo.com") || host == "127.0.0.1"
+}
+
+fn extract_first_hls_segment_uri(playlist: &str, base_url: &str) -> Option<String> {
+    let base = url::Url::parse(base_url).ok();
+    let resolve = |raw: &str| -> String {
+        let trimmed = raw.trim();
+        if let Some(b) = base.as_ref()
+            && let Ok(joined) = b.join(trimmed)
+        {
+            return joined.into();
+        }
+        trimmed.to_string()
+    };
+    let mut map_fallback: Option<String> = None;
+    for raw_line in playlist.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if !line.starts_with('#') {
+            return Some(resolve(line));
+        }
+        if map_fallback.is_none()
+            && line.starts_with("#EXT-X-MAP:")
+            && let Some(pos) = line.find("URI=\"")
+        {
+            let rest = &line[pos + 5..];
+            if let Some(end) = rest.find('"') {
+                let uri = rest[..end].trim();
+                if !uri.is_empty() {
+                    map_fallback = Some(resolve(uri));
+                }
+            }
+        }
+    }
+    map_fallback
 }
 
 struct CascadePassOutcome {
@@ -3825,6 +4039,108 @@ v60.m3u8
             remaining,
             vec![("English", 128_000), ("Tiếng Việt", 128_000), ("English", 48_000)]
         );
+        server.await.unwrap();
+    }
+
+    #[test]
+    fn extract_first_hls_segment_uri_handles_absolute_relative_and_map() {
+        let base = "https://manifest.googlevideo.com/api/manifest/hls_playlist/index.m3u8";
+        let abs_pl = "#EXTM3U\n#EXTINF:5.0,\nhttps://rr1---sn-a.googlevideo.com/seg0.ts\n";
+        assert_eq!(
+            extract_first_hls_segment_uri(abs_pl, base).as_deref(),
+            Some("https://rr1---sn-a.googlevideo.com/seg0.ts")
+        );
+
+        let rel_pl = "#EXTM3U\n#EXTINF:5.0,\nseg_000.ts\n";
+        assert_eq!(
+            extract_first_hls_segment_uri(rel_pl, base).as_deref(),
+            Some("https://manifest.googlevideo.com/api/manifest/hls_playlist/seg_000.ts")
+        );
+
+        let map_only = "#EXTM3U\n#EXT-X-MAP:URI=\"init.mp4\"\n";
+        assert_eq!(
+            extract_first_hls_segment_uri(map_only, base).as_deref(),
+            Some("https://manifest.googlevideo.com/api/manifest/hls_playlist/init.mp4")
+        );
+    }
+
+    #[tokio::test]
+    async fn fetch_hls_variants_rejects_403_segment_and_accepts_200_or_405_fallback() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            for _ in 0..8 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 2048];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let line = req.lines().next().unwrap_or("");
+                let resp = if line.starts_with("GET /master_bad.m3u8 ") {
+                    let body = format!(
+                        "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=2000000,RESOLUTION=1920x1080,CODECS=\"avc1.640028\"\nhttp://{addr}/sub_bad.m3u8\n"
+                    );
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                } else if line.starts_with("GET /sub_bad.m3u8 ") {
+                    let body = format!("#EXTM3U\n#EXTINF:5.0,\nhttp://{addr}/seg_bad.ts\n");
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                } else if line.starts_with("HEAD /seg_bad.ts ") {
+                    "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        .to_string()
+                } else if line.starts_with("GET /master_ok.m3u8 ") {
+                    let body = format!(
+                        "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=2000000,RESOLUTION=1920x1080,CODECS=\"avc1.640028\"\nhttp://{addr}/sub_ok.m3u8\n"
+                    );
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                } else if line.starts_with("GET /sub_ok.m3u8 ") {
+                    let body = format!("#EXTM3U\n#EXTINF:5.0,\nhttp://{addr}/seg_405.ts\n");
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                } else if line.starts_with("HEAD /seg_405.ts ") {
+                    "HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        .to_string()
+                } else if line.starts_with("GET /seg_405.ts ") {
+                    "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-0/10\r\nContent-Length: 1\r\nConnection: close\r\n\r\na"
+                        .to_string()
+                } else {
+                    "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        .to_string()
+                };
+                sock.write_all(resp.as_bytes()).await.unwrap();
+                if line.starts_with("GET /seg_405.ts ") {
+                    break;
+                }
+            }
+        });
+
+        let client = YtClient::new(Default::default()).unwrap();
+        let err = client
+            .fetch_hls_variants(&format!("http://{addr}/master_bad.m3u8"), WEB_SAFARI_UA)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, YtError::HttpStatus { status: 403, .. }),
+            "expected 403, got {err:?}"
+        );
+
+        let (_, _, video, _) = client
+            .fetch_hls_variants(&format!("http://{addr}/master_ok.m3u8"), VISION_UA)
+            .await
+            .unwrap();
+        assert_eq!(video.len(), 1);
         server.await.unwrap();
     }
 }

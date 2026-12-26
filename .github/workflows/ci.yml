@@ -22,6 +22,12 @@ jobs:
             libxdo-dev \
             libsoup-3.0-dev \
             libjavascriptcoregtk-4.1-dev \
+            libgl1-mesa-dev \
+            libx11-dev \
+            libxcb-shape0-dev \
+            libxcb-xfixes0-dev \
+            libxkbcommon-dev \
+            libwayland-dev \
             libssl-dev \
             pkg-config
       - uses: dtolnay/rust-toolchain@stable

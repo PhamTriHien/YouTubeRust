@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v0.1.21)"
+        description: "Release tag (e.g. v0.2.0)"
         required: false
-        default: "v0.1.21"
+        default: "v0.2.0"
 
 permissions:
   contents: write
@@ -30,7 +30,7 @@ jobs:
           if [[ "${{ github.ref_type }}" == "tag" ]]; then
             TAG="${{ github.ref_name }}"
           else
-            TAG="${{ inputs.tag || 'v0.1.21' }}"
+            TAG="${{ inputs.tag || 'v0.2.0' }}"
           fi
           VERSION="${TAG#v}"
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
@@ -45,7 +45,30 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Build Windows Release Binary
-        run: cargo build --release --bin yt-app -p yt-app
+        run: cargo build --release --bin yt-desktop -p yt-desktop
+      - name: Fetch & Verify libmpv-2.dll
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $mpvUrl = "https://github.com/shinchiro/mpv-winbuild-cmake/releases/download/20261210/mpv-dev-x86_64-20261210-git-afd386480c.7z"
+          $expectedArcHash = "9F7CB0C52E4E1297AA5AB2E33FE59273B81646A8D93B9361042D8D4C875D3AF5"
+          $expectedDllHash = "0CDEA144D82472C0FA7B74E6184D30CBEA123D2BCAD9F4F8DEC9BDED4FCCB62A"
+          $mpvDir = Join-Path $env:RUNNER_TEMP "mpv-dev"
+          New-Item -ItemType Directory -Force -Path $mpvDir | Out-Null
+          $arc = Join-Path $mpvDir "mpv-dev-x86_64.7z"
+          Invoke-WebRequest -Uri $mpvUrl -OutFile $arc
+          $arcHash = (Get-FileHash $arc -Algorithm SHA256).Hash
+          if ($arcHash -ne $expectedArcHash) {
+            throw "mpv-dev archive SHA-256 mismatch: expected $expectedArcHash, got $arcHash"
+          }
+          & 7z x $arc "-o$mpvDir" "libmpv-2.dll" -y | Out-Null
+          $dll = Join-Path $mpvDir "libmpv-2.dll"
+          $dllHash = (Get-FileHash $dll -Algorithm SHA256).Hash
+          if ($dllHash -ne $expectedDllHash) {
+            throw "libmpv-2.dll SHA-256 mismatch: expected $expectedDllHash, got $dllHash"
+          }
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item $dll dist\libmpv-2.dll
       - name: Stage & Optional Authenticode Sign
         shell: pwsh
         env:
@@ -55,7 +78,7 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           New-Item -ItemType Directory -Force -Path dist, upload | Out-Null
-          Copy-Item target\release\yt-app.exe dist\YouTubeRust.exe
+          Copy-Item target\release\yt-desktop.exe dist\YouTubeRust.exe
           Copy-Item LICENSE dist\LICENSE.txt
 
           if (-not [string]::IsNullOrWhiteSpace($env:PFX_B64) -and -not [string]::IsNullOrWhiteSpace($env:PFX_PASS)) {
@@ -89,18 +112,18 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y \
-            libwebkit2gtk-4.1-dev \
-            libgtk-3-dev \
-            libayatana-appindicator3-dev \
-            libxdo-dev \
-            libsoup-3.0-dev \
-            libjavascriptcoregtk-4.1-dev \
+            libgl1-mesa-dev \
+            libx11-dev \
+            libxcb-shape0-dev \
+            libxcb-xfixes0-dev \
+            libxkbcommon-dev \
+            libwayland-dev \
             libssl-dev \
             pkg-config
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Build Linux Release Binary
-        run: cargo build --release --bin yt-app -p yt-app
+        run: cargo build --release --bin yt-desktop -p yt-desktop
       - name: Package .tar.gz and .deb
         shell: bash
         env:
@@ -164,7 +187,7 @@ jobs:
           Categories=AudioVideo;Video;Network;
           EOF
 
-          cp target/release/yt-app staging/youtuberust
+          cp target/release/yt-desktop staging/youtuberust
           chmod 0755 staging/youtuberust
           cp LICENSE staging/LICENSE
           tar -C staging -czf "upload/YouTubeRust-${RELEASE_TAG}-linux-x86_64.tar.gz" youtuberust youtuberust.desktop youtuberust.png LICENSE
@@ -174,7 +197,7 @@ jobs:
                    "${DEB_ROOT}/usr/bin" \
                    "${DEB_ROOT}/usr/share/applications" \
                    "${DEB_ROOT}/usr/share/icons/hicolor/256x256/apps"
-          install -m 0755 target/release/yt-app "${DEB_ROOT}/usr/bin/youtuberust"
+          install -m 0755 target/release/yt-desktop "${DEB_ROOT}/usr/bin/youtuberust"
           install -m 0644 staging/youtuberust.desktop "${DEB_ROOT}/usr/share/applications/youtuberust.desktop"
           install -m 0644 staging/youtuberust.png "${DEB_ROOT}/usr/share/icons/hicolor/256x256/apps/youtuberust.png"
           INSTALLED_KB=$(du -sk "${DEB_ROOT}/usr" | cut -f1)
@@ -186,7 +209,7 @@ jobs:
           Architecture: amd64
           Installed-Size: ${INSTALLED_KB}
           Maintainer: PhamTriHien <phamtrihien01@gmail.com>
-          Depends: libwebkit2gtk-4.1-0, libgtk-3-0, libayatana-appindicator3-1
+          Depends: libmpv2, libgl1, libxkbcommon0
           Homepage: https://github.com/PhamTriHien/YouTubeRust
           Description: Cross-platform YouTube client written in Rust
           EOF
@@ -201,15 +224,17 @@ jobs:
   build-macos:
     name: Build macOS (${{ matrix.arch }})
     needs: prepare
-    runs-on: macos-15-intel
+    runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
       matrix:
         include:
           - arch: arm64
             target: aarch64-apple-darwin
+            runner: macos-15
           - arch: x86_64
             target: x86_64-apple-darwin
+            runner: macos-15-intel
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -218,10 +243,14 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: ${{ matrix.target }}
+      - name: Install libmpv & dylibbundler
+        run: |
+          brew update
+          brew install mpv dylibbundler
       - name: Build macOS Release Binary
         env:
           MACOSX_DEPLOYMENT_TARGET: "11.0"
-        run: cargo build --release --bin yt-app -p yt-app --target ${{ matrix.target }}
+        run: cargo build --release --bin yt-desktop -p yt-desktop --target ${{ matrix.target }}
       - name: Bundle .app, Sign & Create .dmg
         shell: bash
         env:
@@ -238,10 +267,19 @@ jobs:
         run: |
           set -euo pipefail
           APP="dmg-staging/YouTubeRust.app"
-          mkdir -p "${APP}/Contents/MacOS" "${APP}/Contents/Resources" AppIcon.iconset upload
+          mkdir -p "${APP}/Contents/MacOS" "${APP}/Contents/Resources" "${APP}/Contents/Frameworks" AppIcon.iconset upload
 
-          cp "target/${RUST_TARGET}/release/yt-app" "${APP}/Contents/MacOS/YouTubeRust"
+          cp "target/${RUST_TARGET}/release/yt-desktop" "${APP}/Contents/MacOS/YouTubeRust"
           chmod 0755 "${APP}/Contents/MacOS/YouTubeRust"
+
+          MPV_LIB="$(brew --prefix mpv)/lib/libmpv.2.dylib"
+          if [ ! -f "${MPV_LIB}" ]; then
+            MPV_LIB="$(brew --prefix)/lib/libmpv.2.dylib"
+          fi
+          cp -L "${MPV_LIB}" "${APP}/Contents/Frameworks/libmpv.2.dylib"
+          chmod 0755 "${APP}/Contents/Frameworks/libmpv.2.dylib"
+          install_name_tool -id "@executable_path/../Frameworks/libmpv.2.dylib" "${APP}/Contents/Frameworks/libmpv.2.dylib"
+          dylibbundler -of -b -x "${APP}/Contents/Frameworks/libmpv.2.dylib" -d "${APP}/Contents/Frameworks" -p "@executable_path/../Frameworks/"
 
           python3 - <<'PY'
           import struct, zlib
@@ -341,9 +379,11 @@ jobs:
             security import "${P12_FILE}" -k "${KEYCHAIN}" -P "${MACOS_CERT_PASSWORD:-}" -T /usr/bin/codesign
             security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "temp-keychain-pass" "${KEYCHAIN}"
             security list-keychains -d user -s "${KEYCHAIN}" login.keychain
+            codesign --force --deep --options runtime --timestamp --sign "${MACOS_SIGN_IDENTITY}" "${APP}/Contents/Frameworks/"*.dylib
             codesign --force --deep --options runtime --timestamp --sign "${MACOS_SIGN_IDENTITY}" "${APP}"
             rm -f "${P12_FILE}"
           else
+            codesign --force --sign - "${APP}/Contents/Frameworks/"*.dylib
             codesign --force --deep --sign - "${APP}"
           fi
 

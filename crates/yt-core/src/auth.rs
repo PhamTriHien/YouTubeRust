@@ -2140,17 +2140,18 @@ impl YtClient {
             let mut url =
                 url::Url::parse("https://suggestqueries-clients6.youtube.com/complete/search")
                     .map_err(|e| YtError::UnexpectedResponse(e.to_string()))?;
-            let mut pairs = url.query_pairs_mut();
-            pairs
-                .append_pair("client", "youtube-lr")
-                .append_pair("ds", "yt")
-                .append_pair("xhr", "t")
-                .append_pair("q", "")
-                .append_pair("hl", &cfg.language);
-            if let Some(gl) = crate::config::effective_gl(&cfg.region) {
-                pairs.append_pair("gl", gl);
+            {
+                let mut pairs = url.query_pairs_mut();
+                pairs
+                    .append_pair("client", "youtube-lr")
+                    .append_pair("ds", "yt")
+                    .append_pair("xhr", "t")
+                    .append_pair("q", "")
+                    .append_pair("hl", &cfg.language);
+                if let Some(gl) = crate::config::effective_gl(&cfg.region) {
+                    pairs.append_pair("gl", gl);
+                }
             }
-            drop(pairs);
             let resp = self
                 .http_client()
                 .get(url)
@@ -2174,17 +2175,18 @@ impl YtClient {
             if let Ok(mut url) =
                 url::Url::parse("https://suggestqueries-clients6.youtube.com/complete/search")
             {
-                let mut pairs = url.query_pairs_mut();
-                pairs
-                    .append_pair("client", "youtube")
-                    .append_pair("ds", "yt")
-                    .append_pair("xhr", "t")
-                    .append_pair("q", "")
-                    .append_pair("hl", &cfg.language);
-                if let Some(gl) = crate::config::effective_gl(&cfg.region) {
-                    pairs.append_pair("gl", gl);
+                {
+                    let mut pairs = url.query_pairs_mut();
+                    pairs
+                        .append_pair("client", "youtube")
+                        .append_pair("ds", "yt")
+                        .append_pair("xhr", "t")
+                        .append_pair("q", "")
+                        .append_pair("hl", &cfg.language);
+                    if let Some(gl) = crate::config::effective_gl(&cfg.region) {
+                        pairs.append_pair("gl", gl);
+                    }
                 }
-                drop(pairs);
                 if let Ok(resp) = self
                     .http_client()
                     .get(url)

@@ -23,6 +23,7 @@ pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 const PROGRESS_NOTIFY_INTERVAL_BYTES: u64 = 64 * 1024;
 const MAX_ARCHIVE_CONTROL_BLOCK_BYTES: u64 = 64 * 1024;
+const WINDOWS_SIDECAR_DLL_NAME: &str = "libmpv-2.dll";
 const ZIP_LOCAL_HEADER_SIG: u32 = 0x0403_4b50;
 const ZIP_CENTRAL_HEADER_SIG: u32 = 0x0201_4b50;
 const ZIP_EOCD_SIG: u32 = 0x0605_4b50;
@@ -1097,11 +1098,11 @@ fn verify_and_write_zip_payload(
     Ok(())
 }
 
-pub fn extract_zip_entry(
+pub fn extract_optional_zip_entry(
     zip_path: &Path,
     target_basename: &str,
     dest_path: &Path,
-) -> crate::Result<()> {
+) -> crate::Result<Option<PathBuf>> {
     validate_safe_filename(target_basename)?;
     let mut file = File::open(zip_path)?;
     let file_len = file.metadata()?.len();
@@ -1113,12 +1114,9 @@ pub fn extract_zip_entry(
     let mut cd_buf = vec![0u8; cd_size_usize];
     file.read_exact(&mut cd_buf)?;
 
-    let entry = find_zip_entry(&cd_buf, total_entries, target_basename)?.ok_or_else(|| {
-        ServiceError::Update(format!(
-            "entry '{target_basename}' not found in {}",
-            zip_path.display()
-        ))
-    })?;
+    let Some(entry) = find_zip_entry(&cd_buf, total_entries, target_basename)? else {
+        return Ok(None);
+    };
 
     if entry.local_header_offset.saturating_add(30) > cd_offset {
         return Err(ServiceError::Update(
@@ -1171,7 +1169,24 @@ pub fn extract_zip_entry(
                 "unsupported ZIP compression method: {method}"
             ))),
         }
-    })
+    })?;
+
+    Ok(Some(dest_path.to_path_buf()))
+}
+
+pub fn extract_zip_entry(
+    zip_path: &Path,
+    target_basename: &str,
+    dest_path: &Path,
+) -> crate::Result<()> {
+    extract_optional_zip_entry(zip_path, target_basename, dest_path)?
+        .map(|_| ())
+        .ok_or_else(|| {
+            ServiceError::Update(format!(
+                "entry '{target_basename}' not found in {}",
+                zip_path.display()
+            ))
+        })
 }
 
 fn read_tar_header_block(reader: &mut dyn Read, buf: &mut [u8; 512]) -> crate::Result<bool> {
@@ -1397,7 +1412,7 @@ fn is_dir_writable(dir: &Path) -> bool {
     }
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", test))]
 fn validate_cmd_arg_path(path: &Path) -> crate::Result<String> {
     let s = path.to_string_lossy();
     if s.contains(['\r', '\n', '"']) {
@@ -1408,15 +1423,16 @@ fn validate_cmd_arg_path(path: &Path) -> crate::Result<String> {
     Ok(s.into_owned())
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", test))]
 fn escape_cmd_path(path: &Path) -> crate::Result<String> {
     Ok(validate_cmd_arg_path(path)?.replace('%', "%%"))
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", test))]
 fn build_windows_swap_script(
     target_exe: &Path,
     staged_exe: &Path,
+    sidecar_dll: Option<(&Path, &Path)>,
     archive_path: &Path,
 ) -> crate::Result<String> {
     let target = escape_cmd_path(target_exe)?;
@@ -1424,32 +1440,94 @@ fn build_windows_swap_script(
     let staged = escape_cmd_path(staged_exe)?;
     let archive = escape_cmd_path(archive_path)?;
 
+    let Some((target_dll, staged_dll)) = sidecar_dll else {
+        return Ok(format!(
+            "@echo off\r\n\
+             setlocal enableextensions\r\n\
+             set \"TARGET={target}\"\r\n\
+             set \"BACKUP={backup}\"\r\n\
+             set \"STAGED={staged}\"\r\n\
+             set \"ARCHIVE={archive}\"\r\n\
+             if not exist \"%STAGED%\" exit /b 1\r\n\
+             ping -n 2 127.0.0.1 >nul\r\n\
+             for /L %%I in (1,1,30) do (\r\n\
+               if exist \"%BACKUP%\" del /F /Q \"%BACKUP%\" >nul 2>&1\r\n\
+               if not exist \"%TARGET%\" goto :moved_old\r\n\
+               move /Y \"%TARGET%\" \"%BACKUP%\" >nul 2>&1\r\n\
+               if not errorlevel 1 goto :moved_old\r\n\
+               ping -n 2 127.0.0.1 >nul\r\n\
+             )\r\n\
+             exit /b 1\r\n\
+             :moved_old\r\n\
+             move /Y \"%STAGED%\" \"%TARGET%\" >nul 2>&1\r\n\
+             if errorlevel 1 goto :rollback\r\n\
+             del /F /Q \"%BACKUP%\" >nul 2>&1\r\n\
+             del /F /Q \"%ARCHIVE%\" >nul 2>&1\r\n\
+             start \"\" \"%TARGET%\"\r\n\
+             (goto) 2>nul & del /F /Q \"%~f0\"\r\n\
+             :rollback\r\n\
+             if exist \"%BACKUP%\" move /Y \"%BACKUP%\" \"%TARGET%\" >nul 2>&1\r\n\
+             if exist \"%TARGET%\" start \"\" \"%TARGET%\"\r\n\
+             (goto) 2>nul & del /F /Q \"%~f0\"\r\n"
+        ));
+    };
+
+    let dll_target = escape_cmd_path(target_dll)?;
+    let dll_backup = escape_cmd_path(&PathBuf::from(format!("{}.old", target_dll.display())))?;
+    let dll_staged = escape_cmd_path(staged_dll)?;
+
     Ok(format!(
         "@echo off\r\n\
          setlocal enableextensions\r\n\
          set \"TARGET={target}\"\r\n\
          set \"BACKUP={backup}\"\r\n\
          set \"STAGED={staged}\"\r\n\
+         set \"DLL_TARGET={dll_target}\"\r\n\
+         set \"DLL_BACKUP={dll_backup}\"\r\n\
+         set \"DLL_STAGED={dll_staged}\"\r\n\
          set \"ARCHIVE={archive}\"\r\n\
+         set \"EXE_BACKED_UP=0\"\r\n\
+         set \"DLL_BACKED_UP=0\"\r\n\
+         set \"DLL_STAGE_REACHED=0\"\r\n\
          if not exist \"%STAGED%\" exit /b 1\r\n\
+         if not exist \"%DLL_STAGED%\" exit /b 1\r\n\
          ping -n 2 127.0.0.1 >nul\r\n\
          for /L %%I in (1,1,30) do (\r\n\
            if exist \"%BACKUP%\" del /F /Q \"%BACKUP%\" >nul 2>&1\r\n\
-           if not exist \"%TARGET%\" goto :moved_old\r\n\
+           if not exist \"%TARGET%\" goto :moved_old_exe\r\n\
            move /Y \"%TARGET%\" \"%BACKUP%\" >nul 2>&1\r\n\
-           if not errorlevel 1 goto :moved_old\r\n\
+           if not errorlevel 1 goto :moved_old_exe_backup\r\n\
            ping -n 2 127.0.0.1 >nul\r\n\
          )\r\n\
          exit /b 1\r\n\
-         :moved_old\r\n\
+         :moved_old_exe_backup\r\n\
+         set \"EXE_BACKED_UP=1\"\r\n\
+         :moved_old_exe\r\n\
+         for /L %%I in (1,1,30) do (\r\n\
+           if exist \"%DLL_BACKUP%\" del /F /Q \"%DLL_BACKUP%\" >nul 2>&1\r\n\
+           if not exist \"%DLL_TARGET%\" goto :moved_old_dll\r\n\
+           move /Y \"%DLL_TARGET%\" \"%DLL_BACKUP%\" >nul 2>&1\r\n\
+           if not errorlevel 1 goto :moved_old_dll_backup\r\n\
+           ping -n 2 127.0.0.1 >nul\r\n\
+         )\r\n\
+         goto :rollback\r\n\
+         :moved_old_dll_backup\r\n\
+         set \"DLL_BACKED_UP=1\"\r\n\
+         :moved_old_dll\r\n\
+         set \"DLL_STAGE_REACHED=1\"\r\n\
          move /Y \"%STAGED%\" \"%TARGET%\" >nul 2>&1\r\n\
          if errorlevel 1 goto :rollback\r\n\
-         del /F /Q \"%BACKUP%\" >nul 2>&1\r\n\
+         move /Y \"%DLL_STAGED%\" \"%DLL_TARGET%\" >nul 2>&1\r\n\
+         if errorlevel 1 goto :rollback\r\n\
+         if exist \"%BACKUP%\" del /F /Q \"%BACKUP%\" >nul 2>&1\r\n\
+         if exist \"%DLL_BACKUP%\" del /F /Q \"%DLL_BACKUP%\" >nul 2>&1\r\n\
          del /F /Q \"%ARCHIVE%\" >nul 2>&1\r\n\
          start \"\" \"%TARGET%\"\r\n\
          (goto) 2>nul & del /F /Q \"%~f0\"\r\n\
          :rollback\r\n\
-         if exist \"%BACKUP%\" move /Y \"%BACKUP%\" \"%TARGET%\" >nul 2>&1\r\n\
+         if \"%EXE_BACKED_UP%\"==\"1\" if exist \"%BACKUP%\" move /Y \"%BACKUP%\" \"%TARGET%\" >nul 2>&1\r\n\
+         if \"%DLL_BACKED_UP%\"==\"1\" if exist \"%DLL_BACKUP%\" move /Y \"%DLL_BACKUP%\" \"%DLL_TARGET%\" >nul 2>&1\r\n\
+         if \"%DLL_STAGE_REACHED%\"==\"1\" if \"%DLL_BACKED_UP%\"==\"0\" if exist \"%DLL_TARGET%\" del /F /Q \"%DLL_TARGET%\" >nul 2>&1\r\n\
          if exist \"%TARGET%\" start \"\" \"%TARGET%\"\r\n\
          (goto) 2>nul & del /F /Q \"%~f0\"\r\n"
     ))
@@ -1487,8 +1565,30 @@ fn apply_windows_update(
     let staged_exe = updates_dir.join("staged-YouTubeRust.exe");
     extract_zip_entry(downloaded_path, "YouTubeRust.exe", &staged_exe)?;
 
+    let staged_dll_path = updates_dir.join(format!("staged-{WINDOWS_SIDECAR_DLL_NAME}"));
+    let staged_dll = match extract_optional_zip_entry(
+        downloaded_path,
+        WINDOWS_SIDECAR_DLL_NAME,
+        &staged_dll_path,
+    ) {
+        Ok(path) => path,
+        Err(err) => {
+            let _ = std::fs::remove_file(&staged_exe);
+            return Err(err);
+        }
+    };
+    if staged_dll.is_none() {
+        let _ = std::fs::remove_file(&staged_dll_path);
+    }
+
+    let target_dll = exe_dir.join(WINDOWS_SIDECAR_DLL_NAME);
+    let sidecar_dll = staged_dll
+        .as_deref()
+        .map(|staged| (target_dll.as_path(), staged));
+
     let script_path = updates_dir.join("apply_update.cmd");
-    let script_content = build_windows_swap_script(&target_exe, &staged_exe, downloaded_path)?;
+    let script_content =
+        build_windows_swap_script(&target_exe, &staged_exe, sidecar_dll, downloaded_path)?;
     std::fs::write(&script_path, script_content)?;
 
     let raw_script = validate_cmd_arg_path(&script_path)?;
@@ -1502,7 +1602,11 @@ fn apply_windows_update(
         .stderr(std::process::Stdio::null())
         .spawn()?;
 
-    tracing::info!(script = %script_path.display(), "scheduled Windows binary swap");
+    tracing::info!(
+        script = %script_path.display(),
+        with_sidecar_dll = sidecar_dll.is_some(),
+        "scheduled Windows binary swap"
+    );
     Ok(InstalledAction::WindowsSwapScheduled { script_path })
 }
 
@@ -1641,7 +1745,24 @@ fn extract_archive_version(filename: &str) -> Option<&str> {
     parse_semver(first).map(|_| first)
 }
 
-fn cleanup_old_update_files_for_version(updates_dir: &Path, current_version: &str) {
+fn cleanup_old_sidecar_backups(exe_path: &Path) {
+    let old_exe = PathBuf::from(format!("{}.old", exe_path.display()));
+    if old_exe.exists() {
+        let _ = std::fs::remove_file(old_exe);
+    }
+    if let Some(exe_dir) = exe_path.parent() {
+        let old_dll = exe_dir.join(format!("{WINDOWS_SIDECAR_DLL_NAME}.old"));
+        if old_dll.exists() {
+            let _ = std::fs::remove_file(old_dll);
+        }
+    }
+}
+
+fn cleanup_old_update_files_in(
+    updates_dir: &Path,
+    current_version: &str,
+    exe_path: Option<&Path>,
+) {
     if let Ok(entries) = std::fs::read_dir(updates_dir) {
         for entry in entries.flatten() {
             let name = entry.file_name();
@@ -1659,17 +1780,18 @@ fn cleanup_old_update_files_for_version(updates_dir: &Path, current_version: &st
         }
     }
 
-    #[cfg(target_os = "windows")]
-    if let Ok(exe) = std::env::current_exe() {
-        let old_exe = PathBuf::from(format!("{}.old", exe.display()));
-        if old_exe.exists() {
-            let _ = std::fs::remove_file(old_exe);
-        }
+    if let Some(exe) = exe_path {
+        cleanup_old_sidecar_backups(exe);
     }
 }
 
 pub fn cleanup_old_update_files(updates_dir: &Path) {
-    cleanup_old_update_files_for_version(updates_dir, CURRENT_VERSION);
+    #[cfg(target_os = "windows")]
+    let exe_path = std::env::current_exe().ok();
+    #[cfg(not(target_os = "windows"))]
+    let exe_path: Option<PathBuf> = None;
+
+    cleanup_old_update_files_in(updates_dir, CURRENT_VERSION, exe_path.as_deref());
 }
 
 #[cfg(test)]
@@ -1945,6 +2067,60 @@ mod tests {
     }
 
     #[test]
+    fn extract_optional_zip_entry_handles_present_absent_and_corrupt_sidecar_dll() {
+        let dir = temp_test_dir("zip_optional_dll");
+        let exe_payload = b"MZ\x90\x00youtube-rust-exe-payload";
+        let dll_payload = b"MZ\x90\x00libmpv-2-dll-payload-repeated-repeated-1234567890";
+
+        let zip_with_dll_bytes = build_synthetic_zip(&[
+            ("dist/YouTubeRust.exe", exe_payload, ZIP_METHOD_DEFLATE, None),
+            ("dist/libmpv-2.dll", dll_payload, ZIP_METHOD_DEFLATE, None),
+        ]);
+        let zip_with_dll = dir.join("with_dll.zip");
+        std::fs::write(&zip_with_dll, zip_with_dll_bytes).unwrap();
+
+        let staged_dll = dir.join("staged-libmpv-2.dll");
+        let extracted =
+            extract_optional_zip_entry(&zip_with_dll, WINDOWS_SIDECAR_DLL_NAME, &staged_dll)
+                .unwrap();
+        assert_eq!(extracted.as_deref(), Some(staged_dll.as_path()));
+        assert_eq!(std::fs::read(&staged_dll).unwrap(), dll_payload);
+
+        let zip_without_dll_bytes = build_synthetic_zip(&[
+            ("YouTubeRust.exe", exe_payload, ZIP_METHOD_STORED, None),
+            ("LICENSE.txt", b"MIT", ZIP_METHOD_STORED, None),
+        ]);
+        let zip_without_dll = dir.join("without_dll.zip");
+        std::fs::write(&zip_without_dll, zip_without_dll_bytes).unwrap();
+
+        let missing_dest = dir.join("absent-libmpv-2.dll");
+        let absent =
+            extract_optional_zip_entry(&zip_without_dll, WINDOWS_SIDECAR_DLL_NAME, &missing_dest)
+                .unwrap();
+        assert_eq!(absent, None);
+        assert!(!missing_dest.exists());
+
+        let corrupt_dll_zip_bytes = build_synthetic_zip(&[(
+            "libmpv-2.dll",
+            dll_payload,
+            ZIP_METHOD_DEFLATE,
+            Some(0xBAD0_C0DE),
+        )]);
+        let corrupt_dll_zip = dir.join("corrupt_dll.zip");
+        std::fs::write(&corrupt_dll_zip, corrupt_dll_zip_bytes).unwrap();
+        let corrupt_dest = dir.join("corrupt-libmpv-2.dll");
+        assert!(extract_optional_zip_entry(
+            &corrupt_dll_zip,
+            WINDOWS_SIDECAR_DLL_NAME,
+            &corrupt_dest
+        )
+        .is_err());
+        assert!(!corrupt_dest.exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn extract_tar_gz_entry_extracts_matching_regular_file_and_skips_others() {
         let dir = temp_test_dir("targz");
         let bin_payload = b"\x7fELF-linux-binary-contents-0123456789abcdef";
@@ -2029,30 +2205,51 @@ mod tests {
     #[test]
     fn cleanup_removes_only_update_artifacts() {
         let dir = temp_test_dir("cleanup");
-        let part = dir.join("YouTubeRust.zip.part");
-        let cmd = dir.join("apply_update.cmd");
-        let staged = dir.join("staged-YouTubeRust.exe");
-        let old_zip = dir.join("YouTubeRust-v0.1.8-windows-x86_64.zip");
-        let cur_apk = dir.join("YouTubeRust-v0.1.17-android-arm64.apk");
-        let newer_zip = dir.join("YouTubeRust-v99.0.0-windows-x86_64.zip");
-        let unrelated = dir.join("notes.txt");
+        let install_dir = dir.join("install");
+        let updates_dir = dir.join("updates");
+        std::fs::create_dir_all(&install_dir).unwrap();
+        std::fs::create_dir_all(&updates_dir).unwrap();
+
+        let part = updates_dir.join("YouTubeRust.zip.part");
+        let cmd = updates_dir.join("apply_update.cmd");
+        let staged_exe = updates_dir.join("staged-YouTubeRust.exe");
+        let staged_dll = updates_dir.join("staged-libmpv-2.dll");
+        let old_zip = updates_dir.join("YouTubeRust-v0.1.8-windows-x86_64.zip");
+        let cur_apk = updates_dir.join("YouTubeRust-v0.1.17-android-arm64.apk");
+        let newer_zip = updates_dir.join("YouTubeRust-v99.0.0-windows-x86_64.zip");
+        let unrelated = updates_dir.join("notes.txt");
+
+        let active_exe = install_dir.join("YouTubeRust.exe");
+        let old_exe = install_dir.join("YouTubeRust.exe.old");
+        let active_dll = install_dir.join("libmpv-2.dll");
+        let old_dll = install_dir.join("libmpv-2.dll.old");
 
         std::fs::write(&part, b"partial").unwrap();
         std::fs::write(&cmd, b"@echo off").unwrap();
-        std::fs::write(&staged, b"exe").unwrap();
+        std::fs::write(&staged_exe, b"exe").unwrap();
+        std::fs::write(&staged_dll, b"dll").unwrap();
         std::fs::write(&old_zip, b"old").unwrap();
         std::fs::write(&cur_apk, b"cur").unwrap();
         std::fs::write(&newer_zip, b"new").unwrap();
         std::fs::write(&unrelated, b"keep").unwrap();
+        std::fs::write(&active_exe, b"running-exe").unwrap();
+        std::fs::write(&old_exe, b"old-exe").unwrap();
+        std::fs::write(&active_dll, b"running-dll").unwrap();
+        std::fs::write(&old_dll, b"old-dll").unwrap();
 
-        cleanup_old_update_files_for_version(&dir, "0.1.17");
+        cleanup_old_update_files_in(&updates_dir, "0.1.17", Some(&active_exe));
         assert!(!part.exists());
         assert!(!cmd.exists());
-        assert!(!staged.exists());
+        assert!(!staged_exe.exists());
+        assert!(!staged_dll.exists());
         assert!(!old_zip.exists());
         assert!(!cur_apk.exists());
         assert!(newer_zip.exists());
         assert!(unrelated.exists());
+        assert!(active_exe.exists());
+        assert!(!old_exe.exists());
+        assert!(active_dll.exists());
+        assert!(!old_dll.exists());
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -2288,14 +2485,16 @@ mod tests {
         srv.await.unwrap();
     }
 
-    #[cfg(target_os = "windows")]
     #[test]
     fn windows_swap_script_escapes_percent_inside_body_and_relaunches_on_rollback() {
         let target = Path::new(r"C:\Users\100%User\YouTubeRust.exe");
         let staged = Path::new(r"C:\Users\100%User\updates\staged-YouTubeRust.exe");
         let archive = Path::new(r"C:\Users\100%User\updates\YouTubeRust-v0.1.18-windows-x86_64.zip");
-        let script = build_windows_swap_script(target, staged, archive).unwrap();
+        let script = build_windows_swap_script(target, staged, None, archive).unwrap();
         assert!(script.contains(r#"set "TARGET=C:\Users\100%%User\YouTubeRust.exe""#));
+        assert!(script.contains(r#"set "BACKUP=C:\Users\100%%User\YouTubeRust.exe.old""#));
+        assert!(!script.contains("DLL_TARGET"));
+        assert!(!script.contains("libmpv-2.dll"));
         assert!(script.contains("if errorlevel 1 goto :rollback"));
         assert!(script.contains(":rollback\r\n"));
         assert!(script.contains("if exist \"%TARGET%\" start \"\" \"%TARGET%\""));
@@ -2303,5 +2502,40 @@ mod tests {
             validate_cmd_arg_path(Path::new(r"C:\Users\100%User\apply_update.cmd")).unwrap(),
             r"C:\Users\100%User\apply_update.cmd"
         );
+    }
+
+    #[test]
+    fn windows_swap_script_swaps_and_rolls_back_sidecar_dll_when_present() {
+        let target = Path::new(r"C:\Users\100%User\YouTubeRust.exe");
+        let staged = Path::new(r"C:\Users\100%User\updates\staged-YouTubeRust.exe");
+        let target_dll = Path::new(r"C:\Users\100%User\libmpv-2.dll");
+        let staged_dll = Path::new(r"C:\Users\100%User\updates\staged-libmpv-2.dll");
+        let archive = Path::new(r"C:\Users\100%User\updates\YouTubeRust-v0.1.18-windows-x86_64.zip");
+
+        let script =
+            build_windows_swap_script(target, staged, Some((target_dll, staged_dll)), archive)
+                .unwrap();
+
+        assert!(script.contains(r#"set "TARGET=C:\Users\100%%User\YouTubeRust.exe""#));
+        assert!(script.contains(r#"set "BACKUP=C:\Users\100%%User\YouTubeRust.exe.old""#));
+        assert!(script.contains(r#"set "DLL_TARGET=C:\Users\100%%User\libmpv-2.dll""#));
+        assert!(script.contains(r#"set "DLL_BACKUP=C:\Users\100%%User\libmpv-2.dll.old""#));
+        assert!(script.contains(r#"set "DLL_STAGED=C:\Users\100%%User\updates\staged-libmpv-2.dll""#));
+        assert!(script.contains("if not exist \"%STAGED%\" exit /b 1\r\n"));
+        assert!(script.contains("if not exist \"%DLL_STAGED%\" exit /b 1\r\n"));
+        assert!(script.contains("if not exist \"%DLL_TARGET%\" goto :moved_old_dll\r\n"));
+        assert!(script.contains("move /Y \"%DLL_TARGET%\" \"%DLL_BACKUP%\" >nul 2>&1\r\n"));
+        assert!(script.contains(":moved_old_dll\r\n"));
+        assert!(script.contains("move /Y \"%STAGED%\" \"%TARGET%\" >nul 2>&1\r\nif errorlevel 1 goto :rollback\r\n"));
+        assert!(script.contains("move /Y \"%DLL_STAGED%\" \"%DLL_TARGET%\" >nul 2>&1\r\nif errorlevel 1 goto :rollback\r\n"));
+        assert!(script.contains("if exist \"%DLL_BACKUP%\" del /F /Q \"%DLL_BACKUP%\" >nul 2>&1\r\n"));
+        assert!(script.contains(":rollback\r\n"));
+        assert!(script.contains("if \"%EXE_BACKED_UP%\"==\"1\" if exist \"%BACKUP%\" move /Y \"%BACKUP%\" \"%TARGET%\" >nul 2>&1\r\n"));
+        assert!(script.contains("if \"%DLL_BACKED_UP%\"==\"1\" if exist \"%DLL_BACKUP%\" move /Y \"%DLL_BACKUP%\" \"%DLL_TARGET%\" >nul 2>&1\r\n"));
+        assert!(script.contains("if \"%DLL_STAGE_REACHED%\"==\"1\" if \"%DLL_BACKED_UP%\"==\"0\" if exist \"%DLL_TARGET%\" del /F /Q \"%DLL_TARGET%\" >nul 2>&1\r\n"));
+        assert!(script.contains("if exist \"%TARGET%\" start \"\" \"%TARGET%\"\r\n"));
+
+        let bad_dll = Path::new("C:\\Users\\bad\"quote\\libmpv-2.dll");
+        assert!(build_windows_swap_script(target, staged, Some((bad_dll, staged_dll)), archive).is_err());
     }
 }
