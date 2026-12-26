@@ -1,9 +1,12 @@
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Color32, ColorImage, CornerRadius, Painter, Rect, TextureHandle, TextureId, TextureOptions, pos2};
 use image::imageops::FilterType;
+use image::{DynamicImage, ImageReader, Limits};
 use parking_lot::{Mutex, RwLock};
 use tokio::runtime::Runtime;
 use tokio::sync::Semaphore;
@@ -31,8 +34,9 @@ struct TextureEntry {
 struct CacheInner {
     generation: u64,
     tick: u64,
+    texture_count: usize,
     total_bytes: usize,
-    textures: HashMap<CacheKey, TextureEntry>,
+    textures: HashMap<String, Vec<(u32, TextureEntry)>>,
     in_flight: HashSet<CacheKey>,
     failed: HashMap<CacheKey, Instant>,
     ready: Vec<(CacheKey, ColorImage)>,
@@ -43,6 +47,7 @@ impl CacheInner {
         Self {
             generation: 0,
             tick: 0,
+            texture_count: 0,
             total_bytes: 0,
             textures: HashMap::new(),
             in_flight: HashSet::new(),
@@ -56,33 +61,65 @@ impl CacheInner {
         self.tick
     }
 
+    fn get_texture(&mut self, url: &str, max_width: u32) -> Option<TextureId> {
+        let entries = self.textures.get_mut(url)?;
+        let (_, entry) = entries.iter_mut().find(|(w, _)| *w == max_width)?;
+        self.tick = self.tick.wrapping_add(1);
+        entry.last_used = self.tick;
+        Some(entry.handle.id())
+    }
+
     fn insert_texture(&mut self, key: CacheKey, handle: TextureHandle, bytes: usize) {
         let ts = self.next_tick();
-        if let Some(prev) = self.textures.insert(
-            key,
-            TextureEntry {
+        let entries = self.textures.entry(key.url).or_default();
+        if let Some((_, existing)) = entries.iter_mut().find(|(w, _)| *w == key.max_width) {
+            self.total_bytes = self.total_bytes.saturating_sub(existing.bytes);
+            *existing = TextureEntry {
                 handle,
                 bytes,
                 last_used: ts,
-            },
-        ) {
-            self.total_bytes = self.total_bytes.saturating_sub(prev.bytes);
+            };
+        } else {
+            entries.push((
+                key.max_width,
+                TextureEntry {
+                    handle,
+                    bytes,
+                    last_used: ts,
+                },
+            ));
+            self.texture_count += 1;
         }
         self.total_bytes = self.total_bytes.saturating_add(bytes);
     }
 
     fn evict_to(&mut self, max_textures: usize, max_bytes: usize) {
-        while self.textures.len() > max_textures || self.total_bytes > max_bytes {
-            let oldest_key = self
+        while self.texture_count > max_textures || self.total_bytes > max_bytes {
+            let oldest = self
                 .textures
                 .iter()
-                .min_by_key(|(_, entry)| entry.last_used)
-                .map(|(key, _)| key.clone());
-            let Some(key) = oldest_key else {
+                .flat_map(|(url, entries)| {
+                    entries
+                        .iter()
+                        .enumerate()
+                        .map(move |(idx, (_, entry))| (entry.last_used, url, idx))
+                })
+                .min_by_key(|(last_used, _, _)| *last_used)
+                .map(|(_, url, idx)| (url.clone(), idx));
+            let Some((url, idx)) = oldest else {
                 break;
             };
-            if let Some(removed) = self.textures.remove(&key) {
+            let mut remove_url = false;
+            if let Some(entries) = self.textures.get_mut(&url)
+                && idx < entries.len()
+            {
+                let (_, removed) = entries.swap_remove(idx);
                 self.total_bytes = self.total_bytes.saturating_sub(removed.bytes);
+                self.texture_count = self.texture_count.saturating_sub(1);
+                remove_url = entries.is_empty();
+            }
+            if remove_url {
+                self.textures.remove(&url);
             }
         }
     }
@@ -95,6 +132,7 @@ impl CacheInner {
 #[derive(Clone)]
 pub struct ImageCache {
     inner: Arc<Mutex<CacheInner>>,
+    has_ready: Arc<AtomicBool>,
     http: Arc<RwLock<reqwest::Client>>,
     rt: Arc<Runtime>,
     semaphore: Arc<Semaphore>,
@@ -104,6 +142,7 @@ impl ImageCache {
     pub fn new(http: reqwest::Client, rt: Arc<Runtime>) -> Self {
         Self {
             inner: Arc::new(Mutex::new(CacheInner::new())),
+            has_ready: Arc::new(AtomicBool::new(false)),
             http: Arc::new(RwLock::new(http)),
             rt,
             semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_DOWNLOADS)),
@@ -122,22 +161,17 @@ impl ImageCache {
     ) -> Option<TextureId> {
         let normalized = normalize_image_url(url)?;
         let bucket = bucket_width(max_width);
-        let key = CacheKey {
-            url: normalized.clone(),
-            max_width: bucket,
-        };
 
-        self.drain_ready(ctx);
-
-        let generation = {
+        let (key, generation) = {
             let mut inner = self.inner.lock();
-            let ts = inner.tick.wrapping_add(1);
-            if let Some(entry) = inner.textures.get_mut(&key) {
-                entry.last_used = ts;
-                let id = entry.handle.id();
-                inner.tick = ts;
+            if let Some(id) = inner.get_texture(normalized.as_ref(), bucket) {
                 return Some(id);
             }
+
+            let key = CacheKey {
+                url: normalized.into_owned(),
+                max_width: bucket,
+            };
 
             if let Some(&failed_at) = inner.failed.get(&key) {
                 if failed_at.elapsed() < FAILURE_TTL {
@@ -150,16 +184,17 @@ impl ImageCache {
                 return None;
             }
             inner.in_flight.insert(key.clone());
-            inner.generation
+            (key, inner.generation)
         };
 
         let inner_arc = Arc::clone(&self.inner);
+        let has_ready_arc = Arc::clone(&self.has_ready);
         let http_arc = Arc::clone(&self.http);
         let sem_arc = Arc::clone(&self.semaphore);
         let ctx_clone = ctx.clone();
 
         self.rt.spawn(async move {
-            let decoded = fetch_and_decode(&http_arc, &sem_arc, &normalized, bucket).await;
+            let decoded = fetch_and_decode(&http_arc, &sem_arc, &key.url, bucket).await;
             let should_repaint = {
                 let mut inner = inner_arc.lock();
                 if inner.generation != generation {
@@ -169,10 +204,11 @@ impl ImageCache {
                     match decoded {
                         Ok(img) => {
                             inner.ready.push((key, img));
+                            has_ready_arc.store(true, Ordering::Release);
                             true
                         }
                         Err(err) => {
-                            tracing::debug!(url = %normalized, error = %err, "image load failed");
+                            tracing::debug!(url = %key.url, error = %err, "image load failed");
                             inner.failed.insert(key, Instant::now());
                             false
                         }
@@ -198,18 +234,11 @@ impl ImageCache {
             return None;
         }
         let bucket = bucket_width(max_width);
-        let cache_key = CacheKey {
-            url: format!("local:{key}"),
-            max_width: bucket,
-        };
+        let local_url = format!("local:{key}");
 
         {
             let mut inner = self.inner.lock();
-            let ts = inner.tick.wrapping_add(1);
-            if let Some(entry) = inner.textures.get_mut(&cache_key) {
-                entry.last_used = ts;
-                let id = entry.handle.id();
-                inner.tick = ts;
+            if let Some(id) = inner.get_texture(&local_url, bucket) {
                 return Some(id);
             }
         }
@@ -220,6 +249,10 @@ impl ImageCache {
         let handle = ctx.load_texture(tex_name, color_image, TextureOptions::LINEAR);
         let id = handle.id();
 
+        let cache_key = CacheKey {
+            url: local_url,
+            max_width: bucket,
+        };
         let mut inner = self.inner.lock();
         inner.insert_texture(cache_key, handle, byte_size);
         inner.evict_if_needed();
@@ -230,11 +263,15 @@ impl ImageCache {
         let mut inner = self.inner.lock();
         inner.evict_to(MAX_CACHED_TEXTURES, max_bytes);
         inner.failed.retain(|_, at| at.elapsed() < FAILURE_TTL);
+        inner.ready.clear();
+        inner.ready.shrink_to_fit();
+        self.has_ready.store(false, Ordering::Relaxed);
     }
 
     pub fn clear(&self) {
         let mut inner = self.inner.lock();
         inner.generation = inner.generation.wrapping_add(1);
+        inner.texture_count = 0;
         inner.total_bytes = 0;
         inner.textures.clear();
         inner.textures.shrink_to_fit();
@@ -242,15 +279,20 @@ impl ImageCache {
         inner.failed.clear();
         inner.ready.clear();
         inner.ready.shrink_to_fit();
+        self.has_ready.store(false, Ordering::Relaxed);
     }
 
-    fn drain_ready(&self, ctx: &egui::Context) {
-        let pending = {
+    pub fn drain_ready(&self, ctx: &egui::Context) {
+        if !self.has_ready.load(Ordering::Acquire) {
+            return;
+        }
+        let (pending, generation) = {
             let mut inner = self.inner.lock();
+            self.has_ready.store(false, Ordering::Relaxed);
             if inner.ready.is_empty() {
                 return;
             }
-            std::mem::take(&mut inner.ready)
+            (std::mem::take(&mut inner.ready), inner.generation)
         };
 
         let uploaded: Vec<(CacheKey, TextureHandle, usize)> = pending
@@ -264,6 +306,9 @@ impl ImageCache {
             .collect();
 
         let mut inner = self.inner.lock();
+        if inner.generation != generation {
+            return;
+        }
         for (key, handle, byte_size) in uploaded {
             inner.insert_texture(key, handle, byte_size);
         }
@@ -276,16 +321,16 @@ fn image_rgba_bytes(image: &ColorImage) -> usize {
     w.saturating_mul(h).saturating_mul(4)
 }
 
-fn normalize_image_url(url: &str) -> Option<String> {
+fn normalize_image_url(url: &str) -> Option<Cow<'_, str>> {
     let trimmed = url.trim();
     if trimmed.is_empty() {
         return None;
     }
     if let Some(rest) = trimmed.strip_prefix("//") {
-        return Some(format!("https://{rest}"));
+        return Some(Cow::Owned(format!("https://{rest}")));
     }
     if trimmed.starts_with("https://") || trimmed.starts_with("http://") {
-        return Some(trimmed.to_owned());
+        return Some(Cow::Borrowed(trimmed));
     }
     None
 }
@@ -345,23 +390,40 @@ async fn fetch_and_decode(
 }
 
 fn decode_color_image(bytes: &[u8], max_width: u32) -> Result<ColorImage, String> {
-    let decoded = image::load_from_memory(bytes).map_err(|e| e.to_string())?;
-    let resized = if max_width > 0 && decoded.width() > max_width {
+    let mut reader = ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|e| e.to_string())?;
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(4096);
+    limits.max_image_height = Some(4096);
+    limits.max_alloc = Some(64 * 1024 * 1024);
+    reader.limits(limits);
+
+    let decoded = reader.decode().map_err(|e| e.to_string())?;
+    let image = if max_width > 0 && decoded.width() > max_width {
         let target_h = ((u64::from(decoded.height()) * u64::from(max_width))
             / u64::from(decoded.width()))
         .max(1) as u32;
-        let filter = if max_width <= 128 {
-            FilterType::Lanczos3
-        } else {
-            FilterType::Triangle
-        };
-        decoded.resize_exact(max_width, target_h, filter)
+        let resized = decoded.resize_exact(max_width, target_h, FilterType::Triangle);
+        drop(decoded);
+        resized
     } else {
         decoded
     };
-    let rgba = resized.into_rgba8();
-    let size = [rgba.width() as usize, rgba.height() as usize];
-    Ok(ColorImage::from_rgba_unmultiplied(size, rgba.as_raw()))
+
+    Ok(match image {
+        DynamicImage::ImageRgb8(rgb) => {
+            ColorImage::from_rgb([rgb.width() as usize, rgb.height() as usize], rgb.as_raw())
+        }
+        DynamicImage::ImageLuma8(gray) => {
+            ColorImage::from_gray([gray.width() as usize, gray.height() as usize], gray.as_raw())
+        }
+        other => {
+            let rgba = other.into_rgba8();
+            let size = [rgba.width() as usize, rgba.height() as usize];
+            ColorImage::from_rgba_unmultiplied(size, rgba.as_raw())
+        }
+    })
 }
 
 #[derive(Debug, Clone, PartialEq)]

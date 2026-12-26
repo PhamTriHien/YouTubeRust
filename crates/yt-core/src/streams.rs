@@ -816,21 +816,62 @@ impl YtClient {
     }
 
     async fn probe_stream_url(&self, url: &str, ua: &str) -> Result<()> {
+        self.probe_stream_url_with_len(url, ua, None).await
+    }
+
+    async fn probe_stream_url_with_len(
+        &self,
+        url: &str,
+        ua: &str,
+        content_length: Option<u64>,
+    ) -> Result<()> {
         if !should_probe_url(url) {
             return Ok(());
         }
-        let resp = self
-            .send_get_ip_matched(url, ua, Some("bytes=0-0"), Some(Duration::from_secs(10)))
-            .await?;
-        let status = resp.status().as_u16();
-        if status < 400 || status == 416 {
+        const MIDPOINT_PROBE_MIN_BYTES: u64 = 2 * 1024 * 1024;
+        const MIDPOINT_PROBE_MAX_OFFSET: u64 = 50_000_000;
+
+        let check_range = |offset: u64| async move {
+            let range = format!("bytes={offset}-{offset}");
+            let resp = self
+                .send_get_ip_matched(url, ua, Some(&range), Some(Duration::from_secs(10)))
+                .await?;
+            let status = resp.status().as_u16();
+            if status < 400 || status == 416 {
+                let total = resp
+                    .headers()
+                    .get(reqwest::header::CONTENT_RANGE)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|s| s.rsplit('/').next())
+                    .and_then(|s| s.trim().parse::<u64>().ok());
+                return Ok(total);
+            }
+            Err(YtError::HttpStatus {
+                status,
+                url: url.to_string(),
+                body: String::new(),
+            })
+        };
+
+        // YouTube GVS lets initial header bytes (bytes=0-0) return 206 even when
+        // PO-token enforcement rejects playback with HTTP 403 past the init segment.
+        if let Some(cl) = content_length
+            && cl >= MIDPOINT_PROBE_MIN_BYTES
+        {
+            let mid = (cl / 2).min(MIDPOINT_PROBE_MAX_OFFSET).min(cl - 1);
+            check_range(mid).await?;
             return Ok(());
         }
-        Err(YtError::HttpStatus {
-            status,
-            url: url.to_string(),
-            body: String::new(),
-        })
+
+        let detected_total = check_range(0).await?;
+        if content_length.is_none()
+            && let Some(total) = detected_total
+            && total >= MIDPOINT_PROBE_MIN_BYTES
+        {
+            let mid = (total / 2).min(MIDPOINT_PROBE_MAX_OFFSET).min(total - 1);
+            check_range(mid).await?;
+        }
+        Ok(())
     }
 
     async fn probe_audio_formats(&self, info: &mut StreamInfo, ua: &str) -> Result<()> {
@@ -838,7 +879,8 @@ impl YtClient {
             return Ok(());
         }
         let first_url = info.audio[0].url.clone();
-        match self.probe_stream_url(&first_url, ua).await {
+        let first_len = info.audio[0].content_length;
+        match self.probe_stream_url_with_len(&first_url, ua, first_len).await {
             Ok(()) => Ok(()),
             Err(first_err) => {
                 if is_format_specific_probe_error(&first_err) && info.audio.len() > 1 {
@@ -905,7 +947,8 @@ impl YtClient {
                         vec![(first_mime, first_codec, info.audio[0].bitrate)];
                     for idx in candidates {
                         let url = info.audio[idx].url.clone();
-                        if self.probe_stream_url(&url, ua).await.is_ok() {
+                        let cl = info.audio[idx].content_length;
+                        if self.probe_stream_url_with_len(&url, ua, cl).await.is_ok() {
                             let ok_mime = info.audio[idx].mime.clone();
                             let ok_codec = audio_codec_family(&info.audio[idx].codecs);
                             let ok_bitrate = info.audio[idx].bitrate;
@@ -946,7 +989,8 @@ impl YtClient {
     async fn probe_stream_info(&self, info: &mut StreamInfo, ua: &str) -> Result<()> {
         if !info.video.is_empty() {
             let first_url = info.video[0].url.clone();
-            let video_err = match self.probe_stream_url(&first_url, ua).await {
+            let first_len = info.video[0].content_length;
+            let video_err = match self.probe_stream_url_with_len(&first_url, ua, first_len).await {
                 Ok(()) => None,
                 Err(first_err) => {
                     let mut recovered = false;
@@ -1054,7 +1098,8 @@ impl YtClient {
                         )];
                         for idx in candidates {
                             let url = info.video[idx].url.clone();
-                            if self.probe_stream_url(&url, ua).await.is_ok() {
+                            let cl = info.video[idx].content_length;
+                            if self.probe_stream_url_with_len(&url, ua, cl).await.is_ok() {
                                 let ok_height = info.video[idx].height;
                                 let ok_codec = video_codec_family(&info.video[idx].codecs);
                                 let ok_mime = info.video[idx].mime.clone();
@@ -1101,7 +1146,12 @@ impl YtClient {
             if let Some(first_err) = video_err {
                 if is_format_specific_probe_error(&first_err) && !info.muxed.is_empty() {
                     let muxed_url = info.muxed[0].url.clone();
-                    if self.probe_stream_url(&muxed_url, ua).await.is_ok() {
+                    let muxed_len = info.muxed[0].content_length;
+                    if self
+                        .probe_stream_url_with_len(&muxed_url, ua, muxed_len)
+                        .await
+                        .is_ok()
+                    {
                         info.video.clear();
                         info.audio.clear();
                         return Ok(());
@@ -1113,7 +1163,12 @@ impl YtClient {
             if let Err(audio_err) = self.probe_audio_formats(info, ua).await {
                 if is_format_specific_probe_error(&audio_err) && !info.muxed.is_empty() {
                     let muxed_url = info.muxed[0].url.clone();
-                    if self.probe_stream_url(&muxed_url, ua).await.is_ok() {
+                    let muxed_len = info.muxed[0].content_length;
+                    if self
+                        .probe_stream_url_with_len(&muxed_url, ua, muxed_len)
+                        .await
+                        .is_ok()
+                    {
                         info.video.clear();
                         info.audio.clear();
                         return Ok(());
@@ -1125,7 +1180,8 @@ impl YtClient {
         }
         if let Some(fmt) = info.muxed.first() {
             let url = fmt.url.clone();
-            self.probe_stream_url(&url, ua).await?;
+            let cl = fmt.content_length;
+            self.probe_stream_url_with_len(&url, ua, cl).await?;
         } else if !info.audio.is_empty() {
             self.probe_audio_formats(info, ua).await?;
         }
@@ -2975,7 +3031,10 @@ mod tests {
         assert!(regular.video.iter().any(|v| v.height >= 1080));
 
         let kids = client.get_streams("e_04ZrNroTo").await.unwrap();
-        assert_eq!(kids.source, StreamSource::Ios);
+        assert!(matches!(
+            kids.source,
+            StreamSource::Ios | StreamSource::IosProducer | StreamSource::VisionOs
+        ));
         assert!(kids.hls_url.is_some() || !kids.muxed.is_empty() || !kids.video.is_empty());
         assert!(
             kids.video
@@ -4141,6 +4200,57 @@ v60.m3u8
             .await
             .unwrap();
         assert_eq!(video.len(), 1);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn probe_stream_url_with_len_rejects_midstream_403_even_when_byte_zero_is_206() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            for _ in 0..4 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 2048];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let is_byte_zero = req.lines().any(|l| {
+                    l.to_ascii_lowercase().starts_with("range:") && l.contains("bytes=0-0")
+                });
+                let resp = if req.starts_with("GET /good ") {
+                    "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 5000000-5000000/10000000\r\nContent-Length: 1\r\nConnection: close\r\n\r\na"
+                } else if is_byte_zero {
+                    "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-0/10000000\r\nContent-Length: 1\r\nConnection: close\r\n\r\na"
+                } else {
+                    "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                };
+                sock.write_all(resp.as_bytes()).await.unwrap();
+            }
+        });
+
+        let client = YtClient::new(Default::default()).unwrap();
+        let gated_url = format!("http://{addr}/gated");
+        // Known content_length probes midpoint directly in 1 request and catches 403.
+        let err1 = client
+            .probe_stream_url_with_len(&gated_url, ANDROID_UA, Some(10_000_000))
+            .await
+            .unwrap_err();
+        assert!(matches!(err1, YtError::HttpStatus { status: 403, .. }));
+
+        // Unknown content_length probes 0-0 (gets Content-Range total=10MB), then midpoint -> 403.
+        let err2 = client
+            .probe_stream_url_with_len(&gated_url, ANDROID_UA, None)
+            .await
+            .unwrap_err();
+        assert!(matches!(err2, YtError::HttpStatus { status: 403, .. }));
+
+        // Working mid-stream range succeeds.
+        client
+            .probe_stream_url_with_len(&format!("http://{addr}/good"), ANDROID_UA, Some(10_000_000))
+            .await
+            .unwrap();
         server.await.unwrap();
     }
 }

@@ -22,6 +22,7 @@ type GetProcAddressFn = Arc<dyn Fn(&CStr) -> *const c_void + Send + Sync>;
 
 struct UpdateCallbackCtx {
     needs_render: Arc<AtomicBool>,
+    video_visible: Arc<AtomicBool>,
     egui_ctx: egui::Context,
 }
 
@@ -32,7 +33,9 @@ unsafe extern "C" fn mpv_render_update_cb(cb_ctx: *mut c_void) {
     let _ = catch_unwind(AssertUnwindSafe(|| {
         let ctx = unsafe { &*cb_ctx.cast::<UpdateCallbackCtx>() };
         ctx.needs_render.store(true, Ordering::Release);
-        ctx.egui_ctx.request_repaint();
+        if ctx.video_visible.load(Ordering::Acquire) {
+            ctx.egui_ctx.request_repaint();
+        }
     }));
 }
 
@@ -74,6 +77,7 @@ const _: () = {
 
 struct GlBackend {
     inner: Arc<Mutex<GlInner>>,
+    video_visible: Arc<AtomicBool>,
 }
 
 impl GlBackend {
@@ -170,8 +174,10 @@ impl GlBackend {
         };
 
         let needs_render = Arc::new(AtomicBool::new(true));
+        let video_visible = Arc::new(AtomicBool::new(true));
         let update_cb_ptr = Box::into_raw(Box::new(UpdateCallbackCtx {
             needs_render: Arc::clone(&needs_render),
+            video_visible: Arc::clone(&video_visible),
             egui_ctx,
         }));
 
@@ -198,7 +204,12 @@ impl GlBackend {
                 fbo_h: 16,
                 rendered_any: false,
             })),
+            video_visible,
         })
+    }
+
+    fn set_video_visible(&self, visible: bool) {
+        self.video_visible.store(visible, Ordering::Release);
     }
 
     fn paint_video(
@@ -207,14 +218,19 @@ impl GlBackend {
         frame: &mut eframe::Frame,
         rect: egui::Rect,
         corner_radius: f32,
+        native_video_size: (i64, i64),
     ) -> bool {
         if !rect.is_positive() || rect.width() < 1.0 || rect.height() < 1.0 {
             return false;
         }
 
-        let ppp = ui.ctx().pixels_per_point();
-        let target_w = ((rect.width() * ppp).round() as i32).clamp(16, 3840);
-        let target_h = ((rect.height() * ppp).round() as i32).clamp(16, 2160);
+        let (target_w, target_h) = compute_target_fbo_size(
+            rect,
+            ui.ctx().pixels_per_point(),
+            native_video_size,
+            3840,
+            2160,
+        );
 
         let tex_id = {
             let mut inner = self.inner.lock();
@@ -255,62 +271,7 @@ impl GlBackend {
     }
 
     fn shutdown(&mut self, gl: Option<&glow::Context>) {
-        let mut inner = self.inner.lock();
-        if !inner.render_ctx.is_null() {
-            let ctx = inner.render_ctx;
-            inner.render_ctx = std::ptr::null_mut();
-            unsafe {
-                (inner.lib.mpv_render_context_set_update_callback)(ctx, None, std::ptr::null_mut());
-                (inner.lib.mpv_render_context_free)(ctx);
-            }
-        }
-
-        if !inner.update_cb_ptr.is_null() {
-            let ptr = inner.update_cb_ptr;
-            inner.update_cb_ptr = std::ptr::null_mut();
-            unsafe { drop(Box::from_raw(ptr)) };
-        }
-
-        if !inner.get_proc_ptr.is_null() {
-            let ptr = inner.get_proc_ptr;
-            inner.get_proc_ptr = std::ptr::null_mut();
-            unsafe { drop(Box::from_raw(ptr)) };
-        }
-
-        if let Some(fbo) = inner.fbo.take()
-            && let Some(gl) = gl
-        {
-            unsafe { gl.delete_framebuffer(fbo) };
-        }
-
-        // Release backing GPU storage before dropping handle; if already registered with
-        // egui_glow, shrink to 16x16 so egui_glow retains a valid minimal handle until exit.
-        if let Some(tex) = inner.texture.take()
-            && let Some(gl) = gl
-        {
-            unsafe {
-                if inner.texture_registered {
-                    gl.bind_texture(glow::TEXTURE_2D, Some(tex));
-                    gl.tex_image_2d(
-                        glow::TEXTURE_2D,
-                        0,
-                        glow::RGBA8 as i32,
-                        16,
-                        16,
-                        0,
-                        glow::RGBA,
-                        glow::UNSIGNED_BYTE,
-                        glow::PixelUnpackData::Slice(None),
-                    );
-                    gl.bind_texture(glow::TEXTURE_2D, None);
-                } else {
-                    gl.delete_texture(tex);
-                }
-            }
-        }
-        inner.fbo_w = 16;
-        inner.fbo_h = 16;
-        inner.egui_tex_id = None;
+        shutdown_gl_inner(&self.inner, gl);
     }
 
     fn shrink_fbo_if_large(&mut self, ui: &mut egui::Ui) {
@@ -449,6 +410,92 @@ fn create_fbo_and_texture(
     }
 }
 
+fn compute_target_fbo_size(
+    rect: egui::Rect,
+    ppp: f32,
+    native_video_size: (i64, i64),
+    max_w: i32,
+    max_h: i32,
+) -> (i32, i32) {
+    let mut raw_w = (rect.width() * ppp).round().max(16.0);
+    let mut raw_h = (rect.height() * ppp).round().max(16.0);
+    let (native_w, native_h) = native_video_size;
+    if native_w > 0 && native_h > 0 {
+        let fit_scale = (raw_w / native_w as f32).min(raw_h / native_h as f32);
+        if fit_scale > 1.0 {
+            raw_w = (raw_w / fit_scale).round();
+            raw_h = (raw_h / fit_scale).round();
+        }
+    }
+    let max_wf = max_w as f32;
+    let max_hf = max_h as f32;
+    if raw_w > max_wf || raw_h > max_hf {
+        let cap = (max_wf / raw_w).min(max_hf / raw_h);
+        raw_w = (raw_w * cap).round();
+        raw_h = (raw_h * cap).round();
+    }
+    ((raw_w as i32).clamp(16, max_w), (raw_h as i32).clamp(16, max_h))
+}
+
+fn shutdown_gl_inner(inner_arc: &Mutex<GlInner>, gl: Option<&glow::Context>) {
+    let mut inner = inner_arc.lock();
+    if !inner.render_ctx.is_null() {
+        let ctx = inner.render_ctx;
+        inner.render_ctx = std::ptr::null_mut();
+        unsafe {
+            (inner.lib.mpv_render_context_set_update_callback)(ctx, None, std::ptr::null_mut());
+            (inner.lib.mpv_render_context_free)(ctx);
+        }
+    }
+
+    if !inner.update_cb_ptr.is_null() {
+        let ptr = inner.update_cb_ptr;
+        inner.update_cb_ptr = std::ptr::null_mut();
+        unsafe { drop(Box::from_raw(ptr)) };
+    }
+
+    if !inner.get_proc_ptr.is_null() {
+        let ptr = inner.get_proc_ptr;
+        inner.get_proc_ptr = std::ptr::null_mut();
+        unsafe { drop(Box::from_raw(ptr)) };
+    }
+
+    if let Some(fbo) = inner.fbo.take()
+        && let Some(gl) = gl
+    {
+        unsafe { gl.delete_framebuffer(fbo) };
+    }
+
+    // Release backing GPU storage before dropping handle; if already registered with
+    // egui_glow, shrink to 16x16 so egui_glow retains a valid minimal handle until exit.
+    if let Some(tex) = inner.texture.take()
+        && let Some(gl) = gl
+    {
+        unsafe {
+            if inner.texture_registered {
+                gl.bind_texture(glow::TEXTURE_2D, Some(tex));
+                gl.tex_image_2d(
+                    glow::TEXTURE_2D,
+                    0,
+                    glow::RGBA8 as i32,
+                    16,
+                    16,
+                    0,
+                    glow::RGBA,
+                    glow::UNSIGNED_BYTE,
+                    glow::PixelUnpackData::Slice(None),
+                );
+                gl.bind_texture(glow::TEXTURE_2D, None);
+            } else {
+                gl.delete_texture(tex);
+            }
+        }
+    }
+    inner.fbo_w = 16;
+    inner.fbo_h = 16;
+    inner.egui_tex_id = None;
+}
+
 fn render_gl_frame(
     inner_arc: &Mutex<GlInner>,
     painter: &egui_glow::Painter,
@@ -463,9 +510,17 @@ fn render_gl_frame(
         return;
     };
 
-    let gl = painter.gl();
     let resized = inner.fbo_w != target_w || inner.fbo_h != target_h;
+    let _ = inner.needs_render.swap(false, Ordering::AcqRel);
+    let update_flags = unsafe { (inner.lib.mpv_render_context_update)(inner.render_ctx) };
+    let has_new_frame = (update_flags & MPV_RENDER_UPDATE_FRAME) != 0;
+    let should_render = has_new_frame || resized || !inner.rendered_any;
 
+    if !should_render {
+        return;
+    }
+
+    let gl = painter.gl();
     unsafe {
         gl.disable(glow::SCISSOR_TEST);
         gl.disable(glow::BLEND);
@@ -506,51 +561,47 @@ fn render_gl_frame(
             inner.fbo_h = target_h;
         }
 
-        let requested = inner.needs_render.swap(false, Ordering::AcqRel);
-        let update_flags = (inner.lib.mpv_render_context_update)(inner.render_ctx);
-        let has_new_frame = (update_flags & MPV_RENDER_UPDATE_FRAME) != 0;
+        let mut mpv_fbo = MpvOpenglFbo {
+            fbo: fbo.0.get() as c_int,
+            w: target_w,
+            h: target_h,
+            internal_format: glow::RGBA8 as c_int,
+        };
+        // FLIP_Y = 0 draws top-of-video at GL y = 0 (texture v = 0.0), matching egui UVs.
+        let mut flip_y: c_int = 0;
+        let mut block_for_target_time: c_int = 0;
+        let mut params = [
+            MpvRenderParam {
+                param_type: MPV_RENDER_PARAM_OPENGL_FBO,
+                data: std::ptr::from_mut(&mut mpv_fbo).cast::<c_void>(),
+            },
+            MpvRenderParam {
+                param_type: MPV_RENDER_PARAM_FLIP_Y,
+                data: std::ptr::from_mut(&mut flip_y).cast::<c_void>(),
+            },
+            MpvRenderParam {
+                param_type: MPV_RENDER_PARAM_BLOCK_FOR_TARGET_TIME,
+                data: std::ptr::from_mut(&mut block_for_target_time).cast::<c_void>(),
+            },
+            MpvRenderParam {
+                param_type: MPV_RENDER_PARAM_INVALID,
+                data: std::ptr::null_mut(),
+            },
+        ];
 
-        if has_new_frame || requested || resized || !inner.rendered_any {
-            let mut mpv_fbo = MpvOpenglFbo {
-                fbo: fbo.0.get() as c_int,
-                w: target_w,
-                h: target_h,
-                internal_format: glow::RGBA8 as c_int,
-            };
-            // FLIP_Y = 0 draws top-of-video at GL y = 0 (texture v = 0.0), matching egui UVs.
-            let mut flip_y: c_int = 0;
-            let mut block_for_target_time: c_int = 0;
-            let mut params = [
-                MpvRenderParam {
-                    param_type: MPV_RENDER_PARAM_OPENGL_FBO,
-                    data: std::ptr::from_mut(&mut mpv_fbo).cast::<c_void>(),
-                },
-                MpvRenderParam {
-                    param_type: MPV_RENDER_PARAM_FLIP_Y,
-                    data: std::ptr::from_mut(&mut flip_y).cast::<c_void>(),
-                },
-                MpvRenderParam {
-                    param_type: MPV_RENDER_PARAM_BLOCK_FOR_TARGET_TIME,
-                    data: std::ptr::from_mut(&mut block_for_target_time).cast::<c_void>(),
-                },
-                MpvRenderParam {
-                    param_type: MPV_RENDER_PARAM_INVALID,
-                    data: std::ptr::null_mut(),
-                },
-            ];
-
-            let rc = (inner.lib.mpv_render_context_render)(inner.render_ctx, params.as_mut_ptr());
-            gl.bind_framebuffer(glow::FRAMEBUFFER, painter.intermediate_fbo());
+        let rc = (inner.lib.mpv_render_context_render)(inner.render_ctx, params.as_mut_ptr());
+        gl.bind_framebuffer(glow::FRAMEBUFFER, painter.intermediate_fbo());
+        if has_new_frame {
             (inner.lib.mpv_render_context_report_swap)(inner.render_ctx);
+        }
 
-            if rc >= 0 {
-                inner.rendered_any = true;
-            } else {
-                tracing::warn!(
-                    "mpv_render_context_render (OpenGL) failed: {}",
-                    inner.lib.error_string(rc)
-                );
-            }
+        if rc >= 0 {
+            inner.rendered_any = true;
+        } else {
+            tracing::warn!(
+                "mpv_render_context_render (OpenGL) failed: {}",
+                inner.lib.error_string(rc)
+            );
         }
     }
 }
@@ -586,12 +637,30 @@ impl AlignedBuffer {
     }
 }
 
+fn build_sw_color_image(
+    bytes: &[u8],
+    target_w: usize,
+    target_h: usize,
+    stride: usize,
+) -> egui::ColorImage {
+    let mut pixels = Vec::with_capacity(target_w * target_h);
+    for y in 0..target_h {
+        let row = &bytes[y * stride..y * stride + target_w * 4];
+        for px in row.as_chunks::<4>().0 {
+            pixels.push(egui::Color32::from_rgb(px[0], px[1], px[2]));
+        }
+    }
+    egui::ColorImage::new([target_w, target_h], pixels)
+}
+
 struct SwBackend {
     lib: Arc<MpvLib>,
     render_ctx: *mut MpvRenderContext,
     update_cb_ptr: *mut UpdateCallbackCtx,
     needs_render: Arc<AtomicBool>,
+    video_visible: Arc<AtomicBool>,
     buffer: AlignedBuffer,
+    frame_image: Option<Arc<egui::ColorImage>>,
     texture: Option<egui::TextureHandle>,
     last_w: usize,
     last_h: usize,
@@ -627,8 +696,10 @@ impl SwBackend {
         }
 
         let needs_render = Arc::new(AtomicBool::new(true));
+        let video_visible = Arc::new(AtomicBool::new(true));
         let update_cb_ptr = Box::into_raw(Box::new(UpdateCallbackCtx {
             needs_render: Arc::clone(&needs_render),
+            video_visible: Arc::clone(&video_visible),
             egui_ctx,
         }));
 
@@ -645,7 +716,9 @@ impl SwBackend {
             render_ctx,
             update_cb_ptr,
             needs_render,
+            video_visible,
             buffer: AlignedBuffer::new(),
+            frame_image: None,
             texture: None,
             last_w: 0,
             last_h: 0,
@@ -653,7 +726,17 @@ impl SwBackend {
         })
     }
 
-    fn paint_video(&mut self, ui: &mut egui::Ui, rect: egui::Rect, corner_radius: f32) -> bool {
+    fn set_video_visible(&self, visible: bool) {
+        self.video_visible.store(visible, Ordering::Release);
+    }
+
+    fn paint_video(
+        &mut self,
+        ui: &mut egui::Ui,
+        rect: egui::Rect,
+        corner_radius: f32,
+        native_video_size: (i64, i64),
+    ) -> bool {
         if self.render_ctx.is_null()
             || !rect.is_positive()
             || rect.width() < 1.0
@@ -662,23 +745,22 @@ impl SwBackend {
             return false;
         }
 
-        let ppp = ui.ctx().pixels_per_point();
-        let mut raw_w = (rect.width() * ppp).round().max(16.0);
-        let mut raw_h = (rect.height() * ppp).round().max(16.0);
-        if raw_w > 1920.0 || raw_h > 1080.0 {
-            let scale = (1920.0 / raw_w).min(1080.0 / raw_h);
-            raw_w = (raw_w * scale).round().max(16.0);
-            raw_h = (raw_h * scale).round().max(16.0);
-        }
-        let target_w = raw_w as usize;
-        let target_h = raw_h as usize;
+        let (tw, th) = compute_target_fbo_size(
+            rect,
+            ui.ctx().pixels_per_point(),
+            native_video_size,
+            1920,
+            1080,
+        );
+        let target_w = tw as usize;
+        let target_h = th as usize;
         let resized = target_w != self.last_w || target_h != self.last_h;
 
-        let requested = self.needs_render.swap(false, Ordering::AcqRel);
+        let _ = self.needs_render.swap(false, Ordering::AcqRel);
         let update_flags = unsafe { (self.lib.mpv_render_context_update)(self.render_ctx) };
         let has_new_frame = (update_flags & MPV_RENDER_UPDATE_FRAME) != 0;
 
-        if has_new_frame || requested || resized || self.texture.is_none() {
+        if has_new_frame || resized || self.texture.is_none() {
             let stride: usize = (target_w * 4 + 63) & !63;
             let total_bytes = stride * target_h;
             self.buffer.ensure_len(total_bytes);
@@ -718,24 +800,42 @@ impl SwBackend {
             let rc = unsafe {
                 (self.lib.mpv_render_context_render)(self.render_ctx, params.as_mut_ptr())
             };
-            unsafe { (self.lib.mpv_render_context_report_swap)(self.render_ctx) };
+            if has_new_frame {
+                unsafe { (self.lib.mpv_render_context_report_swap)(self.render_ctx) };
+            }
 
             if rc >= 0 {
                 let bytes = self.buffer.as_bytes(total_bytes);
-                let mut pixels = Vec::with_capacity(target_w * target_h);
-                for y in 0..target_h {
-                    let row = &bytes[y * stride..y * stride + target_w * 4];
-                    for px in row.as_chunks::<4>().0 {
-                        pixels.push(egui::Color32::from_rgb(px[0], px[1], px[2]));
+                let target_res = [target_w, target_h];
+                let img_arc = match &mut self.frame_image {
+                    Some(arc) if arc.resolution() == target_res => {
+                        if let Some(img) = Arc::get_mut(arc) {
+                            for (y, dst_row) in img.pixels_mut().chunks_exact_mut(target_w).enumerate() {
+                                let src_row = &bytes[y * stride..y * stride + target_w * 4];
+                                for (out, px) in dst_row.iter_mut().zip(src_row.as_chunks::<4>().0) {
+                                    *out = egui::Color32::from_rgb(px[0], px[1], px[2]);
+                                }
+                            }
+                            Arc::clone(arc)
+                        } else {
+                            let fresh = Arc::new(build_sw_color_image(bytes, target_w, target_h, stride));
+                            *arc = Arc::clone(&fresh);
+                            fresh
+                        }
                     }
-                }
-                let color_image = egui::ColorImage::new([target_w, target_h], pixels);
+                    slot => {
+                        let fresh = Arc::new(build_sw_color_image(bytes, target_w, target_h, stride));
+                        *slot = Some(Arc::clone(&fresh));
+                        fresh
+                    }
+                };
+                let image_data = egui::ImageData::Color(img_arc);
                 if let Some(handle) = self.texture.as_mut() {
-                    handle.set(color_image, egui::TextureOptions::LINEAR);
+                    handle.set(image_data, egui::TextureOptions::LINEAR);
                 } else {
                     self.texture = Some(ui.ctx().load_texture(
                         "mpv-sw-frame",
-                        color_image,
+                        image_data,
                         egui::TextureOptions::LINEAR,
                     ));
                 }
@@ -777,6 +877,7 @@ impl SwBackend {
             self.update_cb_ptr = std::ptr::null_mut();
             unsafe { drop(Box::from_raw(ptr)) };
         }
+        self.frame_image = None;
         self.texture = None;
     }
 }
@@ -841,16 +942,29 @@ impl MpvSurface {
         })
     }
 
+    pub fn set_video_visible(&self, visible: bool) {
+        match &self.backend {
+            SurfaceBackend::OpenGl(gl) => gl.set_video_visible(visible),
+            SurfaceBackend::Software(sw) => sw.set_video_visible(visible),
+            SurfaceBackend::Disposed => {}
+        }
+    }
+
     pub fn paint_video(
         &mut self,
         ui: &mut egui::Ui,
         frame: &mut eframe::Frame,
         rect: egui::Rect,
         corner_radius: f32,
+        native_video_size: (i64, i64),
     ) -> bool {
         match &mut self.backend {
-            SurfaceBackend::OpenGl(gl) => gl.paint_video(ui, frame, rect, corner_radius),
-            SurfaceBackend::Software(sw) => sw.paint_video(ui, rect, corner_radius),
+            SurfaceBackend::OpenGl(gl) => {
+                gl.paint_video(ui, frame, rect, corner_radius, native_video_size)
+            }
+            SurfaceBackend::Software(sw) => {
+                sw.paint_video(ui, rect, corner_radius, native_video_size)
+            }
             SurfaceBackend::Disposed => false,
         }
     }
@@ -870,6 +984,7 @@ impl MpvSurface {
             SurfaceBackend::Software(sw_backend) => {
                 sw_backend.buffer.blocks.clear();
                 sw_backend.buffer.blocks.shrink_to_fit();
+                sw_backend.frame_image = None;
                 sw_backend.texture = None;
                 sw_backend.last_w = 0;
                 sw_backend.last_h = 0;
@@ -896,8 +1011,7 @@ impl MpvSurface {
                         let Some((inner_arc, mut eng, done_cb)) = state.lock().take() else {
                             return;
                         };
-                        let mut dummy = GlBackend { inner: inner_arc };
-                        dummy.shutdown(Some(painter.gl()));
+                        shutdown_gl_inner(&inner_arc, Some(painter.gl()));
                         let _ = std::thread::Builder::new()
                             .name("mpv-teardown".to_owned())
                             .spawn(move || {

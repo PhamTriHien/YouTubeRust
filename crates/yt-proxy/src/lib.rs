@@ -21,7 +21,7 @@ use yt_core::{IpFamily, StreamHttpClients, extract_url_ip_family, stream_user_ag
 const FIRST_CHUNK: u64 = 512 << 10;
 const CHUNK: u64 = 2 << 20;
 const LOCAL_FILE_CHUNK: usize = 256 * 1024;
-const MAX_REGISTRY_ENTRIES: usize = 4_000;
+const MAX_REGISTRY_ENTRIES: usize = 16_000;
 const MAX_LONG_LIVED_REMOTE: usize = 256;
 const HLS_MANIFEST_CACHE_MAX: usize = 8;
 const HLS_MANIFEST_CACHE_TTL: Duration = Duration::from_secs(60);

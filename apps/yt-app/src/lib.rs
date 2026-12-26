@@ -12,7 +12,9 @@ use state::{
 };
 use std::path::PathBuf;
 use std::sync::Arc;
-use tracing_subscriber::EnvFilter;
+use tracing_subscriber::filter::Targets;
+use tracing_subscriber::layer::SubscriberExt as _;
+use tracing_subscriber::util::SubscriberInitExt as _;
 use yt_core::YtClient;
 use yt_proxy::StreamProxy;
 use yt_services::{ServicesClient, UpdateCheckOutcome};
@@ -196,8 +198,15 @@ pub fn run() {
         let _ = std::env::set_current_dir(dir);
     }
 
-    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
-    let _ = tracing_subscriber::fmt().with_env_filter(filter).try_init();
+    let targets = std::env::var("RUST_LOG")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .and_then(|v| v.parse::<Targets>().ok())
+        .unwrap_or_else(|| Targets::new().with_default(tracing::Level::INFO));
+    let _ = tracing_subscriber::registry()
+        .with(tracing_subscriber::fmt::layer().with_ansi(false))
+        .with(targets)
+        .try_init();
 
     let rt = Arc::new(
         tokio::runtime::Builder::new_multi_thread()

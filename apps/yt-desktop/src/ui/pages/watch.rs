@@ -23,13 +23,77 @@ use crate::state::{AppEvent, OfflineEntryMeta, Route};
 use crate::theme::Palette;
 use crate::ui::cards::CardsState;
 use crate::ui::comments::CommentsState;
-use crate::ui::shared::{self, RichTextAction, UiEnv};
+use crate::ui::shared::{self, RichSegment, RichTextAction, UiEnv};
 
 const MAX_RELATED_ITEMS: usize = 120;
 const CHAT_MAX_MESSAGES: usize = 300;
 const CHAT_SEEN_PRUNE_THRESHOLD: usize = 600;
 const TRANSCRIPT_PAGE_STEP: usize = 120;
 const CHAPTERS_COLLAPSED_WINDOW: usize = 8;
+const TRANSCRIPT_TLANG_OPTIONS: &[(&str, &str)] = &[
+    ("en", "English"),
+    ("vi", "Tiếng Việt"),
+    ("ja", "日本語"),
+    ("ko", "한국어"),
+    ("zh-Hans", "中文 (简体)"),
+    ("zh-Hant", "中文 (繁體)"),
+    ("es", "Español"),
+    ("fr", "Français"),
+    ("de", "Deutsch"),
+    ("pt", "Português"),
+    ("ru", "Русский"),
+    ("th", "ไทย"),
+    ("id", "Indonesia"),
+];
+
+struct ActiveSnapshot {
+    watch: Option<Arc<WatchInfo>>,
+    stream: Option<Arc<yt_core::StreamInfo>>,
+    ryd: Option<yt_services::RydVotes>,
+    is_offline: bool,
+    fallback_title: String,
+    fallback_channel_id: Option<String>,
+    fallback_channel_name: String,
+    fallback_channel_avatar: Option<String>,
+}
+
+impl ActiveSnapshot {
+    fn from_active(a: &crate::state::ActiveMedia) -> Self {
+        let has_title = a.watch.as_ref().is_some_and(|w| !w.title.is_empty())
+            || a.stream.as_ref().is_some_and(|s| !s.title.is_empty());
+        let has_ch_id = a.watch.as_ref().is_some_and(|w| !w.channel.id.is_empty())
+            || a.stream.as_ref().is_some_and(|s| !s.channel_id.is_empty());
+        let has_ch_name = a.watch.as_ref().is_some_and(|w| !w.channel.name.is_empty())
+            || a.stream.as_ref().is_some_and(|s| !s.author.is_empty());
+        let has_ch_avatar = a.watch.as_ref().is_some_and(|w| w.channel.avatar.is_some());
+        Self {
+            watch: a.watch.as_ref().map(Arc::clone),
+            stream: a.stream.as_ref().map(Arc::clone),
+            ryd: a.ryd.clone(),
+            is_offline: a.offline_playback.is_some(),
+            fallback_title: if has_title {
+                String::new()
+            } else {
+                a.video.title.clone()
+            },
+            fallback_channel_id: if has_ch_id {
+                None
+            } else {
+                a.video.channel_id.clone()
+            },
+            fallback_channel_name: if has_ch_name {
+                String::new()
+            } else {
+                a.video.channel_name.clone()
+            },
+            fallback_channel_avatar: if has_ch_avatar {
+                None
+            } else {
+                a.video.channel_avatar.clone()
+            },
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 enum SideTab {
@@ -109,7 +173,7 @@ enum WatchEvent {
         playlist_id: Option<String>,
         epoch: u64,
         auth_ver: u64,
-        res: Result<Box<WatchInfo>, String>,
+        res: Result<Arc<WatchInfo>, String>,
     },
     SubscribedDone {
         video_id: String,
@@ -196,6 +260,8 @@ pub struct WatchPageState {
     queue_source_playlist_id: Option<String>,
 
     show_desc: bool,
+    cached_desc_key: (String, bool, usize),
+    cached_desc_lines: Vec<Vec<RichSegment>>,
     chapters_expanded: bool,
     active_popover: Option<ActivePopover>,
     popover_anchor: Rect,
@@ -246,9 +312,15 @@ pub struct WatchPageState {
     transcript_last_scrolled_cue: Option<usize>,
     transcript_visible_limit: usize,
     transcript_limit_key: (String, usize, String, String),
+    transcript_filtered_key: (String, usize, String, String, usize),
+    transcript_filtered_indices: Vec<usize>,
+    transcript_row_heights: Vec<f32>,
+    transcript_row_heights_width: f32,
 
     chat_mode_all: bool,
     chat_messages: Vec<ChatMessage>,
+    chat_row_heights: Vec<f32>,
+    chat_heights_width: f32,
     chat_seen_ids: HashSet<String>,
     chat_error: Option<String>,
     chat_send_error: Option<String>,
@@ -290,6 +362,8 @@ impl WatchPageState {
             queue_source_playlist_id: None,
 
             show_desc: false,
+            cached_desc_key: (String::new(), false, 0),
+            cached_desc_lines: Vec::new(),
             chapters_expanded: false,
             active_popover: None,
             popover_anchor: Rect::NOTHING,
@@ -340,9 +414,15 @@ impl WatchPageState {
             transcript_last_scrolled_cue: None,
             transcript_visible_limit: TRANSCRIPT_PAGE_STEP,
             transcript_limit_key: (String::new(), 0, String::new(), String::new()),
+            transcript_filtered_key: (String::new(), 0, String::new(), String::new(), 0),
+            transcript_filtered_indices: Vec::new(),
+            transcript_row_heights: Vec::new(),
+            transcript_row_heights_width: 0.0,
 
             chat_mode_all: false,
             chat_messages: Vec::new(),
+            chat_row_heights: Vec::new(),
+            chat_heights_width: 0.0,
             chat_seen_ids: HashSet::new(),
             chat_error: None,
             chat_send_error: None,
@@ -393,6 +473,8 @@ impl WatchPageState {
         self.synced_watch_for = None;
 
         self.show_desc = false;
+        self.cached_desc_key = (String::new(), false, 0);
+        self.cached_desc_lines.clear();
         self.chapters_expanded = false;
         self.active_popover = None;
         self.popover_opened_this_frame = false;
@@ -433,8 +515,12 @@ impl WatchPageState {
         self.transcript_fetched_key = None;
         self.transcript_last_scrolled_cue = None;
         self.transcript_visible_limit = TRANSCRIPT_PAGE_STEP;
+        self.transcript_filtered_key = (String::new(), 0, String::new(), String::new(), 0);
+        self.transcript_filtered_indices.clear();
+        self.transcript_row_heights.clear();
 
         self.chat_messages.clear();
+        self.chat_row_heights.clear();
         self.chat_seen_ids.clear();
         self.chat_error = None;
         self.chat_send_error = None;
@@ -482,7 +568,7 @@ impl WatchPageState {
                         && active.video.id == *video_id
                         && (playlist_id.is_none() || active.playlist_id == *playlist_id)
                     {
-                        active.watch = Some(fresh.as_ref().clone());
+                        active.watch = Some(Arc::clone(fresh));
                         self.synced_watch_for = None;
                     }
                 }
@@ -690,6 +776,10 @@ impl WatchPageState {
                 match res {
                     Ok(tr) => {
                         self.transcript_data = Some(tr.clone());
+                        self.transcript_filtered_key =
+                            (String::new(), 0, String::new(), String::new(), 0);
+                        self.transcript_filtered_indices.clear();
+                        self.transcript_row_heights.clear();
                         self.transcript_error = None;
                     }
                     Err(err) => {
@@ -708,6 +798,7 @@ impl WatchPageState {
                 }
                 if *reset {
                     self.chat_messages.clear();
+                    self.chat_row_heights.clear();
                     self.chat_seen_ids.clear();
                     self.chat_ended = false;
                     self.chat_auto_scroll = true;
@@ -725,11 +816,17 @@ impl WatchPageState {
                 for m in messages {
                     if m.id.is_empty() || self.chat_seen_ids.insert(m.id.clone()) {
                         self.chat_messages.push(m.clone());
+                        self.chat_row_heights.push(0.0);
                     }
                 }
                 if self.chat_messages.len() > CHAT_MAX_MESSAGES {
                     let drop_n = self.chat_messages.len() - CHAT_MAX_MESSAGES;
                     self.chat_messages.drain(0..drop_n);
+                    if self.chat_row_heights.len() >= drop_n {
+                        self.chat_row_heights.drain(0..drop_n);
+                    } else {
+                        self.chat_row_heights.clear();
+                    }
                 }
                 if self.chat_seen_ids.len() > CHAT_SEEN_PRUNE_THRESHOLD {
                     self.chat_seen_ids = self
@@ -813,14 +910,11 @@ impl WatchPageState {
             .active
             .as_ref()
             .filter(|a| a.video.id == video_id)
-            .cloned();
-        let watch = active_media.as_ref().and_then(|a| a.watch.clone());
-        let stream = active_media.as_ref().and_then(|a| a.stream.clone());
-        let has_live_chat = watch.as_ref().is_some_and(|w| w.live_chat.is_some());
-        let captions = stream
-            .as_ref()
-            .map(|s| s.captions.clone())
-            .unwrap_or_default();
+            .map(ActiveSnapshot::from_active);
+        let watch = active_media.as_ref().and_then(|a| a.watch.as_deref());
+        let stream = active_media.as_ref().and_then(|a| a.stream.as_deref());
+        let has_live_chat = watch.is_some_and(|w| w.live_chat.is_some());
+        let captions: &[CaptionTrack] = stream.map(|s| s.captions.as_slice()).unwrap_or(&[]);
         let has_transcript = !captions.is_empty();
 
         let effective_tab = match self.side_tab {
@@ -829,7 +923,7 @@ impl WatchPageState {
             _ => SideTab::Related,
         };
 
-        self.sync_live_chat(video_id, effective_tab, watch.as_ref(), env);
+        self.sync_live_chat(video_id, effective_tab, watch, env);
 
         let viewport_h = ui.available_height().max(480.0);
         let theater = env.queue.theater;
@@ -871,7 +965,7 @@ impl WatchPageState {
                                         effective_tab,
                                         has_live_chat,
                                         has_transcript,
-                                        &captions,
+                                        captions,
                                         active_media.as_ref(),
                                         cards,
                                         env,
@@ -888,7 +982,7 @@ impl WatchPageState {
                                 effective_tab,
                                 has_live_chat,
                                 has_transcript,
-                                &captions,
+                                captions,
                                 active_media.as_ref(),
                                 cards,
                                 env,
@@ -913,17 +1007,15 @@ impl WatchPageState {
             self.reset_for_video(video_id);
         }
 
-        let active_snap = env.queue.active.as_ref().map(|a| {
+        let active_info = env.queue.active.as_ref().map(|a| {
             (
-                a.video.id.clone(),
-                a.playlist_id.clone(),
+                a.video.id == video_id,
+                a.playlist_id.as_deref() == playlist_id,
                 a.video.is_short,
                 a.offline_playback.is_some(),
             )
         });
-        let active_matches_vid = active_snap
-            .as_ref()
-            .is_some_and(|(id, _, _, _)| id == video_id);
+        let active_matches_vid = active_info.is_some_and(|(m, _, _, _)| m);
 
         if !active_matches_vid {
             self.last_applied_start = start_secs;
@@ -964,12 +1056,12 @@ impl WatchPageState {
                     start_secs,
                 );
             }
-        } else if let Some((_, cur_pl, was_short, is_offline)) = active_snap {
+        } else if let Some((_, same_pl, was_short, is_offline)) = active_info {
             if was_short && !is_offline {
                 env.queue.ensure_active_in_watch_queue();
             }
 
-            if playlist_id.is_some() && !is_offline && cur_pl.as_deref() != playlist_id {
+            if playlist_id.is_some() && !is_offline && !same_pl {
                 if let Some(a) = env.queue.active.as_mut()
                     && a.video.id == video_id
                 {
@@ -1040,18 +1132,21 @@ impl WatchPageState {
             self.remote_added_ids.clear();
         }
 
-        let active_clone = env
+        let (watch_arc, stream_arc) = match env
             .queue
             .active
             .as_ref()
             .filter(|a| a.video.id == video_id)
-            .cloned();
-        let Some(active) = active_clone else {
-            return;
+        {
+            Some(a) => (
+                a.watch.as_ref().map(Arc::clone),
+                a.stream.as_ref().map(Arc::clone),
+            ),
+            None => return,
         };
 
-        if let Some(stream) = &active.stream
-            && active.watch.is_none()
+        if let Some(stream) = &stream_arc
+            && watch_arc.is_none()
             && !stream.channel_id.is_empty()
             && self.synced_watch_for.is_none()
         {
@@ -1059,10 +1154,14 @@ impl WatchPageState {
                 env.auth.signed_in && env.auth.is_channel_subscribed(&stream.channel_id);
         }
 
-        let sync_key = (video_id.to_string(), auth_ver);
-        if let Some(w) = &active.watch
-            && self.synced_watch_for.as_ref() != Some(&sync_key)
+        let needs_watch_sync = self
+            .synced_watch_for
+            .as_ref()
+            .is_none_or(|(vid, ver)| vid != video_id || *ver != auth_ver);
+        if let Some(w) = &watch_arc
+            && needs_watch_sync
         {
+            let sync_key = (video_id.to_string(), auth_ver);
             self.synced_watch_for = Some(sync_key);
             if !w.channel.id.is_empty() {
                 if env.auth.signed_in {
@@ -1138,7 +1237,7 @@ impl WatchPageState {
                 .yt
                 .watch_next(&vid, pl.as_deref())
                 .await
-                .map(Box::new)
+                .map(Arc::new)
                 .map_err(|e| e.to_string());
             svc.emit(AppEvent::Custom(Box::new(WatchEvent::WatchMetaRefreshed {
                 video_id: vid,
@@ -1229,7 +1328,7 @@ impl WatchPageState {
         has_live_chat: bool,
         has_transcript: bool,
         captions: &[CaptionTrack],
-        active_media: Option<&crate::state::ActiveMedia>,
+        active_media: Option<&ActiveSnapshot>,
         cards: &mut CardsState,
         env: &mut UiEnv<'_>,
     ) {
@@ -1305,13 +1404,13 @@ impl WatchPageState {
         ui: &mut Ui,
         video_id: &str,
         playlist_id: Option<&str>,
-        active_media: Option<&crate::state::ActiveMedia>,
+        active_media: Option<&ActiveSnapshot>,
         env: &mut UiEnv<'_>,
     ) {
         let palette = env.palette;
-        let is_offline = active_media.is_some_and(|a| a.offline_playback.is_some());
-        let watch = active_media.and_then(|a| a.watch.as_ref());
-        let stream = active_media.and_then(|a| a.stream.as_ref());
+        let is_offline = active_media.is_some_and(|a| a.is_offline);
+        let watch = active_media.and_then(|a| a.watch.as_deref());
+        let stream = active_media.and_then(|a| a.stream.as_deref());
         let ryd = active_media.and_then(|a| a.ryd.as_ref());
         let active_error = env.player.playback_error.clone();
         let active_loading = env.player.loading;
@@ -1328,28 +1427,9 @@ impl WatchPageState {
         let channel_id = resolve_channel_id(active_media);
         let channel_name = resolve_channel_name(active_media);
         let channel_avatar = resolve_channel_avatar(active_media);
-        let channel_subs = watch.and_then(|w| w.channel.subscribers_text.clone());
+        let channel_subs = watch.and_then(|w| w.channel.subscribers_text.as_deref());
         let channel_verified = watch.is_some_and(|w| w.channel.is_verified);
         let is_live = watch.is_some_and(|w| w.is_live) || stream.is_some_and(|s| s.is_live);
-
-        let current_video_item = build_current_video_item(
-            video_id,
-            &title,
-            &channel_id,
-            &channel_name,
-            &channel_avatar,
-            is_live,
-            watch,
-            stream,
-        );
-
-        let offline_entries = collect_offline_entries(env.downloads);
-        let offline_fallback = find_offline_fallback(
-            video_id,
-            env.downloads,
-            &env.queue.offline_map,
-            &current_video_item,
-        );
 
         if env.queue.force_mini {
             if let Some(err) = active_error
@@ -1362,7 +1442,24 @@ impl WatchPageState {
                     env.svc.yt.invalidate_stream(video_id);
                     env.queue.reload_current();
                 }
-                if let Some((ov, opath, ohls, osub)) = offline_fallback.clone() {
+                let offline_fallback = find_offline_fallback(
+                    video_id,
+                    env.downloads,
+                    &env.queue.offline_map,
+                    || {
+                        build_current_video_item(
+                            video_id,
+                            title,
+                            channel_id,
+                            channel_name,
+                            channel_avatar,
+                            is_live,
+                            watch,
+                            stream,
+                        )
+                    },
+                );
+                if let Some((ov, opath, ohls, osub)) = offline_fallback {
                     ui.add_space(6.0);
                     if shared::icon_text_button(
                         ui,
@@ -1373,11 +1470,12 @@ impl WatchPageState {
                     )
                     .clicked()
                     {
+                        let offline_entries = collect_offline_entries(env.downloads);
                         let idx = offline_entries
                             .iter()
                             .position(|(v, _)| v.id == ov.id)
                             .unwrap_or(0);
-                        env.queue.set_offline_queue(offline_entries.clone(), idx);
+                        env.queue.set_offline_queue(offline_entries, idx);
                         env.queue.open_offline(ov, opath, ohls, osub);
                     }
                 }
@@ -1391,7 +1489,7 @@ impl WatchPageState {
         if !hide_unavailable_meta {
             ui.add(
                 egui::Label::new(
-                    RichText::new(&title)
+                    RichText::new(title)
                         .size(20.0)
                         .strong()
                         .color(palette.text_primary),
@@ -1404,16 +1502,17 @@ impl WatchPageState {
                 ui,
                 video_id,
                 playlist_id,
-                &channel_id,
-                &channel_name,
-                channel_avatar.as_deref(),
-                channel_subs.as_deref(),
+                title,
+                channel_id,
+                channel_name,
+                channel_avatar,
+                channel_subs,
                 channel_verified,
                 is_offline,
                 is_live,
                 watch,
+                stream,
                 ryd,
-                &current_video_item,
                 env,
             );
             ui.add_space(10.0);
@@ -1481,6 +1580,7 @@ impl WatchPageState {
         ui: &mut Ui,
         video_id: &str,
         playlist_id: Option<&str>,
+        title: &str,
         channel_id: &str,
         channel_name: &str,
         channel_avatar: Option<&str>,
@@ -1489,8 +1589,8 @@ impl WatchPageState {
         is_offline: bool,
         is_live: bool,
         watch: Option<&WatchInfo>,
+        stream: Option<&yt_core::StreamInfo>,
         ryd: Option<&yt_services::RydVotes>,
-        current_video_item: &VideoItem,
         env: &mut UiEnv<'_>,
     ) {
         let palette = env.palette;
@@ -1648,7 +1748,6 @@ impl WatchPageState {
             String::new()
         };
         let in_watch_later = env.auth.has_web && self.wl_remote_saved == Some(true);
-        let video_dl_job = find_video_download_job(video_id, env.downloads);
 
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
@@ -1733,7 +1832,8 @@ impl WatchPageState {
             }
 
             if !is_offline && !is_live {
-                let (dl_icon, dl_label, dl_active) = match &video_dl_job {
+                let video_dl_job = find_video_download_job(video_id, env.downloads);
+                let (dl_icon, dl_label, dl_active) = match video_dl_job {
                     Some(j) if j.status == DownloadStatus::Downloading => {
                         let pct = (j.progress * 100.0).clamp(0.0, 100.0);
                         (
@@ -1772,8 +1872,18 @@ impl WatchPageState {
             {
                 let cur_t = env.player.current_time();
                 self.synced_watch_for = None;
+                let current_video_item = build_current_video_item(
+                    video_id,
+                    title,
+                    channel_id,
+                    channel_name,
+                    channel_avatar,
+                    is_live,
+                    watch,
+                    stream,
+                );
                 env.queue
-                    .open_video(current_video_item.clone(), playlist_id.map(str::to_string));
+                    .open_video(current_video_item, playlist_id.map(str::to_string));
                 if cur_t > 0.5 {
                     env.queue.initial_seek = Some(cur_t);
                 }
@@ -1874,8 +1984,8 @@ impl WatchPageState {
         let palette = env.palette;
         let dur = env.player.duration(env.queue);
         let max_dur = (dur > 0.0).then_some(dur);
-        let long_desc =
-            watch.description.chars().count() > 180 || watch.description.lines().count() > 3;
+        let long_desc = watch.description.chars().nth(180).is_some()
+            || watch.description.lines().nth(3).is_some();
         let mut rich_actions: Vec<RichTextAction> = Vec::new();
 
         shared::card_frame(palette).show(ui, |ui| {
@@ -1912,14 +2022,23 @@ impl WatchPageState {
 
             if !watch.description.is_empty() {
                 ui.add_space(6.0);
-                let display_text = if self.show_desc || !long_desc {
-                    watch.description.clone()
-                } else {
-                    clamp_description_preview(&watch.description)
-                };
-                shared::render_rich_text(
+                let expanded = self.show_desc || !long_desc;
+                let desc_len = watch.description.len();
+                if self.cached_desc_key.0 != self.current_video_id
+                    || self.cached_desc_key.1 != expanded
+                    || self.cached_desc_key.2 != desc_len
+                {
+                    self.cached_desc_key = (self.current_video_id.clone(), expanded, desc_len);
+                    self.cached_desc_lines = if expanded {
+                        shared::parse_rich_lines(&watch.description)
+                    } else {
+                        let preview = clamp_description_preview(&watch.description);
+                        shared::parse_rich_lines(&preview)
+                    };
+                }
+                shared::render_rich_lines(
                     ui,
-                    &display_text,
+                    &self.cached_desc_lines,
                     max_dur,
                     true,
                     palette,
@@ -2043,12 +2162,8 @@ impl WatchPageState {
                     } else {
                         palette.text_secondary
                     };
-                    let clipped = truncate_single_line(ui, &ch.title, 13.0, max_title_w);
-                    let title_galley = ui.painter().layout_no_wrap(
-                        clipped,
-                        FontId::proportional(13.0),
-                        title_color,
-                    );
+                    let title_galley =
+                        layout_single_line(ui, &ch.title, 13.0, title_color, max_title_w);
                     ui.painter().galley(
                         pos2(text_left, rect.center().y - title_galley.size().y * 0.5),
                         title_galley,
@@ -2077,7 +2192,7 @@ impl WatchPageState {
         has_live_chat: bool,
         has_transcript: bool,
         captions: &[CaptionTrack],
-        active_media: Option<&crate::state::ActiveMedia>,
+        active_media: Option<&ActiveSnapshot>,
         cards: &mut CardsState,
         env: &mut UiEnv<'_>,
     ) {
@@ -2140,7 +2255,7 @@ impl WatchPageState {
         ui: &mut Ui,
         sidebar_w: f32,
         video_id: &str,
-        active_media: Option<&crate::state::ActiveMedia>,
+        active_media: Option<&ActiveSnapshot>,
         cards: &mut CardsState,
         env: &mut UiEnv<'_>,
     ) {
@@ -2166,7 +2281,7 @@ impl WatchPageState {
         ui.add_space(8.0);
 
         if let Some(pl) = active_media
-            .and_then(|a| a.watch.as_ref())
+            .and_then(|a| a.watch.as_deref())
             .and_then(|w| w.playlist.as_ref())
             .filter(|pl| !pl.items.is_empty())
         {
@@ -2174,8 +2289,7 @@ impl WatchPageState {
             ui.add_space(12.0);
         }
 
-        let items = self.related_items.clone();
-        for item in &items {
+        for item in &self.related_items {
             match item {
                 Item::Video(rv) if !is_filtered(rv, env.settings) => {
                     cards.video_row(ui, rv, env);
@@ -2189,17 +2303,18 @@ impl WatchPageState {
             }
         }
 
-        if let Some(err) = self.related_error.clone() {
+        let mut load_more_tok: Option<String> = None;
+        if let Some(err) = self.related_error.as_deref() {
             ui.add_space(6.0);
             let retry = self.related_cont.is_some().then(|| env.tr("Retry"));
-            if shared::error_banner(ui, &err, retry, palette)
-                && let Some(tok) = self.related_cont.clone()
+            if shared::error_banner(ui, err, retry, palette)
+                && let Some(tok) = &self.related_cont
             {
-                self.load_more_related(video_id, tok, env);
+                load_more_tok = Some(tok.clone());
             }
         }
 
-        if let Some(tok) = self.related_cont.clone() {
+        if let Some(tok) = &self.related_cont {
             ui.add_space(8.0);
             ui.vertical_centered(|ui| {
                 let lbl = if self.related_loading_more {
@@ -2214,9 +2329,13 @@ impl WatchPageState {
                     .inner
                     .clicked()
                 {
-                    self.load_more_related(video_id, tok, env);
+                    load_more_tok = Some(tok.clone());
                 }
             });
+        }
+
+        if let Some(tok) = load_more_tok {
+            self.load_more_related(video_id, tok, env);
         }
     }
 
@@ -2268,12 +2387,14 @@ impl WatchPageState {
             ui.horizontal(|ui| {
                 ui.vertical(|ui| {
                     let max_w = (ui.available_width() - 135.0).max(90.0);
-                    let clipped = truncate_single_line(ui, &pl.title, 13.5, max_w);
-                    ui.label(
-                        RichText::new(clipped)
-                            .size(13.5)
-                            .strong()
-                            .color(palette.text_primary),
+                    ui.add(
+                        egui::Label::new(single_line_layout_job(
+                            &pl.title,
+                            13.5,
+                            palette.text_primary,
+                            max_w,
+                        ))
+                        .selectable(false),
                     )
                     .on_hover_text(&pl.title);
                     ui.label(
@@ -2375,11 +2496,12 @@ impl WatchPageState {
 
                             let text_x = thumb_rect.right() + 8.0;
                             let text_w = (rect.right() - text_x - 6.0).max(50.0);
-                            let t_clipped = truncate_single_line(ui, &pv.title, 12.5, text_w);
-                            let t_galley = ui.painter().layout_no_wrap(
-                                t_clipped,
-                                FontId::proportional(12.5),
+                            let t_galley = layout_single_line(
+                                ui,
+                                &pv.title,
+                                12.5,
                                 palette.text_primary,
+                                text_w,
                             );
                             ui.painter().galley(
                                 pos2(text_x, rect.top() + 8.0),
@@ -2388,12 +2510,12 @@ impl WatchPageState {
                             );
 
                             if !pv.channel_name.is_empty() {
-                                let c_clipped =
-                                    truncate_single_line(ui, &pv.channel_name, 11.5, text_w);
-                                let c_galley = ui.painter().layout_no_wrap(
-                                    c_clipped,
-                                    FontId::proportional(11.5),
+                                let c_galley = layout_single_line(
+                                    ui,
+                                    &pv.channel_name,
+                                    11.5,
                                     palette.text_secondary,
+                                    text_w,
                                 );
                                 ui.painter().galley(
                                     pos2(text_x, rect.top() + 28.0),
@@ -2459,17 +2581,25 @@ impl WatchPageState {
             self.transcript_tlang.clear();
         }
 
-        let key = TranscriptKey {
-            video_id: video_id.to_string(),
-            track_idx: cur_idx,
-            tlang: self.transcript_tlang.clone(),
-            retry_tick: self.transcript_retry_tick,
-        };
-        if self.transcript_fetched_key.as_ref() != Some(&key) {
+        let fetched_matches = self.transcript_fetched_key.as_ref().is_some_and(|k| {
+            k.video_id == video_id
+                && k.track_idx == cur_idx
+                && k.tlang == self.transcript_tlang
+                && k.retry_tick == self.transcript_retry_tick
+        });
+        if !fetched_matches {
+            let key = TranscriptKey {
+                video_id: video_id.to_string(),
+                track_idx: cur_idx,
+                tlang: self.transcript_tlang.clone(),
+                retry_tick: self.transcript_retry_tick,
+            };
             self.transcript_fetched_key = Some(key.clone());
             self.transcript_loading = true;
             self.transcript_error = None;
             self.transcript_data = None;
+            self.transcript_filtered_indices.clear();
+            self.transcript_row_heights.clear();
             let svc = env.svc.clone();
             let track_clone = cur_track.clone();
             let tlang_clone = self.transcript_tlang.clone();
@@ -2487,39 +2617,18 @@ impl WatchPageState {
             });
         }
 
-        let limit_key = (
-            video_id.to_string(),
-            cur_idx,
-            self.transcript_tlang.clone(),
-            self.transcript_filter.clone(),
-        );
-        if self.transcript_limit_key != limit_key {
-            self.transcript_limit_key = limit_key;
-            self.transcript_visible_limit = TRANSCRIPT_PAGE_STEP;
-        }
-
-        let mut tlang_choices: Vec<(String, String)> = vec![
-            (String::new(), env.tr("Original").to_string()),
-            ("en".into(), "English".into()),
-            ("vi".into(), "Tiếng Việt".into()),
-            ("ja".into(), "日本語".into()),
-            ("ko".into(), "한국어".into()),
-            ("zh-Hans".into(), "中文 (简体)".into()),
-            ("zh-Hant".into(), "中文 (繁體)".into()),
-            ("es".into(), "Español".into()),
-            ("fr".into(), "Français".into()),
-            ("de".into(), "Deutsch".into()),
-            ("pt".into(), "Português".into()),
-            ("ru".into(), "Русский".into()),
-            ("th".into(), "ไทย".into()),
-            ("id".into(), "Indonesia".into()),
-        ];
-        if !env.settings.language.is_empty()
-            && !tlang_choices
-                .iter()
-                .any(|(code, _)| code == &env.settings.language)
+        if self.transcript_limit_key.0 != video_id
+            || self.transcript_limit_key.1 != cur_idx
+            || self.transcript_limit_key.2 != self.transcript_tlang
+            || self.transcript_limit_key.3 != self.transcript_filter
         {
-            tlang_choices.push((env.settings.language.clone(), env.settings.language.clone()));
+            self.transcript_limit_key = (
+                video_id.to_string(),
+                cur_idx,
+                self.transcript_tlang.clone(),
+                self.transcript_filter.clone(),
+            );
+            self.transcript_visible_limit = TRANSCRIPT_PAGE_STEP;
         }
 
         let mut seek_to: Option<f64> = None;
@@ -2542,22 +2651,48 @@ impl WatchPageState {
                     });
 
                 if cur_track.is_translatable {
-                    let selected_label = tlang_choices
-                        .iter()
-                        .find(|(code, _)| code == &self.transcript_tlang)
-                        .map(|(_, lbl)| lbl.as_str())
-                        .unwrap_or_else(|| env.tr("Original"));
+                    let custom_lang = (!env.settings.language.is_empty()
+                        && !TRANSCRIPT_TLANG_OPTIONS
+                            .iter()
+                            .any(|(code, _)| *code == env.settings.language))
+                    .then_some(env.settings.language.as_str());
+                    let selected_label = if self.transcript_tlang.is_empty() {
+                        env.tr("Original")
+                    } else {
+                        TRANSCRIPT_TLANG_OPTIONS
+                            .iter()
+                            .find(|(code, _)| *code == self.transcript_tlang)
+                            .map(|(_, lbl)| *lbl)
+                            .or_else(|| custom_lang.filter(|&c| c == self.transcript_tlang))
+                            .unwrap_or_else(|| env.tr("Original"))
+                    };
                     ComboBox::from_id_salt(("watch_tr_tlang", video_id))
                         .width(126.0)
                         .selected_text(selected_label)
                         .show_ui(ui, |ui| {
-                            for (code, lbl) in &tlang_choices {
+                            if ui
+                                .selectable_label(
+                                    self.transcript_tlang.is_empty(),
+                                    env.tr("Original"),
+                                )
+                                .clicked()
+                            {
+                                self.transcript_tlang.clear();
+                            }
+                            for &(code, lbl) in TRANSCRIPT_TLANG_OPTIONS {
                                 if ui
-                                    .selectable_label(*code == self.transcript_tlang, lbl)
+                                    .selectable_label(self.transcript_tlang == code, lbl)
                                     .clicked()
                                 {
-                                    self.transcript_tlang = code.clone();
+                                    self.transcript_tlang = code.to_string();
                                 }
+                            }
+                            if let Some(custom) = custom_lang
+                                && ui
+                                    .selectable_label(self.transcript_tlang == custom, custom)
+                                    .clicked()
+                            {
+                                self.transcript_tlang = custom.to_string();
                             }
                         });
                 }
@@ -2565,7 +2700,8 @@ impl WatchPageState {
                 ui.checkbox(&mut self.transcript_auto_scroll, env.tr("Auto-scroll"));
             });
 
-            if let Some(tr_data) = self.transcript_data.clone() {
+            if let Some(tr_data) = &self.transcript_data {
+                let mut export_status: Option<(bool, String)> = None;
                 ui.add_space(6.0);
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
@@ -2588,11 +2724,11 @@ impl WatchPageState {
                         {
                             Ok(path) => {
                                 let msg = format!("{} {}", env.tr("Saved"), path.display());
-                                self.action_status = Some((false, msg.clone()));
+                                export_status = Some((false, msg.clone()));
                                 env.toast(msg);
                             }
                             Err(err) => {
-                                self.action_status = Some((true, err.clone()));
+                                export_status = Some((true, err.clone()));
                                 env.toast_err(err);
                             }
                         }
@@ -2611,50 +2747,70 @@ impl WatchPageState {
                         {
                             Ok(path) => {
                                 let msg = format!("{} {}", env.tr("Saved"), path.display());
-                                self.action_status = Some((false, msg.clone()));
+                                export_status = Some((false, msg.clone()));
                                 env.toast(msg);
                             }
                             Err(err) => {
-                                self.action_status = Some((true, err.clone()));
+                                export_status = Some((true, err.clone()));
                                 env.toast_err(err);
                             }
                         }
                     }
                 });
+                if let Some(st) = export_status {
+                    self.action_status = Some(st);
+                }
             }
 
             ui.add_space(8.0);
-            let q_trimmed = self.transcript_filter.trim().to_lowercase();
-
-            let (total_cues, filtered): (usize, Vec<(usize, u64, String)>) =
+            let total_cues = self.transcript_data.as_ref().map_or(0, |t| t.cues.len());
+            let filter_key_matches = self.transcript_filtered_key.0 == video_id
+                && self.transcript_filtered_key.1 == cur_idx
+                && self.transcript_filtered_key.2 == self.transcript_tlang
+                && self.transcript_filtered_key.3 == self.transcript_filter
+                && self.transcript_filtered_key.4 == total_cues;
+            if !filter_key_matches {
+                self.transcript_filtered_key = (
+                    video_id.to_string(),
+                    cur_idx,
+                    self.transcript_tlang.clone(),
+                    self.transcript_filter.clone(),
+                    total_cues,
+                );
+                self.transcript_filtered_indices.clear();
                 if let Some(tr_data) = &self.transcript_data {
-                    let items = tr_data
-                        .cues
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, c)| {
-                            q_trimmed.is_empty() || c.text.to_lowercase().contains(&q_trimmed)
-                        })
-                        .map(|(i, c)| (i, c.start_ms, c.text.clone()))
-                        .collect();
-                    (tr_data.cues.len(), items)
-                } else {
-                    (0, Vec::new())
-                };
+                    let q_trimmed = self.transcript_filter.trim().to_lowercase();
+                    if q_trimmed.is_empty() {
+                        self.transcript_filtered_indices
+                            .extend(0..tr_data.cues.len());
+                    } else {
+                        self.transcript_filtered_indices.extend(
+                            tr_data
+                                .cues
+                                .iter()
+                                .enumerate()
+                                .filter(|(_, c)| c.text.to_lowercase().contains(&q_trimmed))
+                                .map(|(i, _)| i),
+                        );
+                    }
+                }
+            }
 
+            let has_filter = !self.transcript_filter.trim().is_empty();
+            let match_count = self.transcript_filtered_indices.len();
             ui.horizontal(|ui| {
-                let clear_reserve = if q_trimmed.is_empty() { 0.0 } else { 126.0 };
+                let clear_reserve = if has_filter { 126.0 } else { 0.0 };
                 let input_w = (ui.available_width() - clear_reserve).max(100.0);
                 ui.add(
                     TextEdit::singleline(&mut self.transcript_filter)
                         .hint_text(env.tr("Filter transcript..."))
                         .desired_width(input_w),
                 );
-                if !q_trimmed.is_empty() {
-                    let count_str = if filtered.len() == 1 {
+                if has_filter {
+                    let count_str = if match_count == 1 {
                         "1 match".to_string()
                     } else {
-                        format!("{} matches", filtered.len())
+                        format!("{match_count} matches")
                     };
                     ui.label(
                         RichText::new(count_str)
@@ -2674,8 +2830,8 @@ impl WatchPageState {
                 return;
             }
 
-            if let Some(err) = self.transcript_error.clone() {
-                if shared::error_banner(ui, &err, Some(env.tr("Retry")), palette) {
+            if let Some(err) = self.transcript_error.as_deref() {
+                if shared::error_banner(ui, err, Some(env.tr("Retry")), palette) {
                     self.transcript_error = None;
                     self.transcript_retry_tick = self.transcript_retry_tick.wrapping_add(1);
                 }
@@ -2695,7 +2851,7 @@ impl WatchPageState {
                 return;
             }
 
-            if filtered.is_empty() {
+            if self.transcript_filtered_indices.is_empty() {
                 ui.label(
                     RichText::new(env.tr("No matching results."))
                         .size(12.5)
@@ -2707,7 +2863,10 @@ impl WatchPageState {
             let now_ms = (env.player.current_time().max(0.0) * 1000.0) as u64;
             let active_cue = find_active_cue_idx(&tr_data.cues, now_ms);
             if let Some(active_i) = active_cue
-                && let Some(pos) = filtered.iter().position(|(i, _, _)| *i == active_i)
+                && let Some(pos) = self
+                    .transcript_filtered_indices
+                    .iter()
+                    .position(|&i| i == active_i)
                 && pos >= self.transcript_visible_limit
             {
                 self.transcript_visible_limit = (pos + 40).max(self.transcript_visible_limit);
@@ -2721,16 +2880,47 @@ impl WatchPageState {
                     None
                 };
 
-            let shown = self.transcript_visible_limit.min(filtered.len());
+            let tr_cues = &tr_data.cues;
+            let filtered = &self.transcript_filtered_indices;
+            let row_heights = &mut self.transcript_row_heights;
+            let heights_w = &mut self.transcript_row_heights_width;
+            let visible_limit = &mut self.transcript_visible_limit;
+            let shown = (*visible_limit).min(filtered.len());
 
             ScrollArea::vertical()
                 .id_salt(("watch_tr_cues", video_id))
                 .max_height(500.0)
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
-                    for (cue_i, start_ms, cue_text) in &filtered[..shown] {
-                        let is_active = active_cue == Some(*cue_i);
-                        let ts = format_duration(*start_ms / 1000);
+                    let row_avail_w = ui.available_width().max(1.0);
+                    if (row_avail_w - *heights_w).abs() > 2.0 {
+                        row_heights.clear();
+                        *heights_w = row_avail_w;
+                    }
+                    if row_heights.len() != tr_cues.len() {
+                        row_heights.resize(tr_cues.len(), 0.0);
+                    }
+                    let clip_y = ui.clip_rect().y_range();
+                    let vis_min = clip_y.min - 80.0;
+                    let vis_max = clip_y.max + 80.0;
+
+                    for &cue_i in &filtered[..shown] {
+                        let cached_h = row_heights[cue_i];
+                        let cursor_y = ui.cursor().top();
+                        if cached_h > 0.0 && (cursor_y + cached_h < vis_min || cursor_y > vis_max) {
+                            let (_, resp) = ui.allocate_exact_size(
+                                vec2(row_avail_w, cached_h),
+                                Sense::hover(),
+                            );
+                            if should_scroll_cue == Some(cue_i) {
+                                resp.scroll_to_me(Some(Align::Center));
+                            }
+                            continue;
+                        }
+
+                        let cue = &tr_cues[cue_i];
+                        let is_active = active_cue == Some(cue_i);
+                        let ts = format_duration(cue.start_ms / 1000);
 
                         let fill = if is_active {
                             palette.accent_blue.gamma_multiply(0.18)
@@ -2743,13 +2933,13 @@ impl WatchPageState {
                             Stroke::NONE
                         };
 
-                        let resp = egui::Frame::new()
+                        let frame_resp = egui::Frame::new()
                             .fill(fill)
                             .stroke(stroke)
                             .corner_radius(CornerRadius::same(6))
                             .inner_margin(Margin::symmetric(8, 5))
                             .show(ui, |ui| {
-                                ui.set_width((ui.available_width() - 4.0).max(80.0));
+                                ui.set_width((row_avail_w - 4.0).max(80.0));
                                 ui.horizontal_top(|ui| {
                                     ui.label(
                                         RichText::new(&ts)
@@ -2758,26 +2948,30 @@ impl WatchPageState {
                                             .color(palette.accent_blue),
                                     );
                                     ui.add(
-                                        egui::Label::new(RichText::new(cue_text).size(12.5).color(
-                                            if is_active {
-                                                palette.text_primary
-                                            } else {
-                                                palette.text_secondary
-                                            },
-                                        ))
+                                        egui::Label::new(
+                                            RichText::new(&cue.text).size(12.5).color(
+                                                if is_active {
+                                                    palette.text_primary
+                                                } else {
+                                                    palette.text_secondary
+                                                },
+                                            ),
+                                        )
                                         .wrap(),
                                     );
                                 });
                             })
-                            .response
+                            .response;
+                        row_heights[cue_i] = frame_resp.rect.height().max(1.0);
+                        let resp = frame_resp
                             .interact(Sense::click())
                             .on_hover_cursor(CursorIcon::PointingHand);
 
-                        if should_scroll_cue == Some(*cue_i) {
+                        if should_scroll_cue == Some(cue_i) {
                             resp.scroll_to_me(Some(Align::Center));
                         }
                         if resp.clicked() {
-                            seek_to = Some(*start_ms as f64 / 1000.0);
+                            seek_to = Some(cue.start_ms as f64 / 1000.0);
                         }
                     }
 
@@ -2785,12 +2979,11 @@ impl WatchPageState {
                         ui.add_space(8.0);
                         ui.horizontal(|ui| {
                             if compact_pill_btn(ui, env.tr("Show more"), palette).clicked() {
-                                self.transcript_visible_limit = self
-                                    .transcript_visible_limit
-                                    .saturating_add(TRANSCRIPT_PAGE_STEP);
+                                *visible_limit =
+                                    visible_limit.saturating_add(TRANSCRIPT_PAGE_STEP);
                             }
                             if compact_pill_btn(ui, env.tr("Show all"), palette).clicked() {
-                                self.transcript_visible_limit = filtered.len();
+                                *visible_limit = filtered.len();
                             }
                         });
                     }
@@ -2817,28 +3010,35 @@ impl WatchPageState {
             self.stop_chat();
             return;
         };
-        let Some((top_tok, all_tok)) = w.live_chat.clone() else {
+        let Some((top_tok, all_tok)) = w.live_chat.as_ref() else {
             self.stop_chat();
             return;
         };
         let is_replay = w.live_chat_is_replay;
 
-        let key = ChatSessionKey {
+        let key_matches = self.chat_active_key.as_ref().is_some_and(|k| {
+            k.video_id == video_id
+                && k.mode_all == self.chat_mode_all
+                && k.is_replay == is_replay
+                && k.retry_tick == self.chat_retry_tick
+                && k.auth_ver == env.auth.version
+        });
+        if key_matches {
+            return;
+        }
+
+        self.chat_active_key = Some(ChatSessionKey {
             video_id: video_id.to_string(),
             mode_all: self.chat_mode_all,
             is_replay,
             retry_tick: self.chat_retry_tick,
             auth_ver: env.auth.version,
-        };
-        if self.chat_active_key.as_ref() == Some(&key) {
-            return;
-        }
-
-        self.chat_active_key = Some(key);
+        });
         let epoch = self.chat_epoch.fetch_add(1, Ordering::SeqCst) + 1;
         self.chat_cancel.notify_waiters();
 
         self.chat_messages.clear();
+        self.chat_row_heights.clear();
         self.chat_seen_ids.clear();
         self.chat_error = None;
         self.chat_send_error = None;
@@ -2848,7 +3048,11 @@ impl WatchPageState {
         self.chat_force_scroll_bottom = true;
         self.chat_last_scroll_y = 0.0;
 
-        let initial_tok = if self.chat_mode_all { all_tok } else { top_tok };
+        let initial_tok = if self.chat_mode_all {
+            all_tok.clone()
+        } else {
+            top_tok.clone()
+        };
         let svc = env.svc.clone();
         let cancel = Arc::clone(&self.chat_cancel);
         let epoch_arc = Arc::clone(&self.chat_epoch);
@@ -3050,12 +3254,12 @@ impl WatchPageState {
         &mut self,
         ui: &mut Ui,
         video_id: &str,
-        active_media: Option<&crate::state::ActiveMedia>,
+        active_media: Option<&ActiveSnapshot>,
         env: &mut UiEnv<'_>,
     ) {
         let palette = env.palette;
         let is_replay = active_media
-            .and_then(|a| a.watch.as_ref())
+            .and_then(|a| a.watch.as_deref())
             .is_some_and(|w| w.live_chat_is_replay);
         let channel_id = resolve_channel_id(active_media);
 
@@ -3117,8 +3321,27 @@ impl WatchPageState {
                         return;
                     }
 
-                    for m in &self.chat_messages {
-                        render_chat_message(ui, m, env);
+                    let avail_w = ui.available_width().max(1.0);
+                    if (avail_w - self.chat_heights_width).abs() > 2.0 {
+                        self.chat_row_heights.clear();
+                        self.chat_heights_width = avail_w;
+                    }
+                    if self.chat_row_heights.len() != self.chat_messages.len() {
+                        self.chat_row_heights.resize(self.chat_messages.len(), 0.0);
+                    }
+                    let clip_y = ui.clip_rect().y_range();
+                    let vis_min = clip_y.min - 80.0;
+                    let vis_max = clip_y.max + 80.0;
+
+                    for (idx, m) in self.chat_messages.iter().enumerate() {
+                        let cached_h = self.chat_row_heights[idx];
+                        let cursor_y = ui.cursor().top();
+                        if cached_h > 0.0 && (cursor_y + cached_h < vis_min || cursor_y > vis_max) {
+                            ui.allocate_exact_size(vec2(avail_w, cached_h), Sense::hover());
+                        } else {
+                            let frame_resp = render_chat_message(ui, m, env);
+                            self.chat_row_heights[idx] = frame_resp.rect.height().max(1.0);
+                        }
                         ui.add_space(4.0);
                     }
                 });
@@ -3246,7 +3469,7 @@ impl WatchPageState {
                             self.chat_send_error = None;
                             let svc = env.svc.clone();
                             let vid = video_id.to_string();
-                            let cid = (!channel_id.is_empty()).then_some(channel_id);
+                            let cid = (!channel_id.is_empty()).then(|| channel_id.to_string());
                             let srv_params = self.chat_send_params.clone();
                             svc.rt.clone().spawn(async move {
                                 let res = svc
@@ -3291,7 +3514,7 @@ impl WatchPageState {
         &mut self,
         ctx: &egui::Context,
         video_id: &str,
-        active_media: Option<&crate::state::ActiveMedia>,
+        active_media: Option<&ActiveSnapshot>,
         env: &mut UiEnv<'_>,
     ) {
         let Some(kind) = self.active_popover else {
@@ -3375,10 +3598,10 @@ impl WatchPageState {
         &mut self,
         ui: &mut Ui,
         video_id: &str,
-        active_media: Option<&crate::state::ActiveMedia>,
+        active_media: Option<&ActiveSnapshot>,
         env: &mut UiEnv<'_>,
     ) -> bool {
-        let Some(watch) = active_media.and_then(|a| a.watch.as_ref()) else {
+        let Some(watch) = active_media.and_then(|a| a.watch.as_deref()) else {
             return true;
         };
         let palette = env.palette;
@@ -3491,30 +3714,20 @@ impl WatchPageState {
         &mut self,
         ui: &mut Ui,
         video_id: &str,
-        active_media: Option<&crate::state::ActiveMedia>,
+        active_media: Option<&ActiveSnapshot>,
         env: &mut UiEnv<'_>,
     ) -> bool {
         let palette = env.palette;
-        let watch = active_media.and_then(|a| a.watch.as_ref());
-        let stream = active_media.and_then(|a| a.stream.as_ref());
+        let watch = active_media.and_then(|a| a.watch.as_deref());
+        let stream = active_media.and_then(|a| a.stream.as_deref());
         let title = resolve_title(video_id, active_media);
         let channel_id = resolve_channel_id(active_media);
         let channel_name = resolve_channel_name(active_media);
         let channel_avatar = resolve_channel_avatar(active_media);
         let is_live = watch.is_some_and(|w| w.is_live) || stream.is_some_and(|s| s.is_live);
-        let current_video_item = build_current_video_item(
-            video_id,
-            &title,
-            &channel_id,
-            &channel_name,
-            &channel_avatar,
-            is_live,
-            watch,
-            stream,
-        );
 
         let video_dl_job = find_video_download_job(video_id, env.downloads);
-        let job_is_active = video_dl_job.as_ref().is_some_and(|j| {
+        let job_is_active = video_dl_job.is_some_and(|j| {
             matches!(
                 j.status,
                 DownloadStatus::Queued
@@ -3523,9 +3736,7 @@ impl WatchPageState {
                     | DownloadStatus::Finalizing
             )
         });
-        let dl_is_done = video_dl_job
-            .as_ref()
-            .is_some_and(|j| j.status == DownloadStatus::Completed);
+        let dl_is_done = video_dl_job.is_some_and(|j| j.status == DownloadStatus::Completed);
 
         if let Some(job) = video_dl_job {
             if job.status == DownloadStatus::Completed {
@@ -3710,8 +3921,18 @@ impl WatchPageState {
                     let audio_lang = (!env.settings.original_audio
                         && !env.settings.language.is_empty())
                     .then(|| env.settings.language.clone());
+                    let current_video_item = build_current_video_item(
+                        video_id,
+                        title,
+                        channel_id,
+                        channel_name,
+                        channel_avatar,
+                        is_live,
+                        watch,
+                        stream,
+                    );
                     let queued = env.svc.downloads.enqueue(DownloadRequest {
-                        video: current_video_item.clone(),
+                        video: current_video_item,
                         audio_only,
                         max_height,
                         audio_lang,
@@ -3918,7 +4139,7 @@ impl WatchPageState {
     }
 }
 
-fn render_chat_message(ui: &mut Ui, m: &ChatMessage, env: &UiEnv<'_>) {
+fn render_chat_message(ui: &mut Ui, m: &ChatMessage, env: &UiEnv<'_>) -> egui::Response {
     let palette = env.palette;
     let is_paid = m.paid.is_some();
 
@@ -4024,7 +4245,8 @@ fn render_chat_message(ui: &mut Ui, m: &ChatMessage, env: &UiEnv<'_>) {
                     }
                 }
             });
-        });
+        })
+        .response
 }
 
 fn popover_row(
@@ -4054,10 +4276,7 @@ fn popover_row(
             palette.text_muted
         };
         let max_text_w = (w - if trailing.is_some() { 36.0 } else { 18.0 }).max(40.0);
-        let clipped = truncate_single_line(ui, label, 12.5, max_text_w);
-        let galley = ui
-            .painter()
-            .layout_no_wrap(clipped, FontId::proportional(12.5), fg);
+        let galley = layout_single_line(ui, label, 12.5, fg, max_text_w);
         ui.painter().galley(
             pos2(rect.left() + 8.0, rect.center().y - galley.size().y * 0.5),
             galley,
@@ -4106,29 +4325,38 @@ fn paint_thumb(ui: &Ui, rect: Rect, url: Option<&str>, radius: u8, env: &UiEnv<'
         .rect_filled(rect, CornerRadius::same(radius), palette.bg_card);
 }
 
-fn truncate_single_line(ui: &Ui, text: &str, size: f32, max_w: f32) -> String {
-    let font = FontId::proportional(size);
-    let full = ui
-        .painter()
-        .layout_no_wrap(text.to_string(), font.clone(), Color32::WHITE);
-    if full.size().x <= max_w {
-        return text.to_string();
-    }
-    let mut out = String::new();
-    for ch in text.chars() {
-        let mut candidate = out.clone();
-        candidate.push(ch);
-        candidate.push('…');
-        let g = ui
-            .painter()
-            .layout_no_wrap(candidate, font.clone(), Color32::WHITE);
-        if g.size().x > max_w {
-            break;
-        }
-        out.push(ch);
-    }
-    out.push('…');
-    out
+fn single_line_layout_job(
+    text: &str,
+    size: f32,
+    color: Color32,
+    max_w: f32,
+) -> egui::text::LayoutJob {
+    let mut job = egui::text::LayoutJob::single_section(
+        text.to_string(),
+        egui::TextFormat {
+            font_id: FontId::proportional(size),
+            color,
+            ..Default::default()
+        },
+    );
+    job.wrap = egui::text::TextWrapping {
+        max_width: max_w.max(1.0),
+        max_rows: 1,
+        break_anywhere: true,
+        overflow_character: Some('…'),
+    };
+    job
+}
+
+fn layout_single_line(
+    ui: &Ui,
+    text: &str,
+    size: f32,
+    color: Color32,
+    max_w: f32,
+) -> Arc<egui::Galley> {
+    ui.painter()
+        .layout_job(single_line_layout_job(text, size, color, max_w))
 }
 
 fn clamp_description_preview(desc: &str) -> String {
@@ -4181,64 +4409,64 @@ fn format_likes_display(
     }
 }
 
-fn resolve_title(video_id: &str, active_media: Option<&crate::state::ActiveMedia>) -> String {
+fn resolve_title<'a>(video_id: &'a str, active_media: Option<&'a ActiveSnapshot>) -> &'a str {
     active_media
-        .and_then(|a| a.watch.as_ref())
-        .map(|w| w.title.clone())
+        .and_then(|a| a.watch.as_deref())
+        .map(|w| w.title.as_str())
         .filter(|t| !t.is_empty())
         .or_else(|| {
             active_media
-                .and_then(|a| a.stream.as_ref())
-                .map(|s| s.title.clone())
+                .and_then(|a| a.stream.as_deref())
+                .map(|s| s.title.as_str())
                 .filter(|t| !t.is_empty())
         })
         .or_else(|| {
             active_media
-                .map(|a| a.video.title.clone())
+                .map(|a| a.fallback_title.as_str())
                 .filter(|t| !t.is_empty())
         })
-        .unwrap_or_else(|| video_id.to_string())
+        .unwrap_or(video_id)
 }
 
-fn resolve_channel_id(active_media: Option<&crate::state::ActiveMedia>) -> String {
+fn resolve_channel_id(active_media: Option<&ActiveSnapshot>) -> &str {
     active_media
-        .and_then(|a| a.watch.as_ref())
-        .map(|w| w.channel.id.clone())
+        .and_then(|a| a.watch.as_deref())
+        .map(|w| w.channel.id.as_str())
         .filter(|id| !id.is_empty())
         .or_else(|| {
             active_media
-                .and_then(|a| a.stream.as_ref())
-                .map(|s| s.channel_id.clone())
+                .and_then(|a| a.stream.as_deref())
+                .map(|s| s.channel_id.as_str())
                 .filter(|id| !id.is_empty())
         })
-        .or_else(|| active_media.and_then(|a| a.video.channel_id.clone()))
-        .unwrap_or_default()
+        .or_else(|| active_media.and_then(|a| a.fallback_channel_id.as_deref()))
+        .unwrap_or("")
 }
 
-fn resolve_channel_name(active_media: Option<&crate::state::ActiveMedia>) -> String {
+fn resolve_channel_name(active_media: Option<&ActiveSnapshot>) -> &str {
     active_media
-        .and_then(|a| a.watch.as_ref())
-        .map(|w| w.channel.name.clone())
+        .and_then(|a| a.watch.as_deref())
+        .map(|w| w.channel.name.as_str())
         .filter(|n| !n.is_empty())
         .or_else(|| {
             active_media
-                .and_then(|a| a.stream.as_ref())
-                .map(|s| s.author.clone())
+                .and_then(|a| a.stream.as_deref())
+                .map(|s| s.author.as_str())
                 .filter(|n| !n.is_empty())
         })
         .or_else(|| {
             active_media
-                .map(|a| a.video.channel_name.clone())
+                .map(|a| a.fallback_channel_name.as_str())
                 .filter(|n| !n.is_empty())
         })
-        .unwrap_or_default()
+        .unwrap_or("")
 }
 
-fn resolve_channel_avatar(active_media: Option<&crate::state::ActiveMedia>) -> Option<String> {
+fn resolve_channel_avatar(active_media: Option<&ActiveSnapshot>) -> Option<&str> {
     active_media
-        .and_then(|a| a.watch.as_ref())
-        .and_then(|w| w.channel.avatar.clone())
-        .or_else(|| active_media.and_then(|a| a.video.channel_avatar.clone()))
+        .and_then(|a| a.watch.as_deref())
+        .and_then(|w| w.channel.avatar.as_deref())
+        .or_else(|| active_media.and_then(|a| a.fallback_channel_avatar.as_deref()))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4247,7 +4475,7 @@ fn build_current_video_item(
     title: &str,
     channel_id: &str,
     channel_name: &str,
-    channel_avatar: &Option<String>,
+    channel_avatar: Option<&str>,
     is_live: bool,
     watch: Option<&WatchInfo>,
     stream: Option<&yt_core::StreamInfo>,
@@ -4257,7 +4485,7 @@ fn build_current_video_item(
         title: title.to_string(),
         channel_name: channel_name.to_string(),
         channel_id: (!channel_id.is_empty()).then(|| channel_id.to_string()),
-        channel_avatar: channel_avatar.clone(),
+        channel_avatar: channel_avatar.map(str::to_string),
         thumbnail: default_thumb(video_id),
         duration_secs: stream.map(|s| s.length_secs),
         duration_text: stream
@@ -4270,10 +4498,10 @@ fn build_current_video_item(
     }
 }
 
-fn find_video_download_job(
+fn find_video_download_job<'a>(
     video_id: &str,
-    downloads: &[DownloadJobSnapshot],
-) -> Option<DownloadJobSnapshot> {
+    downloads: &'a [DownloadJobSnapshot],
+) -> Option<&'a DownloadJobSnapshot> {
     downloads
         .iter()
         .filter(|j| j.video.id == video_id)
@@ -4298,7 +4526,6 @@ fn find_video_download_job(
                         && j.path.as_ref().is_some_and(|p| !p.is_empty())
                 })
         })
-        .cloned()
 }
 
 fn collect_offline_entries(
@@ -4331,7 +4558,7 @@ fn find_offline_fallback(
     video_id: &str,
     downloads: &[DownloadJobSnapshot],
     offline_map: &std::collections::HashMap<String, OfflineEntryMeta>,
-    current_video_item: &VideoItem,
+    build_current: impl FnOnce() -> VideoItem,
 ) -> Option<OfflinePlayable> {
     downloads
         .iter()
@@ -4362,7 +4589,7 @@ fn find_offline_fallback(
                 .get(video_id)
                 .filter(|(p, _, _)| p.exists())
                 .cloned()
-                .map(|(p, is_hls, sub)| (current_video_item.clone(), p, is_hls, sub))
+                .map(|(p, is_hls, sub)| (build_current(), p, is_hls, sub))
         })
 }
 

@@ -655,184 +655,202 @@ impl CardsState {
 
     pub fn video_row(&mut self, ui: &mut egui::Ui, video: &VideoItem, env: &mut UiEnv<'_>) {
         self.sync_auth_version(env.auth.version);
+        let avail_w = ui.available_width().max(260.0);
+        let thumb_w = 152.0_f32.min(avail_w * 0.42);
+        let thumb_h = (thumb_w * 9.0 / 16.0).round();
+        let inner_h = thumb_h.max(78.0);
+        let row_h = inner_h + 10.0;
+
+        let est_rect = Rect::from_min_size(ui.cursor().min, vec2(avail_w, row_h));
+        if !ui.is_rect_visible(est_rect.expand(48.0)) {
+            ui.allocate_exact_size(vec2(avail_w.max(1.0), row_h), Sense::hover());
+            return;
+        }
+
         let palette = env.palette;
         let branding = self.resolve_dearrow(&video.id, env);
-        let display_title = if env.settings.dearrow_titles {
+        let display_title: &str = if env.settings.dearrow_titles {
             branding
                 .as_ref()
                 .and_then(|b| b.title.as_deref())
                 .filter(|t| !t.trim().is_empty())
                 .unwrap_or(&video.title)
-                .to_string()
         } else {
-            video.title.clone()
+            &video.title
         };
-        let display_thumb = if env.settings.dearrow_thumbnails {
+        let dearrow_thumb_owned = if env.settings.dearrow_thumbnails {
             branding
                 .as_ref()
                 .and_then(|b| b.thumbnail_time)
                 .map(|t| dearrow_thumbnail_url(&video.id, t))
-                .unwrap_or_else(|| video.thumbnail.clone())
         } else {
-            video.thumbnail.clone()
+            None
         };
+        let display_thumb: &str = dearrow_thumb_owned.as_deref().unwrap_or(&video.thumbnail);
 
-        let avail_w = ui.available_width().max(260.0);
-        let thumb_w = 152.0_f32.min(avail_w * 0.42);
-        let thumb_h = (thumb_w * 9.0 / 16.0).round();
         let menu_col_w = 30.0;
         let text_w = (avail_w - thumb_w - menu_col_w - 28.0).max(90.0);
 
         let mut open_requested = false;
         let mut channel_requested: Option<String> = None;
 
-        let frame_resp = egui::Frame::new()
-            .fill(Color32::TRANSPARENT)
-            .corner_radius(CornerRadius::same(10))
-            .inner_margin(Margin::symmetric(6, 5))
-            .show(ui, |ui| {
-                ui.set_width((avail_w - 12.0).max(220.0));
-                ui.horizontal_top(|ui| {
-                    ui.spacing_mut().item_spacing.x = 10.0;
+        let (_, row_rect) = ui.allocate_space(vec2(avail_w, row_h));
+        ui.scope_builder(egui::UiBuilder::new().max_rect(row_rect), |ui| {
+            ui.set_clip_rect(ui.clip_rect().intersect(row_rect));
+            egui::Frame::new()
+                .fill(Color32::TRANSPARENT)
+                .corner_radius(CornerRadius::same(10))
+                .inner_margin(Margin::symmetric(6, 5))
+                .show(ui, |ui| {
+                    let inner_w = (avail_w - 12.0).max(220.0);
+                    ui.set_min_size(vec2(inner_w, inner_h));
+                    ui.set_width(inner_w);
+                    ui.horizontal_top(|ui| {
+                        ui.spacing_mut().item_spacing.x = 10.0;
 
-                    let (thumb_rect, thumb_resp) =
-                        ui.allocate_exact_size(vec2(thumb_w, thumb_h), Sense::click());
-                    if ui.is_rect_visible(thumb_rect) {
-                        let px_w = (thumb_w * ui.ctx().pixels_per_point()).ceil() as u32;
-                        let tex = env.images.get_or_load(ui.ctx(), &display_thumb, px_w);
-                        paint_rounded_thumb(
-                            ui,
-                            thumb_rect,
-                            tex,
-                            CornerRadius::same(8),
-                            env.tr("No thumbnail"),
-                            palette,
-                        );
-                        let has_progress = video.watched_percent.is_some_and(|p| p >= 2);
-                        let badge_anchor = thumb_rect.right_bottom()
-                            - vec2(5.0, if has_progress { 8.0 } else { 5.0 });
-                        paint_video_badge(ui.painter(), badge_anchor, video, env, palette);
-                        if let Some(pct) = video.watched_percent.filter(|&p| p >= 2) {
-                            paint_progress_bar(ui.painter(), thumb_rect, pct, palette);
-                        }
-                    }
-                    let thumb_resp = thumb_resp.on_hover_cursor(CursorIcon::PointingHand);
-                    if thumb_resp.clicked() {
-                        open_requested = true;
-                    }
-                    if thumb_resp.secondary_clicked()
-                        && let Some(pos) = ui.ctx().pointer_interact_pos()
-                    {
-                        self.open_context_menu(video, pos);
-                    }
-
-                    ui.allocate_ui_with_layout(
-                        vec2(text_w, thumb_h),
-                        Layout::top_down(Align::LEFT),
-                        |ui| {
-                            ui.set_width(text_w);
-                            ui.spacing_mut().item_spacing.y = 4.0;
-
-                            let title_resp = clamped_text_label(
+                        let (thumb_rect, thumb_resp) =
+                            ui.allocate_exact_size(vec2(thumb_w, thumb_h), Sense::click());
+                        if ui.is_rect_visible(thumb_rect) {
+                            let px_w = (thumb_w * ui.ctx().pixels_per_point()).ceil() as u32;
+                            let tex = env.images.get_or_load(ui.ctx(), display_thumb, px_w);
+                            paint_rounded_thumb(
                                 ui,
-                                &display_title,
-                                13.0,
-                                palette.text_primary,
-                                text_w,
-                                2,
-                                Sense::click(),
-                            )
-                            .on_hover_cursor(CursorIcon::PointingHand);
-                            if title_resp.clicked() {
-                                open_requested = true;
-                            }
-                            if title_resp.secondary_clicked()
-                                && let Some(pos) = ui.ctx().pointer_interact_pos()
-                            {
-                                self.open_context_menu(video, pos);
-                            }
-
-                            if !video.channel_name.trim().is_empty() {
-                                ui.horizontal(|ui| {
-                                    ui.spacing_mut().item_spacing.x = 4.0;
-                                    let max_ch_w = if video.is_verified {
-                                        text_w - 18.0
-                                    } else {
-                                        text_w
-                                    };
-                                    let ch_resp = clamped_text_label(
-                                        ui,
-                                        &video.channel_name,
-                                        12.0,
-                                        palette.text_secondary,
-                                        max_ch_w.max(40.0),
-                                        1,
-                                        if video.channel_id.is_some() {
-                                            Sense::click()
-                                        } else {
-                                            Sense::hover()
-                                        },
-                                    );
-                                    if video.channel_id.is_some() {
-                                        let ch_resp =
-                                            ch_resp.on_hover_cursor(CursorIcon::PointingHand);
-                                        if ch_resp.clicked() {
-                                            channel_requested = video.channel_id.clone();
-                                        }
-                                    }
-                                    if video.is_verified {
-                                        let (v_rect, v_resp) = ui
-                                            .allocate_exact_size(Vec2::splat(12.0), Sense::hover());
-                                        draw_icon(
-                                            ui.painter(),
-                                            v_rect,
-                                            Icon::Verified,
-                                            palette.text_muted,
-                                        );
-                                        v_resp.on_hover_text(env.tr("Verified"));
-                                    }
-                                });
-                            }
-
-                            let meta = join_meta(
-                                video.views_text.as_deref(),
-                                video.published_text.as_deref(),
+                                thumb_rect,
+                                tex,
+                                CornerRadius::same(8),
+                                env.tr("No thumbnail"),
+                                palette,
                             );
-                            if !meta.is_empty() {
-                                clamped_text_label(
-                                    ui,
-                                    &meta,
-                                    11.5,
-                                    palette.text_muted,
-                                    text_w,
-                                    1,
-                                    Sense::hover(),
-                                );
+                            let has_progress = video.watched_percent.is_some_and(|p| p >= 2);
+                            let badge_anchor = thumb_rect.right_bottom()
+                                - vec2(5.0, if has_progress { 8.0 } else { 5.0 });
+                            paint_video_badge(ui.painter(), badge_anchor, video, env, palette);
+                            if let Some(pct) = video.watched_percent.filter(|&p| p >= 2) {
+                                paint_progress_bar(ui.painter(), thumb_rect, pct, palette);
                             }
-                        },
-                    );
-
-                    let menu_btn = icon_button(
-                        ui,
-                        Icon::MoreVert,
-                        16.0,
-                        palette.text_secondary,
-                        env.tr("More actions"),
-                    );
-                    if menu_btn.clicked() {
-                        if self.menu_video_id.as_deref() == Some(video.id.as_str()) {
-                            self.dismiss_menus();
-                        } else {
-                            self.open_context_menu(video, menu_btn.rect.right_bottom());
                         }
-                    }
-                });
-            })
-            .response;
+                        let thumb_resp = thumb_resp.on_hover_cursor(CursorIcon::PointingHand);
+                        if thumb_resp.clicked() {
+                            open_requested = true;
+                        }
+                        if thumb_resp.secondary_clicked()
+                            && let Some(pos) = ui.ctx().pointer_interact_pos()
+                        {
+                            self.open_context_menu(video, pos);
+                        }
 
-        if ui.rect_contains_pointer(frame_resp.rect) {
+                        ui.allocate_ui_with_layout(
+                            vec2(text_w, inner_h),
+                            Layout::top_down(Align::LEFT),
+                            |ui| {
+                                ui.set_width(text_w);
+                                ui.spacing_mut().item_spacing.y = 4.0;
+
+                                let title_resp = clamped_text_label(
+                                    ui,
+                                    display_title,
+                                    13.0,
+                                    palette.text_primary,
+                                    text_w,
+                                    2,
+                                    Sense::click(),
+                                )
+                                .on_hover_cursor(CursorIcon::PointingHand);
+                                if title_resp.clicked() {
+                                    open_requested = true;
+                                }
+                                if title_resp.secondary_clicked()
+                                    && let Some(pos) = ui.ctx().pointer_interact_pos()
+                                {
+                                    self.open_context_menu(video, pos);
+                                }
+
+                                if !video.channel_name.trim().is_empty() {
+                                    ui.scope(|ui| {
+                                        ui.spacing_mut().interact_size.y = 16.0;
+                                        ui.horizontal(|ui| {
+                                            ui.spacing_mut().item_spacing.x = 4.0;
+                                            let max_ch_w = if video.is_verified {
+                                                text_w - 18.0
+                                            } else {
+                                                text_w
+                                            };
+                                            let ch_resp = clamped_text_label(
+                                                ui,
+                                                &video.channel_name,
+                                                12.0,
+                                                palette.text_secondary,
+                                                max_ch_w.max(40.0),
+                                                1,
+                                                if video.channel_id.is_some() {
+                                                    Sense::click()
+                                                } else {
+                                                    Sense::hover()
+                                                },
+                                            );
+                                            if video.channel_id.is_some() {
+                                                let ch_resp = ch_resp
+                                                    .on_hover_cursor(CursorIcon::PointingHand);
+                                                if ch_resp.clicked() {
+                                                    channel_requested = video.channel_id.clone();
+                                                }
+                                            }
+                                            if video.is_verified {
+                                                let (v_rect, v_resp) = ui.allocate_exact_size(
+                                                    Vec2::splat(12.0),
+                                                    Sense::hover(),
+                                                );
+                                                draw_icon(
+                                                    ui.painter(),
+                                                    v_rect,
+                                                    Icon::Verified,
+                                                    palette.text_muted,
+                                                );
+                                                v_resp.on_hover_text(env.tr("Verified"));
+                                            }
+                                        });
+                                    });
+                                }
+
+                                let meta = join_meta(
+                                    video.views_text.as_deref(),
+                                    video.published_text.as_deref(),
+                                );
+                                if !meta.is_empty() {
+                                    clamped_text_label(
+                                        ui,
+                                        &meta,
+                                        11.5,
+                                        palette.text_muted,
+                                        text_w,
+                                        1,
+                                        Sense::hover(),
+                                    );
+                                }
+                            },
+                        );
+
+                        let menu_btn = icon_button(
+                            ui,
+                            Icon::MoreVert,
+                            16.0,
+                            palette.text_secondary,
+                            env.tr("More actions"),
+                        );
+                        if menu_btn.clicked() {
+                            if self.menu_video_id.as_deref() == Some(video.id.as_str()) {
+                                self.dismiss_menus();
+                            } else {
+                                self.open_context_menu(video, menu_btn.rect.right_bottom());
+                            }
+                        }
+                    });
+                });
+        });
+
+        if ui.rect_contains_pointer(row_rect) {
             ui.painter().rect_stroke(
-                frame_resp.rect,
+                row_rect,
                 CornerRadius::same(10),
                 Stroke::new(1.0, palette.border),
                 StrokeKind::Inside,

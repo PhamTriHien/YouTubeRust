@@ -376,8 +376,9 @@ impl NavState {
         }
     }
 
-    pub fn current(&self) -> Route {
-        self.history.get(self.index).cloned().unwrap_or(Route::Home)
+    pub fn current(&self) -> &Route {
+        static HOME: Route = Route::Home;
+        self.history.get(self.index).unwrap_or(&HOME)
     }
 
     pub fn current_nav_id(&self) -> u64 {
@@ -393,7 +394,7 @@ impl NavState {
     }
 
     pub fn navigate(&mut self, route: Route) {
-        if self.current() == route {
+        if *self.current() == route {
             if matches!(route, Route::Watch { start_secs: Some(_), .. }) {
                 let id = self.next_nav_id;
                 self.next_nav_id = self.next_nav_id.saturating_add(1).max(1);
@@ -642,9 +643,9 @@ pub struct UpdateState {
 #[derive(Clone, Debug, PartialEq)]
 pub struct ActiveMedia {
     pub video: VideoItem,
-    pub watch: Option<WatchInfo>,
-    pub stream: Option<StreamInfo>,
-    pub segments: Vec<SponsorSegment>,
+    pub watch: Option<Arc<WatchInfo>>,
+    pub stream: Option<Arc<StreamInfo>>,
+    pub segments: Arc<[SponsorSegment]>,
     pub ryd: Option<RydVotes>,
     pub playlist_id: Option<String>,
     pub offline_playback: Option<(PathBuf, bool)>,
@@ -954,7 +955,7 @@ impl QueueState {
             video,
             watch: None,
             stream: None,
-            segments: Vec::new(),
+            segments: Arc::default(),
             ryd: None,
             playlist_id,
             offline_playback,
@@ -970,7 +971,7 @@ impl QueueState {
             video,
             watch: None,
             stream: None,
-            segments: Vec::new(),
+            segments: Arc::default(),
             ryd: None,
             playlist_id: None,
             offline_playback: None,
@@ -1002,7 +1003,7 @@ impl QueueState {
             video,
             watch: None,
             stream: None,
-            segments: Vec::new(),
+            segments: Arc::default(),
             ryd: None,
             playlist_id,
             offline_playback: None,
@@ -1084,7 +1085,7 @@ impl QueueState {
             video,
             watch: None,
             stream: None,
-            segments: Vec::new(),
+            segments: Arc::default(),
             ryd: None,
             playlist_id: None,
             offline_playback: Some((path, is_hls_bundle)),
@@ -2119,7 +2120,7 @@ mod tests {
     #[test]
     fn nav_state_navigation_minimize_and_toast() {
         let mut nav = NavState::new();
-        assert_eq!(nav.current(), Route::Home);
+        assert_eq!(nav.current(), &Route::Home);
         assert!(!nav.can_back());
         assert!(!nav.can_forward());
 
@@ -2130,12 +2131,12 @@ mod tests {
         });
         assert!(nav.can_back());
         nav.minimize_to_previous_or_home();
-        assert_eq!(nav.current(), Route::Subscriptions);
+        assert_eq!(nav.current(), &Route::Subscriptions);
         assert!(nav.can_forward());
         nav.forward();
-        assert_eq!(nav.current(), Route::watch("abc123", None));
+        assert_eq!(nav.current(), &Route::watch("abc123", None));
         nav.back();
-        assert_eq!(nav.current(), Route::Subscriptions);
+        assert_eq!(nav.current(), &Route::Subscriptions);
 
         nav.show_toast("Saved", false);
         assert!(nav.toast.is_some());

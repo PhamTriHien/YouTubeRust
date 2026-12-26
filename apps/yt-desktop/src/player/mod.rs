@@ -29,7 +29,9 @@ use crate::state::{
 use crate::theme::{Palette, UI_SCALE_STEPS, apply_theme};
 
 use self::gl_surface::MpvSurface;
-use self::mpv_engine::{LoadMediaRequest, MpvEngine, MpvSnapshot};
+use self::mpv_engine::{
+    LoadMediaRequest, MpvEngine, MpvSnapshot, TIME_REPAINT_1HZ, TIME_REPAINT_4HZ, TIME_REPAINT_NONE,
+};
 
 pub const SPEED_OPTIONS: &[f64] = &[0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0];
 
@@ -142,7 +144,9 @@ pub struct PlayerController {
     lazy_get_proc_address: Option<gl_surface::GlProcLoader>,
     mpv_idle_since: Option<Instant>,
     pending_mpv_teardown: bool,
-    snap: MpvSnapshot,
+    snap: Arc<MpvSnapshot>,
+    snap_gen: u64,
+    video_visible: bool,
 
     last_loaded_key: (u64, u64),
     load_gen: u64,
@@ -248,7 +252,9 @@ impl PlayerController {
             lazy_get_proc_address: cc.get_proc_address.clone(),
             mpv_idle_since: None,
             pending_mpv_teardown: false,
-            snap,
+            snap: Arc::new(snap),
+            snap_gen: 0,
+            video_visible: true,
             last_loaded_key: (0, 0),
             load_gen: 0,
             last_eof_seq: 0,
@@ -330,6 +336,26 @@ impl PlayerController {
 
     pub fn snapshot(&self) -> &MpvSnapshot {
         &self.snap
+    }
+
+    pub fn set_video_visible(&mut self, visible: bool) {
+        self.video_visible = visible;
+        if let Some(surface) = &self.surface {
+            surface.set_video_visible(visible);
+        }
+    }
+
+    pub(crate) fn paint_surface_video(
+        &mut self,
+        ui: &mut egui::Ui,
+        frame: &mut eframe::Frame,
+        rect: egui::Rect,
+        corner_radius: f32,
+    ) -> bool {
+        let native_size = (self.snap.video_w, self.snap.video_h);
+        self.surface
+            .as_mut()
+            .is_some_and(|s| s.paint_video(ui, frame, rect, corner_radius, native_size))
     }
 
     pub fn current_time(&self) -> f64 {
@@ -414,22 +440,24 @@ impl PlayerController {
         self.cancel_upnext();
         if self.snap.eof_reached {
             if self.replay_last_media(None, false) {
-                self.snap.time_pos = 0.0;
-                self.snap.paused = false;
-                self.snap.eof_reached = false;
+                let snap = Arc::make_mut(&mut self.snap);
+                snap.time_pos = 0.0;
+                snap.paused = false;
+                snap.eof_reached = false;
                 return;
             }
             if let Some(eng) = &self.engine {
                 eng.seek_absolute(0.0);
                 eng.set_paused(false);
             }
-            self.snap.time_pos = 0.0;
-            self.snap.paused = false;
-            self.snap.eof_reached = false;
+            let snap = Arc::make_mut(&mut self.snap);
+            snap.time_pos = 0.0;
+            snap.paused = false;
+            snap.eof_reached = false;
             return;
         }
         let next = !self.snap.paused;
-        self.snap.paused = next;
+        Arc::make_mut(&mut self.snap).paused = next;
         if let Some(eng) = &self.engine {
             eng.set_paused(next);
         }
@@ -439,7 +467,7 @@ impl PlayerController {
         if !paused {
             self.cancel_upnext();
         }
-        self.snap.paused = paused;
+        Arc::make_mut(&mut self.snap).paused = paused;
         if let Some(eng) = &self.engine {
             eng.set_paused(paused);
         }
@@ -457,11 +485,12 @@ impl PlayerController {
             secs.max(0.0)
         };
         if self.snap.eof_reached && self.replay_last_media((target > 0.5).then_some(target), self.snap.paused) {
-            self.snap.time_pos = target;
-            self.snap.eof_reached = false;
+            let snap = Arc::make_mut(&mut self.snap);
+            snap.time_pos = target;
+            snap.eof_reached = false;
             return;
         }
-        self.snap.time_pos = target;
+        Arc::make_mut(&mut self.snap).time_pos = target;
         if let Some(eng) = &self.engine {
             eng.seek_absolute(target);
         }
@@ -483,8 +512,9 @@ impl PlayerController {
         } else {
             (self.current_time() + self.snap.cache_duration).max(0.0)
         };
-        self.snap.time_pos = target;
-        self.snap.paused = false;
+        let snap = Arc::make_mut(&mut self.snap);
+        snap.time_pos = target;
+        snap.paused = false;
         if let Some(eng) = &self.engine {
             eng.seek_absolute(target);
             eng.set_paused(false);
@@ -752,7 +782,11 @@ impl PlayerController {
         queue: &mut QueueState,
     ) {
         if let Some(eng) = &self.engine {
-            self.snap = eng.snapshot();
+            let cur_gen = eng.snapshot_gen();
+            if cur_gen != self.snap_gen {
+                self.snap = eng.snapshot_arc();
+                self.snap_gen = cur_gen;
+            }
         }
 
         // Complete deferred single-click play/pause if no double-click arrived.
@@ -926,7 +960,7 @@ impl PlayerController {
                 && self.snap.file_loaded
                 && !active.segments.is_empty()
             {
-                let segs = active.segments.clone();
+                let segs = Arc::clone(&active.segments);
                 self.tick_sponsorblock(svc, settings, &segs, cur);
             }
         }
@@ -954,6 +988,20 @@ impl PlayerController {
                 let is_decode = self.snap.last_error_is_decode || is_media_decode_error(&err_msg);
                 self.handle_playback_error(svc, settings, queue, err_msg, is_decode);
             }
+        }
+
+        if let Some(eng) = &self.engine {
+            let mode = if self.controls_visible || self.show_stats || self.scrub_frac.is_some() {
+                TIME_REPAINT_4HZ
+            } else if queue.audio_only
+                || !self.video_visible
+                || queue.active.as_ref().is_some_and(|a| !a.segments.is_empty())
+            {
+                TIME_REPAINT_1HZ
+            } else {
+                TIME_REPAINT_NONE
+            };
+            eng.set_time_repaint_mode(mode);
         }
     }
 
@@ -1014,7 +1062,7 @@ impl PlayerController {
                     && epoch == queue.load_epoch
                     && let Some(a) = queue.active.as_mut()
                 {
-                    a.segments = segments;
+                    a.segments = Arc::from(segments);
                 }
             }
             Some(AppEvent::RydLoaded { .. }) => {
@@ -1073,8 +1121,20 @@ impl PlayerController {
         auth: &AuthState,
         queue: &mut QueueState,
     ) {
+        let events = ctx.input(|i| {
+            if i.events
+                .iter()
+                .any(|e| matches!(e, egui::Event::Key { pressed: true, .. }))
+            {
+                i.events.clone()
+            } else {
+                Vec::new()
+            }
+        });
+        if events.is_empty() {
+            return;
+        }
         let text_focused = ctx.text_edit_focused();
-        let events = ctx.input(|i| i.events.clone());
 
         for event in events {
             let egui::Event::Key {
@@ -1495,7 +1555,10 @@ impl PlayerController {
                     &eng,
                 ) {
                     Ok(surf) => {
-                        self.snap = eng.snapshot();
+                        surf.set_video_visible(self.video_visible);
+                        let cur_gen = eng.snapshot_gen();
+                        self.snap = eng.snapshot_arc();
+                        self.snap_gen = cur_gen;
                         self.engine = Some(eng);
                         self.surface = Some(surf);
                         self.mpv_init_error = None;
@@ -1832,8 +1895,12 @@ impl PlayerController {
 
                 if let Some(active) = queue.active.as_mut() {
                     let vid = active.video.id.clone();
-                    let enriched =
-                        enrich_video_item(&active.video, &vid, active.watch.as_ref(), Some(&stream));
+                    let enriched = enrich_video_item(
+                        &active.video,
+                        &vid,
+                        active.watch.as_deref(),
+                        Some(&stream),
+                    );
                     if resume.is_none() {
                         let r = resume_position(
                             enriched.is_short,
@@ -1848,7 +1915,7 @@ impl PlayerController {
                         }
                     }
                     active.video = enriched.clone();
-                    active.stream = Some(stream);
+                    active.stream = Some(Arc::new(stream));
                     if let Some(slot) = queue.queue.iter_mut().find(|v| v.id == vid) {
                         *slot = enriched;
                     }
@@ -1924,7 +1991,7 @@ impl PlayerController {
                 }
 
                 if let Some(active) = queue.active.as_mut() {
-                    active.stream = Some(stream);
+                    active.stream = Some(Arc::new(stream));
                 }
 
                 let resume = queue.initial_seek.take();
@@ -1946,9 +2013,9 @@ impl PlayerController {
 
         if let Some(active) = queue.active.as_mut() {
             let enriched =
-                enrich_video_item(&active.video, video_id, Some(&watch), active.stream.as_ref());
+                enrich_video_item(&active.video, video_id, Some(&watch), active.stream.as_deref());
             active.video = enriched.clone();
-            active.watch = Some(watch);
+            active.watch = Some(Arc::new(watch));
             if let Some(slot) = queue.queue.iter_mut().find(|v| v.id == video_id) {
                 *slot = enriched;
             }
@@ -1980,7 +2047,7 @@ impl PlayerController {
         let Some(active) = queue.active.as_ref() else {
             return;
         };
-        let Some(stream) = active.stream.as_ref() else {
+        let Some(stream) = active.stream.as_deref() else {
             return;
         };
         let is_live = active_is_live(active);
@@ -2116,9 +2183,10 @@ impl PlayerController {
                 self.seek_to(0.0, queue);
                 self.set_paused(false);
             } else {
-                self.snap.time_pos = 0.0;
-                self.snap.paused = false;
-                self.snap.eof_reached = false;
+                let snap = Arc::make_mut(&mut self.snap);
+                snap.time_pos = 0.0;
+                snap.paused = false;
+                snap.eof_reached = false;
             }
             return;
         }
@@ -2154,7 +2222,7 @@ impl PlayerController {
                 let live = active_is_live(a);
                 a.stream
                     .as_ref()
-                    .map(|s| (a.video.id.clone(), s.source, s.clone(), live))
+                    .map(|s| (a.video.id.clone(), s.source, Arc::clone(s), live))
             })
         } else {
             None
@@ -2205,10 +2273,12 @@ impl PlayerController {
         }
 
         // Step 3: Same-source refresh or exclude StreamSource up to 8 sources.
-        // Skip redundant same-source refresh when upstream already rejected with HTTP 403/410.
+        // Allow one same-source refresh on mid-playback HTTP 403/410 (e.g. expired URL or IP change),
+        // while skipping redundant refreshes when upstream rejects a stream before playback starts.
         let is_http_rejected = err_msg.contains("403") || err_msg.contains("410");
+        let was_playing = preserve_pos.is_some() || self.snap.file_loaded;
         let do_same_source_refresh = !is_decode
-            && !is_http_rejected
+            && (!is_http_rejected || was_playing || self.pending_net_refresh)
             && (self.pending_net_refresh || !self.same_source_refreshed);
         let can_fallback = self.failed_sources.len() < 8 || do_same_source_refresh;
 
@@ -2291,7 +2361,7 @@ impl PlayerController {
                 && !self.sb_skipped_uuids.contains(&seg.uuid)
             {
                 self.sb_skipped_uuids.insert(seg.uuid.clone());
-                self.snap.time_pos = seg.end;
+                Arc::make_mut(&mut self.snap).time_pos = seg.end;
                 if let Some(eng) = &self.engine {
                     eng.seek_absolute(seg.end);
                 }
@@ -2735,7 +2805,7 @@ impl PlayerController {
         if self.storyboard_registered {
             return;
         }
-        let Some(stream) = queue.active.as_ref().and_then(|a| a.stream.as_ref()) else {
+        let Some(stream) = queue.active.as_ref().and_then(|a| a.stream.as_deref()) else {
             return;
         };
         self.storyboard_registered = true;
@@ -2877,8 +2947,8 @@ impl PlayerController {
 
 pub(crate) fn active_is_live(a: &ActiveMedia) -> bool {
     a.video.is_live
-        || a.stream.as_ref().is_some_and(|s| s.is_live)
-        || a.watch.as_ref().is_some_and(|w| w.is_live)
+        || a.stream.as_deref().is_some_and(|s| s.is_live)
+        || a.watch.as_deref().is_some_and(|w| w.is_live)
 }
 
 pub(crate) fn active_chapter_title(watch: Option<&WatchInfo>, secs: f64) -> Option<&str> {

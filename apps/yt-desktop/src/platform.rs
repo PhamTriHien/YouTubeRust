@@ -41,12 +41,17 @@ mod win32_titlebar {
         ) -> i32;
     }
 
-    pub fn trim_memory() {
+    pub fn compact_heap() {
         unsafe {
             let heap = GetProcessHeap();
             if heap != 0 {
                 let _ = HeapCompact(heap, 0);
             }
+        }
+    }
+
+    pub fn trim_working_set() {
+        unsafe {
             let proc = GetCurrentProcess();
             if proc != 0 {
                 let _ = SetProcessWorkingSetSize(proc, usize::MAX, usize::MAX);
@@ -115,10 +120,18 @@ pub fn apply_win32_titlebar_theme(hwnd: isize, is_light: bool) {
     }
 }
 
-pub fn trim_process_memory() {
+pub fn trim_heap_memory() {
     #[cfg(target_os = "windows")]
     {
-        win32_titlebar::trim_memory();
+        win32_titlebar::compact_heap();
+    }
+}
+
+pub fn trim_process_memory() {
+    trim_heap_memory();
+    #[cfg(target_os = "windows")]
+    {
+        win32_titlebar::trim_working_set();
     }
 }
 

@@ -14,8 +14,11 @@ use yt_core::{Comment, CommentPage};
 
 const MAX_COMMENTS: usize = 200;
 const MAX_REPLIES_PER_THREAD: usize = 100;
+const MAX_RICH_CACHE_ENTRIES: usize = 512;
 const CLAMP_MAX_LINES: usize = 4;
 const CLAMP_MAX_CHARS: usize = 240;
+
+type RichLinesCache = HashMap<String, [Option<Vec<Vec<RichSegment>>>; 2]>;
 
 static NEXT_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -164,6 +167,9 @@ pub struct CommentsState {
     voted: HashMap<String, i8>,
     voting_inflight: HashSet<String>,
     deleted_ids: HashSet<String>,
+    cached_rich_lines: RichLinesCache,
+    cached_heights: HashMap<String, f32>,
+    cached_layout_width: f32,
 }
 
 impl Default for CommentsState {
@@ -208,6 +214,9 @@ impl CommentsState {
             voted: HashMap::new(),
             voting_inflight: HashSet::new(),
             deleted_ids: HashSet::new(),
+            cached_rich_lines: HashMap::new(),
+            cached_heights: HashMap::new(),
+            cached_layout_width: 0.0,
         }
     }
 
@@ -218,14 +227,11 @@ impl CommentsState {
         is_post: bool,
         env: &UiEnv<'_>,
     ) {
-        let norm_token = token
-            .map(str::trim)
-            .filter(|t| !t.is_empty())
-            .map(str::to_string);
+        let norm = token.map(str::trim).filter(|t| !t.is_empty());
         let auth_ver = env.auth.version;
 
         let owner_changed = self.owner_key != owner_key || self.is_post != is_post;
-        let token_changed = self.initial_token != norm_token;
+        let token_changed = self.initial_token.as_deref() != norm;
         let auth_changed = self.synced_auth_ver != auth_ver;
 
         if !owner_changed && !token_changed && !auth_changed {
@@ -240,12 +246,12 @@ impl CommentsState {
             self.reset_feed_state();
         }
 
-        self.initial_token = norm_token.clone();
+        self.initial_token = norm.map(str::to_string);
         self.synced_auth_ver = auth_ver;
 
-        if let Some(tok) = norm_token {
+        if let Some(tok) = norm {
             self.active_sort = 0;
-            self.start_initial_load(tok, env);
+            self.start_initial_load(tok.to_string(), env);
         } else {
             self.bump_seq();
             self.loading = false;
@@ -296,6 +302,7 @@ impl CommentsState {
                 append,
                 res,
             } => {
+                self.cached_heights.remove(parent_id);
                 if let Some(thread) = self.replies.get_mut(parent_id) {
                     thread.loading = false;
                     match res {
@@ -322,6 +329,8 @@ impl CommentsState {
                 res,
             } => {
                 self.top_submitting = false;
+                self.cached_rich_lines.remove(temp_id);
+                self.cached_heights.clear();
                 match res {
                     Ok((new_id, refreshed_page)) => {
                         self.error = None;
@@ -357,6 +366,8 @@ impl CommentsState {
                 res,
             } => {
                 self.reply_submitting = false;
+                self.cached_rich_lines.remove(temp_id);
+                self.cached_heights.remove(parent_id);
                 match res {
                     Ok((new_id, refreshed_page)) => {
                         self.error = None;
@@ -468,6 +479,7 @@ impl CommentsState {
                     }
                     Err(err) => {
                         self.deleted_ids.remove(comment_id);
+                        self.cached_heights.clear();
                         self.error = Some(err.clone());
                         env.toast_err(err.clone());
                     }
@@ -577,6 +589,17 @@ impl CommentsState {
             let edit_text = &mut self.edit_text;
             let focus_edit_input = &mut self.focus_edit_input;
             let confirm_delete_id = &self.confirm_delete_id;
+            let avail_w = ui.available_width();
+            if (avail_w - self.cached_layout_width).abs() > 2.0 {
+                self.cached_heights.clear();
+                self.cached_layout_width = avail_w;
+            }
+            let clip = ui.clip_rect();
+            let vis_top = clip.top() - 80.0;
+            let vis_bottom = clip.bottom() + 80.0;
+            let item_spacing_y = ui.spacing().item_spacing.y;
+            let cached_heights = &mut self.cached_heights;
+            let cached_rich_lines = &mut self.cached_rich_lines;
 
             let view_ctx = CommentViewCtx {
                 lang: &lang,
@@ -599,7 +622,30 @@ impl CommentsState {
                 if deleted_ids.contains(&comment.id) {
                     continue;
                 }
-                if rendered_idx > 0 {
+                let is_first = rendered_idx == 0;
+                rendered_idx += 1;
+
+                let has_active_input = replying_to
+                    .as_ref()
+                    .is_some_and(|(pid, _, _)| *pid == comment.id)
+                    || editing.as_ref().is_some_and(|(eid, _)| {
+                        *eid == comment.id
+                            || replies
+                                .get(&comment.id)
+                                .is_some_and(|t| t.items.iter().any(|r| r.id == *eid))
+                    });
+
+                let start_y = ui.cursor().top();
+                if !has_active_input
+                    && !comment.id.is_empty()
+                    && let Some(&h) = cached_heights.get(&comment.id)
+                    && (start_y + h + item_spacing_y < vis_top || start_y > vis_bottom)
+                {
+                    ui.allocate_exact_size(Vec2::new(avail_w.max(1.0), h), Sense::hover());
+                    continue;
+                }
+
+                if !is_first {
                     ui.add_space(6.0);
                     let line_rect = ui.allocate_space(Vec2::new(ui.available_width(), 1.0)).1;
                     ui.painter().line_segment(
@@ -611,7 +657,6 @@ impl CommentsState {
                     );
                     ui.add_space(6.0);
                 }
-                rendered_idx += 1;
 
                 ui.push_id(("comment", idx, &comment.id), |ui| {
                     let row_target = CommentRowTarget {
@@ -624,6 +669,7 @@ impl CommentsState {
                         comment,
                         &row_target,
                         &view_ctx,
+                        cached_rich_lines,
                         edit_text,
                         focus_edit_input,
                         &mut actions,
@@ -740,6 +786,7 @@ impl CommentsState {
                                                         rep,
                                                         &rep_target,
                                                         &view_ctx,
+                                                        cached_rich_lines,
                                                         edit_text,
                                                         focus_edit_input,
                                                         &mut actions,
@@ -787,6 +834,15 @@ impl CommentsState {
                             });
                     }
                 });
+
+                if !comment.id.is_empty() {
+                    let h = (ui.cursor().top() - start_y - item_spacing_y).max(1.0);
+                    if let Some(entry) = cached_heights.get_mut(&comment.id) {
+                        *entry = h;
+                    } else {
+                        cached_heights.insert(comment.id.clone(), h);
+                    }
+                }
             }
 
             if self.continuation.is_some() && self.comments.len() < MAX_COMMENTS {
@@ -925,6 +981,7 @@ impl CommentsState {
                 env.navigate(Route::Channel { channel_id });
             }
             UiAction::ToggleExpand(comment_id) => {
+                self.invalidate_comment_height(&comment_id);
                 if !self.expanded_comments.remove(&comment_id) {
                     self.expanded_comments.insert(comment_id);
                 }
@@ -1059,6 +1116,11 @@ impl CommentsState {
                     env.auth.show_modal = true;
                     return;
                 }
+                if let Some((old_pid, _, _)) = &self.replying_to {
+                    let old = old_pid.clone();
+                    self.cached_heights.remove(&old);
+                }
+                self.cached_heights.remove(&parent_id);
                 let toggling_same = !is_reply_target
                     && self
                         .replying_to
@@ -1093,7 +1155,9 @@ impl CommentsState {
                 );
             }
             UiAction::CancelReply => {
-                self.replying_to = None;
+                if let Some((old_pid, _, _)) = self.replying_to.take() {
+                    self.cached_heights.remove(&old_pid);
+                }
                 self.reply_text.clear();
             }
             UiAction::StartEdit {
@@ -1101,7 +1165,13 @@ impl CommentsState {
                 edit_params,
                 initial_text,
             } => {
-                self.confirm_delete_id = None;
+                if let Some(old_cid) = self.confirm_delete_id.take() {
+                    self.invalidate_comment_height(&old_cid);
+                }
+                if let Some((old_eid, _)) = self.editing.take() {
+                    self.invalidate_comment_height(&old_eid);
+                }
+                self.invalidate_comment_height(&comment_id);
                 self.editing = Some((comment_id, edit_params));
                 self.edit_text = initial_text;
                 self.focus_edit_input = true;
@@ -1142,11 +1212,19 @@ impl CommentsState {
                 });
             }
             UiAction::CancelEdit => {
-                self.editing = None;
+                if let Some((old_eid, _)) = self.editing.take() {
+                    self.invalidate_comment_height(&old_eid);
+                }
                 self.edit_text.clear();
             }
             UiAction::PromptDelete(comment_id) => {
-                self.editing = None;
+                if let Some((old_eid, _)) = self.editing.take() {
+                    self.invalidate_comment_height(&old_eid);
+                }
+                if let Some(old_cid) = self.confirm_delete_id.take() {
+                    self.invalidate_comment_height(&old_cid);
+                }
+                self.invalidate_comment_height(&comment_id);
                 self.confirm_delete_id = Some(comment_id);
             }
             UiAction::ConfirmDelete {
@@ -1159,6 +1237,7 @@ impl CommentsState {
                 self.deleting_ids.insert(comment_id.clone());
                 self.deleted_ids.insert(comment_id.clone());
                 self.confirm_delete_id = None;
+                self.cached_heights.clear();
                 self.error = None;
 
                 let instance_id = self.instance_id;
@@ -1178,12 +1257,15 @@ impl CommentsState {
                 });
             }
             UiAction::CancelDelete => {
-                self.confirm_delete_id = None;
+                if let Some(old_cid) = self.confirm_delete_id.take() {
+                    self.invalidate_comment_height(&old_cid);
+                }
             }
             UiAction::ToggleReplies {
                 parent_id,
                 replies_token,
             } => {
+                self.cached_heights.remove(&parent_id);
                 let needs_fetch = {
                     let thread = self.replies.entry(parent_id.clone()).or_default();
                     if thread.expanded {
@@ -1204,6 +1286,7 @@ impl CommentsState {
                 }
             }
             UiAction::LoadMoreReplies { parent_id, token } => {
+                self.cached_heights.remove(&parent_id);
                 let should_load = {
                     let thread = self.replies.entry(parent_id.clone()).or_default();
                     if thread.loading || thread.items.len() >= MAX_REPLIES_PER_THREAD {
@@ -1238,6 +1321,7 @@ impl CommentsState {
         if self.comments.len() > MAX_COMMENTS {
             self.comments.truncate(MAX_COMMENTS);
         }
+        self.cached_heights.clear();
         self.top_composer_text.clear();
 
         let owner_key = self.owner_key.clone();
@@ -1297,6 +1381,7 @@ impl CommentsState {
 
         let temp_id = self.next_temp_id("reply");
         let created = build_optimistic_comment(temp_id.clone(), txt.clone(), env);
+        self.cached_heights.remove(&parent_id);
         let thread = self.replies.entry(parent_id.clone()).or_default();
         thread.items.push(created);
         thread.expanded = true;
@@ -1383,6 +1468,7 @@ impl CommentsState {
         let hit_cap = loaded.len() >= MAX_COMMENTS;
         loaded.truncate(MAX_COMMENTS);
         self.comments = loaded;
+        self.cached_heights.clear();
         self.continuation = if hit_cap {
             None
         } else {
@@ -1414,6 +1500,7 @@ impl CommentsState {
         let hit_cap = next.len() >= MAX_COMMENTS;
         next.truncate(MAX_COMMENTS);
         self.comments = next;
+        self.cached_heights.clear();
         self.continuation = if hit_cap {
             None
         } else {
@@ -1520,6 +1607,17 @@ impl CommentsState {
         self.voted.clear();
         self.voting_inflight.clear();
         self.deleted_ids.clear();
+        self.cached_rich_lines.clear();
+        self.cached_heights.clear();
+    }
+
+    fn invalidate_comment_height(&mut self, comment_id: &str) {
+        self.cached_heights.remove(comment_id);
+        for (parent_id, thread) in &self.replies {
+            if thread.items.iter().any(|r| r.id == comment_id) {
+                self.cached_heights.remove(parent_id);
+            }
+        }
     }
 
     fn get_comment_text(&self, comment_id: &str) -> Option<String> {
@@ -1535,6 +1633,8 @@ impl CommentsState {
     }
 
     fn set_comment_text(&mut self, comment_id: &str, new_text: &str) {
+        self.cached_rich_lines.remove(comment_id);
+        self.invalidate_comment_height(comment_id);
         if let Some(c) = self.comments.iter_mut().find(|c| c.id == comment_id) {
             c.text = new_text.to_string();
             return;
@@ -1548,14 +1648,17 @@ impl CommentsState {
     }
 
     fn remove_comment_entry(&mut self, comment_id: &str) {
+        self.cached_rich_lines.remove(comment_id);
         if let Some(pos) = self.comments.iter().position(|c| c.id == comment_id) {
             self.comments.remove(pos);
             self.replies.remove(comment_id);
+            self.cached_heights.clear();
             return;
         }
-        for thread in self.replies.values_mut() {
+        for (parent_id, thread) in self.replies.iter_mut() {
             if let Some(pos) = thread.items.iter().position(|r| r.id == comment_id) {
                 thread.items.remove(pos);
+                self.cached_heights.remove(parent_id);
                 return;
             }
         }
@@ -1607,6 +1710,7 @@ fn render_comment_item(
     comment: &Comment,
     target: &CommentRowTarget<'_>,
     ctx: &CommentViewCtx<'_>,
+    cached_rich_lines: &mut RichLinesCache,
     edit_text: &mut String,
     focus_edit_input: &mut bool,
     actions: &mut Vec<UiAction>,
@@ -1751,7 +1855,46 @@ fn render_comment_item(
             } else {
                 let clamp_needed = needs_clamp(&comment.text);
                 let is_expanded = ctx.expanded_comments.contains(&comment.id);
-                if clamp_needed && !is_expanded {
+                let use_full = !clamp_needed || is_expanded;
+                if comment.emojis.is_empty() && !comment.id.is_empty() {
+                    let slot_idx = usize::from(use_full);
+                    let has_entry = cached_rich_lines
+                        .get(comment.id.as_str())
+                        .is_some_and(|slots| slots[slot_idx].is_some());
+                    if !has_entry {
+                        if cached_rich_lines.len() >= MAX_RICH_CACHE_ENTRIES
+                            && !cached_rich_lines.contains_key(comment.id.as_str())
+                        {
+                            cached_rich_lines.clear();
+                        }
+                        let parsed = if use_full {
+                            shared::parse_rich_lines(&comment.text)
+                        } else {
+                            let clamped = clamp_comment_text(&comment.text);
+                            shared::parse_rich_lines(&clamped)
+                        };
+                        if let Some(slots) = cached_rich_lines.get_mut(comment.id.as_str()) {
+                            slots[slot_idx] = Some(parsed);
+                        } else {
+                            let mut slots: [Option<Vec<Vec<RichSegment>>>; 2] = [None, None];
+                            slots[slot_idx] = Some(parsed);
+                            cached_rich_lines.insert(comment.id.clone(), slots);
+                        }
+                    }
+                    if let Some(lines) = cached_rich_lines
+                        .get(comment.id.as_str())
+                        .and_then(|slots| slots[slot_idx].as_deref())
+                    {
+                        shared::render_rich_lines(
+                            ui,
+                            lines,
+                            ctx.max_duration,
+                            ctx.allow_timestamps,
+                            palette,
+                            rich_actions,
+                        );
+                    }
+                } else if !use_full {
                     let clamped = clamp_comment_text(&comment.text);
                     render_comment_text(
                         ui,
@@ -2049,9 +2192,9 @@ fn render_comment_text(
                 match part {
                     TextPart::Plain(plain) => {
                         for seg in shared::parse_rich_segments(&plain) {
-                            render_rich_segment(
+                            shared::render_rich_segment(
                                 ui,
-                                seg,
+                                &seg,
                                 max_duration,
                                 allow_timestamps,
                                 palette,
@@ -2077,80 +2220,6 @@ fn render_comment_text(
                 }
             }
         });
-    }
-}
-
-fn render_rich_segment(
-    ui: &mut egui::Ui,
-    seg: RichSegment,
-    max_duration: Option<f64>,
-    allow_timestamps: bool,
-    palette: Palette,
-    actions: &mut Vec<RichTextAction>,
-) {
-    match seg {
-        RichSegment::Text(s) => {
-            ui.label(RichText::new(s).size(13.0).color(palette.text_primary));
-        }
-        RichSegment::Timestamp { label, secs } => {
-            let valid =
-                allow_timestamps && max_duration.is_none_or(|d| d <= 0.0 || secs <= d + 1.0);
-            if valid {
-                let resp = ui
-                    .add(
-                        egui::Label::new(
-                            RichText::new(label).size(13.0).color(palette.accent_blue),
-                        )
-                        .sense(Sense::click()),
-                    )
-                    .on_hover_cursor(CursorIcon::PointingHand);
-                if resp.clicked() {
-                    actions.push(RichTextAction::Seek(secs));
-                }
-            } else {
-                ui.label(RichText::new(label).size(13.0).color(palette.text_primary));
-            }
-        }
-        RichSegment::Url(u) => {
-            let display = if u.chars().count() > 54 {
-                let s: String = u.chars().take(51).collect();
-                format!("{s}...")
-            } else {
-                u.clone()
-            };
-            let resp = ui
-                .add(
-                    egui::Label::new(RichText::new(display).size(13.0).color(palette.accent_blue))
-                        .sense(Sense::click()),
-                )
-                .on_hover_text(&u)
-                .on_hover_cursor(CursorIcon::PointingHand);
-            if resp.clicked() {
-                actions.push(RichTextAction::OpenUrl(u));
-            }
-        }
-        RichSegment::Hashtag(tag) => {
-            let resp = ui
-                .add(
-                    egui::Label::new(RichText::new(&tag).size(13.0).color(palette.accent_blue))
-                        .sense(Sense::click()),
-                )
-                .on_hover_cursor(CursorIcon::PointingHand);
-            if resp.clicked() {
-                actions.push(RichTextAction::Search(tag));
-            }
-        }
-        RichSegment::Mention(handle) => {
-            let resp = ui
-                .add(
-                    egui::Label::new(RichText::new(&handle).size(13.0).color(palette.accent_blue))
-                        .sense(Sense::click()),
-                )
-                .on_hover_cursor(CursorIcon::PointingHand);
-            if resp.clicked() {
-                actions.push(RichTextAction::ResolveMention(handle));
-            }
-        }
     }
 }
 
@@ -2515,7 +2584,7 @@ fn adjust_simple_like_text(current: &str, delta: i64) -> String {
 }
 
 fn needs_clamp(text: &str) -> bool {
-    text.lines().count() > CLAMP_MAX_LINES || text.chars().count() > CLAMP_MAX_CHARS
+    text.lines().nth(CLAMP_MAX_LINES).is_some() || text.chars().nth(CLAMP_MAX_CHARS).is_some()
 }
 
 fn clamp_comment_text(text: &str) -> String {

@@ -279,6 +279,121 @@ fn try_parse_timestamp(rest: &str) -> Option<(usize, f64)> {
     }
 }
 
+pub fn parse_rich_lines(text: &str) -> Vec<Vec<RichSegment>> {
+    split_segments_by_line(parse_rich_segments(text))
+}
+
+pub fn render_rich_segment(
+    ui: &mut egui::Ui,
+    seg: &RichSegment,
+    max_duration: Option<f64>,
+    allow_timestamps: bool,
+    palette: Palette,
+    actions: &mut Vec<RichTextAction>,
+) {
+    match seg {
+        RichSegment::Text(s) => {
+            ui.label(RichText::new(s.as_str()).size(13.0).color(palette.text_primary));
+        }
+        RichSegment::Timestamp { label, secs } => {
+            let valid =
+                allow_timestamps && max_duration.is_none_or(|d| d <= 0.0 || *secs <= d + 1.0);
+            if valid {
+                let resp = ui
+                    .add(
+                        egui::Label::new(
+                            RichText::new(label.as_str())
+                                .size(13.0)
+                                .color(palette.accent_blue),
+                        )
+                        .sense(Sense::click()),
+                    )
+                    .on_hover_cursor(egui::CursorIcon::PointingHand);
+                if resp.clicked() {
+                    actions.push(RichTextAction::Seek(*secs));
+                }
+            } else {
+                ui.label(
+                    RichText::new(label.as_str())
+                        .size(13.0)
+                        .color(palette.text_primary),
+                );
+            }
+        }
+        RichSegment::Url(u) => {
+            let display: std::borrow::Cow<'_, str> = if u.chars().nth(54).is_some() {
+                let mut s: String = u.chars().take(51).collect();
+                s.push_str("...");
+                std::borrow::Cow::Owned(s)
+            } else {
+                std::borrow::Cow::Borrowed(u.as_str())
+            };
+            let resp = ui
+                .add(
+                    egui::Label::new(
+                        RichText::new(display.as_ref())
+                            .size(13.0)
+                            .color(palette.accent_blue),
+                    )
+                    .sense(Sense::click()),
+                )
+                .on_hover_text(u.as_str())
+                .on_hover_cursor(egui::CursorIcon::PointingHand);
+            if resp.clicked() {
+                actions.push(RichTextAction::OpenUrl(u.clone()));
+            }
+        }
+        RichSegment::Hashtag(tag) => {
+            let resp = ui
+                .add(
+                    egui::Label::new(
+                        RichText::new(tag.as_str())
+                            .size(13.0)
+                            .color(palette.accent_blue),
+                    )
+                    .sense(Sense::click()),
+                )
+                .on_hover_cursor(egui::CursorIcon::PointingHand);
+            if resp.clicked() {
+                actions.push(RichTextAction::Search(tag.clone()));
+            }
+        }
+        RichSegment::Mention(handle) => {
+            let resp = ui
+                .add(
+                    egui::Label::new(
+                        RichText::new(handle.as_str())
+                            .size(13.0)
+                            .color(palette.accent_blue),
+                    )
+                    .sense(Sense::click()),
+                )
+                .on_hover_cursor(egui::CursorIcon::PointingHand);
+            if resp.clicked() {
+                actions.push(RichTextAction::ResolveMention(handle.clone()));
+            }
+        }
+    }
+}
+
+pub fn render_rich_lines(
+    ui: &mut egui::Ui,
+    lines: &[Vec<RichSegment>],
+    max_duration: Option<f64>,
+    allow_timestamps: bool,
+    palette: Palette,
+    actions: &mut Vec<RichTextAction>,
+) {
+    for line_segments in lines {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
+            for seg in line_segments {
+                render_rich_segment(ui, seg, max_duration, allow_timestamps, palette, actions);
+            }
+        });
+    }
+}
+
 pub fn render_rich_text(
     ui: &mut egui::Ui,
     text: &str,
@@ -287,114 +402,36 @@ pub fn render_rich_text(
     palette: Palette,
     actions: &mut Vec<RichTextAction>,
 ) {
-    let segments = parse_rich_segments(text);
-    for line_segments in split_segments_by_line(&segments) {
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing.x = 0.0;
-            for seg in line_segments {
-                match seg {
-                    RichSegment::Text(s) => {
-                        ui.label(RichText::new(s).size(13.0).color(palette.text_primary));
-                    }
-                    RichSegment::Timestamp { label, secs } => {
-                        let valid = allow_timestamps
-                            && max_duration.is_none_or(|d| d <= 0.0 || secs <= d + 1.0);
-                        if valid {
-                            let resp = ui
-                                .add(
-                                    egui::Label::new(
-                                        RichText::new(label)
-                                            .size(13.0)
-                                            .color(palette.accent_blue),
-                                    )
-                                    .sense(Sense::click()),
-                                )
-                                .on_hover_cursor(egui::CursorIcon::PointingHand);
-                            if resp.clicked() {
-                                actions.push(RichTextAction::Seek(secs));
-                            }
-                        } else {
-                            ui.label(RichText::new(label).size(13.0).color(palette.text_primary));
-                        }
-                    }
-                    RichSegment::Url(u) => {
-                        let display = if u.chars().count() > 54 {
-                            let s: String = u.chars().take(51).collect();
-                            format!("{s}...")
-                        } else {
-                            u.clone()
-                        };
-                        let resp = ui
-                            .add(
-                                egui::Label::new(
-                                    RichText::new(display)
-                                        .size(13.0)
-                                        .color(palette.accent_blue),
-                                )
-                                .sense(Sense::click()),
-                            )
-                            .on_hover_text(&u)
-                            .on_hover_cursor(egui::CursorIcon::PointingHand);
-                        if resp.clicked() {
-                            actions.push(RichTextAction::OpenUrl(u));
-                        }
-                    }
-                    RichSegment::Hashtag(tag) => {
-                        let resp = ui
-                            .add(
-                                egui::Label::new(
-                                    RichText::new(&tag)
-                                        .size(13.0)
-                                        .color(palette.accent_blue),
-                                )
-                                .sense(Sense::click()),
-                            )
-                            .on_hover_cursor(egui::CursorIcon::PointingHand);
-                        if resp.clicked() {
-                            actions.push(RichTextAction::Search(tag));
-                        }
-                    }
-                    RichSegment::Mention(handle) => {
-                        let resp = ui
-                            .add(
-                                egui::Label::new(
-                                    RichText::new(&handle)
-                                        .size(13.0)
-                                        .color(palette.accent_blue),
-                                )
-                                .sense(Sense::click()),
-                            )
-                            .on_hover_cursor(egui::CursorIcon::PointingHand);
-                        if resp.clicked() {
-                            actions.push(RichTextAction::ResolveMention(handle));
-                        }
-                    }
-                }
-            }
-        });
-    }
+    let lines = parse_rich_lines(text);
+    render_rich_lines(ui, &lines, max_duration, allow_timestamps, palette, actions);
 }
 
-fn split_segments_by_line(segments: &[RichSegment]) -> Vec<Vec<RichSegment>> {
+fn split_segments_by_line(segments: Vec<RichSegment>) -> Vec<Vec<RichSegment>> {
     let mut lines: Vec<Vec<RichSegment>> = vec![Vec::new()];
     for seg in segments {
         match seg {
             RichSegment::Text(s) => {
-                let mut parts = s.split('\n');
-                if let Some(first) = parts.next()
-                    && !first.is_empty()
-                {
-                    lines.last_mut().unwrap().push(RichSegment::Text(first.to_string()));
-                }
-                for next in parts {
-                    lines.push(Vec::new());
-                    if !next.is_empty() {
-                        lines.last_mut().unwrap().push(RichSegment::Text(next.to_string()));
+                if !s.contains('\n') {
+                    if !s.is_empty() {
+                        lines.last_mut().unwrap().push(RichSegment::Text(s));
+                    }
+                } else {
+                    let mut parts = s.split('\n');
+                    if let Some(first) = parts.next()
+                        && !first.is_empty()
+                    {
+                        lines.last_mut().unwrap().push(RichSegment::Text(first.to_string()));
+                    }
+                    for next in parts {
+                        lines.push(Vec::new());
+                        if !next.is_empty() {
+                            lines.last_mut().unwrap().push(RichSegment::Text(next.to_string()));
+                        }
                     }
                 }
             }
             other => {
-                lines.last_mut().unwrap().push(other.clone());
+                lines.last_mut().unwrap().push(other);
             }
         }
     }

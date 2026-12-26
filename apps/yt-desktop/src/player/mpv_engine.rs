@@ -1,6 +1,6 @@
 use std::ffi::{CStr, c_char, c_int};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -34,6 +34,10 @@ const PROP_AUDIO_CODEC: u64 = 13;
 const PROP_SUB_TEXT: u64 = 14;
 const PROP_EOF_REACHED: u64 = 15;
 const PROP_SEEKING: u64 = 16;
+
+pub const TIME_REPAINT_NONE: u8 = 0;
+pub const TIME_REPAINT_1HZ: u8 = 1;
+pub const TIME_REPAINT_4HZ: u8 = 2;
 
 #[derive(Clone, Copy)]
 struct SendMpvHandle(*mut MpvHandle);
@@ -112,7 +116,9 @@ pub struct MpvEngine {
     lib: Arc<MpvLib>,
     handle: SendMpvHandle,
     cmd_tx: Option<mpsc::Sender<MpvCmd>>,
-    snapshot: Arc<Mutex<MpvSnapshot>>,
+    snapshot: Arc<Mutex<Arc<MpvSnapshot>>>,
+    snap_gen: Arc<AtomicU64>,
+    time_repaint_mode: Arc<AtomicU8>,
     shutdown_flag: Arc<AtomicBool>,
     cmd_thread: Option<JoinHandle<()>>,
     event_thread: Option<JoinHandle<()>>,
@@ -224,12 +230,14 @@ impl MpvEngine {
             }
         }
 
-        let snapshot = Arc::new(Mutex::new(MpvSnapshot {
+        let snapshot = Arc::new(Mutex::new(Arc::new(MpvSnapshot {
             volume: 100.0,
             speed: 1.0,
             core_idle: true,
             ..MpvSnapshot::default()
-        }));
+        })));
+        let snap_gen = Arc::new(AtomicU64::new(1));
+        let time_repaint_mode = Arc::new(AtomicU8::new(TIME_REPAINT_4HZ));
         let shutdown_flag = Arc::new(AtomicBool::new(false));
         let send_handle = SendMpvHandle(raw_handle);
 
@@ -238,6 +246,7 @@ impl MpvEngine {
         let cmd_thread = {
             let cmd_lib = Arc::clone(&lib);
             let cmd_snapshot = Arc::clone(&snapshot);
+            let cmd_snap_gen = Arc::clone(&snap_gen);
             let cmd_shutdown = Arc::clone(&shutdown_flag);
             let cmd_egui_ctx = egui_ctx.clone();
             match std::thread::Builder::new()
@@ -248,6 +257,7 @@ impl MpvEngine {
                         send_handle,
                         cmd_rx,
                         cmd_snapshot,
+                        cmd_snap_gen,
                         cmd_shutdown,
                         cmd_egui_ctx,
                     );
@@ -263,11 +273,21 @@ impl MpvEngine {
         let event_thread = {
             let ev_lib = Arc::clone(&lib);
             let ev_snapshot = Arc::clone(&snapshot);
+            let ev_snap_gen = Arc::clone(&snap_gen);
+            let ev_time_repaint_mode = Arc::clone(&time_repaint_mode);
             let ev_shutdown = Arc::clone(&shutdown_flag);
             match std::thread::Builder::new()
                 .name("mpv-events".to_owned())
                 .spawn(move || {
-                    run_event_loop(ev_lib, send_handle, ev_snapshot, ev_shutdown, egui_ctx);
+                    run_event_loop(
+                        ev_lib,
+                        send_handle,
+                        ev_snapshot,
+                        ev_snap_gen,
+                        ev_time_repaint_mode,
+                        ev_shutdown,
+                        egui_ctx,
+                    );
                 }) {
                 Ok(handle) => handle,
                 Err(e) => {
@@ -286,14 +306,24 @@ impl MpvEngine {
             handle: send_handle,
             cmd_tx: Some(cmd_tx),
             snapshot,
+            snap_gen,
+            time_repaint_mode,
             shutdown_flag,
             cmd_thread: Some(cmd_thread),
             event_thread: Some(event_thread),
         })
     }
 
-    pub fn snapshot(&self) -> MpvSnapshot {
-        self.snapshot.lock().clone()
+    pub fn snapshot_gen(&self) -> u64 {
+        self.snap_gen.load(Ordering::Acquire)
+    }
+
+    pub fn snapshot_arc(&self) -> Arc<MpvSnapshot> {
+        Arc::clone(&self.snapshot.lock())
+    }
+
+    pub fn set_time_repaint_mode(&self, mode: u8) {
+        self.time_repaint_mode.store(mode, Ordering::Release);
     }
 
     pub fn load_media(&self, req: LoadMediaRequest) {
@@ -301,7 +331,7 @@ impl MpvEngine {
     }
 
     pub fn set_paused(&self, paused: bool) {
-        self.snapshot.lock().paused = paused;
+        update_snapshot(&self.snapshot, &self.snap_gen, |s| s.paused = paused);
         self.send_cmd(MpvCmd::SetPaused(paused));
     }
 
@@ -318,20 +348,20 @@ impl MpvEngine {
     pub fn set_volume(&self, volume: f64) {
         if volume.is_finite() {
             let clamped = volume.clamp(0.0, 150.0);
-            self.snapshot.lock().volume = clamped;
+            update_snapshot(&self.snapshot, &self.snap_gen, |s| s.volume = clamped);
             self.send_cmd(MpvCmd::SetVolume(clamped));
         }
     }
 
     pub fn set_mute(&self, muted: bool) {
-        self.snapshot.lock().muted = muted;
+        update_snapshot(&self.snapshot, &self.snap_gen, |s| s.muted = muted);
         self.send_cmd(MpvCmd::SetMute(muted));
     }
 
     pub fn set_speed(&self, speed: f64) {
         if speed.is_finite() {
             let clamped = speed.clamp(0.25, 4.0);
-            self.snapshot.lock().speed = clamped;
+            update_snapshot(&self.snapshot, &self.snap_gen, |s| s.speed = clamped);
             self.send_cmd(MpvCmd::SetSpeed(clamped));
         }
     }
@@ -411,11 +441,22 @@ impl Drop for MpvEngine {
     }
 }
 
+fn update_snapshot(
+    snapshot: &Mutex<Arc<MpvSnapshot>>,
+    snap_gen: &AtomicU64,
+    f: impl FnOnce(&mut MpvSnapshot),
+) {
+    let mut guard = snapshot.lock();
+    f(Arc::make_mut(&mut *guard));
+    snap_gen.fetch_add(1, Ordering::Release);
+}
+
 fn run_cmd_loop(
     lib: Arc<MpvLib>,
     handle: SendMpvHandle,
     rx: mpsc::Receiver<MpvCmd>,
-    snapshot: Arc<Mutex<MpvSnapshot>>,
+    snapshot: Arc<Mutex<Arc<MpvSnapshot>>>,
+    snap_gen: Arc<AtomicU64>,
     shutdown_flag: Arc<AtomicBool>,
     egui_ctx: egui::Context,
 ) {
@@ -423,7 +464,7 @@ fn run_cmd_loop(
         if shutdown_flag.load(Ordering::Acquire) {
             break;
         }
-        execute_cmd(&lib, handle.0, cmd, &snapshot, &egui_ctx);
+        execute_cmd(&lib, handle.0, cmd, &snapshot, &snap_gen, &egui_ctx);
     }
 }
 
@@ -431,11 +472,14 @@ fn execute_cmd(
     lib: &MpvLib,
     handle: *mut MpvHandle,
     cmd: MpvCmd,
-    snapshot: &Mutex<MpvSnapshot>,
+    snapshot: &Mutex<Arc<MpvSnapshot>>,
+    snap_gen: &AtomicU64,
     egui_ctx: &egui::Context,
 ) {
     match cmd {
-        MpvCmd::LoadMedia(req) => execute_load_media(lib, handle, req, snapshot, egui_ctx),
+        MpvCmd::LoadMedia(req) => {
+            execute_load_media(lib, handle, req, snapshot, snap_gen, egui_ctx)
+        }
         MpvCmd::SetPaused(paused) => {
             if let Err(err) = lib.set_property_flag(handle, "pause", paused) {
                 tracing::warn!("mpv set pause failed: {err}");
@@ -488,7 +532,7 @@ fn execute_cmd(
                 }
                 _ => {
                     let _ = lib.set_property_string(handle, "sid", "no");
-                    snapshot.lock().subtitle_text.clear();
+                    update_snapshot(snapshot, snap_gen, |s| s.subtitle_text.clear());
                     egui_ctx.request_repaint();
                 }
             }
@@ -517,12 +561,13 @@ fn execute_cmd(
             let _ = lib.command(handle, &["stop"]);
             let _ = lib.command(handle, &["change-list", "audio-files", "clr", ""]);
             let _ = lib.command(handle, &["change-list", "sub-files", "clr", ""]);
-            let mut snap = snapshot.lock();
-            snap.buffering = false;
-            snap.seeking = false;
-            snap.file_loaded = false;
-            snap.eof_reached = false;
-            snap.subtitle_text.clear();
+            update_snapshot(snapshot, snap_gen, |snap| {
+                snap.buffering = false;
+                snap.seeking = false;
+                snap.file_loaded = false;
+                snap.eof_reached = false;
+                snap.subtitle_text.clear();
+            });
             egui_ctx.request_repaint();
         }
     }
@@ -546,7 +591,8 @@ fn execute_load_media(
     lib: &MpvLib,
     handle: *mut MpvHandle,
     req: LoadMediaRequest,
-    snapshot: &Mutex<MpvSnapshot>,
+    snapshot: &Mutex<Arc<MpvSnapshot>>,
+    snap_gen: &AtomicU64,
     egui_ctx: &egui::Context,
 ) {
     let eff_speed = if req.is_live {
@@ -560,8 +606,7 @@ fn execute_load_media(
         _ => None,
     };
 
-    {
-        let mut snap = snapshot.lock();
+    update_snapshot(snapshot, snap_gen, |snap| {
         snap.load_gen = req.load_gen;
         snap.time_pos = start_pos.unwrap_or(0.0);
         snap.duration = 0.0;
@@ -576,7 +621,7 @@ fn execute_load_media(
         snap.subtitle_text.clear();
         snap.last_error = None;
         snap.last_error_is_decode = false;
-    }
+    });
     egui_ctx.request_repaint();
 
     let _ = lib.command(handle, &["stop"]);
@@ -619,12 +664,13 @@ fn execute_load_media(
 
     if let Err(err) = lib.command(handle, &["loadfile", &req.url, "replace"]) {
         tracing::error!("mpv loadfile failed: {err}");
-        let mut snap = snapshot.lock();
-        snap.buffering = false;
-        snap.file_loaded = false;
-        snap.error_seq = snap.error_seq.wrapping_add(1);
-        snap.last_error = Some(err);
-        snap.last_error_is_decode = false;
+        update_snapshot(snapshot, snap_gen, |snap| {
+            snap.buffering = false;
+            snap.file_loaded = false;
+            snap.error_seq = snap.error_seq.wrapping_add(1);
+            snap.last_error = Some(err);
+            snap.last_error_is_decode = false;
+        });
         egui_ctx.request_repaint();
     }
 }
@@ -646,12 +692,14 @@ fn apply_caption_style(
 fn run_event_loop(
     lib: Arc<MpvLib>,
     handle: SendMpvHandle,
-    snapshot: Arc<Mutex<MpvSnapshot>>,
+    snapshot: Arc<Mutex<Arc<MpvSnapshot>>>,
+    snap_gen: Arc<AtomicU64>,
+    time_repaint_mode: Arc<AtomicU8>,
     shutdown_flag: Arc<AtomicBool>,
     egui_ctx: egui::Context,
 ) {
     let mut last_decode_err_at: Option<Instant> = None;
-    let mut last_time_repaint_bucket: i64 = -1;
+    let mut last_time_repaint_bucket: (u8, i64) = (0, -1);
     let mut pre_load_http_err_count: u32 = 0;
     let mut pre_load_aborted = false;
 
@@ -696,14 +744,14 @@ fn run_event_loop(
                                         "aborting stream load after {pre_load_http_err_count} initial HTTP errors ({trimmed})"
                                     );
                                     let _ = lib.command(handle.0, &["stop"]);
-                                    let mut snap = snapshot.lock();
-                                    snap.buffering = false;
-                                    snap.seeking = false;
-                                    snap.file_loaded = false;
-                                    snap.error_seq = snap.error_seq.wrapping_add(1);
-                                    snap.last_error = Some(trimmed.to_owned());
-                                    snap.last_error_is_decode = false;
-                                    drop(snap);
+                                    update_snapshot(&snapshot, &snap_gen, |snap| {
+                                        snap.buffering = false;
+                                        snap.seeking = false;
+                                        snap.file_loaded = false;
+                                        snap.error_seq = snap.error_seq.wrapping_add(1);
+                                        snap.last_error = Some(trimmed.to_owned());
+                                        snap.last_error_is_decode = false;
+                                    });
                                     egui_ctx.request_repaint();
                                 }
                             }
@@ -714,36 +762,36 @@ fn run_event_loop(
             MPV_EVENT_START_FILE => {
                 pre_load_http_err_count = 0;
                 pre_load_aborted = false;
-                let mut snap = snapshot.lock();
-                snap.file_loaded = false;
-                snap.eof_reached = false;
-                snap.buffering = true;
-                drop(snap);
+                update_snapshot(&snapshot, &snap_gen, |snap| {
+                    snap.file_loaded = false;
+                    snap.eof_reached = false;
+                    snap.buffering = true;
+                });
                 egui_ctx.request_repaint();
             }
             MPV_EVENT_FILE_LOADED => {
                 pre_load_http_err_count = 0;
                 pre_load_aborted = false;
-                let mut snap = snapshot.lock();
-                snap.file_loaded = true;
-                snap.eof_reached = false;
-                snap.last_error = None;
-                snap.last_error_is_decode = false;
-                drop(snap);
+                update_snapshot(&snapshot, &snap_gen, |snap| {
+                    snap.file_loaded = true;
+                    snap.eof_reached = false;
+                    snap.last_error = None;
+                    snap.last_error_is_decode = false;
+                });
                 egui_ctx.request_repaint();
             }
             MPV_EVENT_VIDEO_RECONFIG => {
                 egui_ctx.request_repaint();
             }
             MPV_EVENT_SEEK => {
-                snapshot.lock().seeking = true;
+                update_snapshot(&snapshot, &snap_gen, |snap| snap.seeking = true);
                 egui_ctx.request_repaint();
             }
             MPV_EVENT_PLAYBACK_RESTART => {
-                let mut snap = snapshot.lock();
-                snap.seeking = false;
-                snap.buffering = false;
-                drop(snap);
+                update_snapshot(&snapshot, &snap_gen, |snap| {
+                    snap.seeking = false;
+                    snap.buffering = false;
+                });
                 egui_ctx.request_repaint();
             }
             MPV_EVENT_END_FILE => {
@@ -751,12 +799,12 @@ fn run_event_loop(
                     let end = unsafe { &*ev.data.cast::<MpvEventEndFile>() };
                     match end.reason {
                         MPV_END_FILE_REASON_EOF => {
-                            let mut snap = snapshot.lock();
-                            snap.eof_reached = true;
-                            snap.buffering = false;
-                            snap.seeking = false;
-                            snap.eof_seq = snap.eof_seq.wrapping_add(1);
-                            drop(snap);
+                            update_snapshot(&snapshot, &snap_gen, |snap| {
+                                snap.eof_reached = true;
+                                snap.buffering = false;
+                                snap.seeking = false;
+                                snap.eof_seq = snap.eof_seq.wrapping_add(1);
+                            });
                             egui_ctx.request_repaint();
                         }
                         MPV_END_FILE_REASON_ERROR => {
@@ -770,22 +818,22 @@ fn run_event_loop(
                                         | MPV_ERROR_VO_INIT_FAILED
                                         | MPV_ERROR_UNSUPPORTED
                                 );
-                            let mut snap = snapshot.lock();
-                            snap.buffering = false;
-                            snap.seeking = false;
-                            snap.file_loaded = false;
-                            snap.error_seq = snap.error_seq.wrapping_add(1);
-                            snap.last_error = Some(err_str);
-                            snap.last_error_is_decode = is_decode;
-                            drop(snap);
+                            update_snapshot(&snapshot, &snap_gen, |snap| {
+                                snap.buffering = false;
+                                snap.seeking = false;
+                                snap.file_loaded = false;
+                                snap.error_seq = snap.error_seq.wrapping_add(1);
+                                snap.last_error = Some(err_str);
+                                snap.last_error_is_decode = is_decode;
+                            });
                             egui_ctx.request_repaint();
                         }
                         MPV_END_FILE_REASON_STOP | MPV_END_FILE_REASON_QUIT => {
-                            let mut snap = snapshot.lock();
-                            snap.buffering = false;
-                            snap.seeking = false;
-                            snap.file_loaded = false;
-                            drop(snap);
+                            update_snapshot(&snapshot, &snap_gen, |snap| {
+                                snap.buffering = false;
+                                snap.seeking = false;
+                                snap.file_loaded = false;
+                            });
                             egui_ctx.request_repaint();
                         }
                         _ => {}
@@ -798,6 +846,8 @@ fn run_event_loop(
                     ev.reply_userdata,
                     prop,
                     &snapshot,
+                    &snap_gen,
+                    &time_repaint_mode,
                     &mut last_time_repaint_bucket,
                 );
                 if should_repaint {
@@ -812,23 +862,41 @@ fn run_event_loop(
 fn handle_property_change(
     prop_id: u64,
     prop: &MpvEventProperty,
-    snapshot: &Mutex<MpvSnapshot>,
-    last_time_repaint_bucket: &mut i64,
+    snapshot: &Mutex<Arc<MpvSnapshot>>,
+    snap_gen: &AtomicU64,
+    time_repaint_mode: &AtomicU8,
+    last_time_repaint_bucket: &mut (u8, i64),
 ) -> bool {
-    let mut snap = snapshot.lock();
+    let mut guard = snapshot.lock();
     match prop_id {
         PROP_TIME_POS => {
             if prop.format == MPV_FORMAT_DOUBLE && !prop.data.is_null() {
                 let val = unsafe { *prop.data.cast::<f64>() };
                 if val.is_finite() {
-                    let prev = snap.time_pos;
-                    snap.time_pos = val.max(0.0);
-                    if snap.file_loaded && !snap.paused && (snap.time_pos - prev).abs() > 0.02 {
-                        snap.buffering = false;
+                    let next_pos = val.max(0.0);
+                    let prev = guard.time_pos;
+                    let clear_buffering =
+                        guard.file_loaded && !guard.paused && (next_pos - prev).abs() > 0.02;
+                    let cleared_buffering = clear_buffering && guard.buffering;
+                    if (next_pos - prev).abs() > 1e-4 || cleared_buffering {
+                        let snap = Arc::make_mut(&mut *guard);
+                        snap.time_pos = next_pos;
+                        if clear_buffering {
+                            snap.buffering = false;
+                        }
+                        snap_gen.fetch_add(1, Ordering::Release);
                     }
-                    let bucket = (snap.time_pos * 10.0) as i64;
-                    if bucket != *last_time_repaint_bucket {
-                        *last_time_repaint_bucket = bucket;
+                    if cleared_buffering {
+                        return true;
+                    }
+                    let mode = time_repaint_mode.load(Ordering::Acquire);
+                    let bucket = match mode {
+                        TIME_REPAINT_4HZ => (next_pos * 4.0) as i64,
+                        TIME_REPAINT_1HZ => next_pos as i64,
+                        _ => return false,
+                    };
+                    if (mode, bucket) != *last_time_repaint_bucket {
+                        *last_time_repaint_bucket = (mode, bucket);
                         return true;
                     }
                 }
@@ -840,52 +908,65 @@ fn handle_property_change(
                 let val = unsafe { *prop.data.cast::<f64>() };
                 if val.is_finite() {
                     let clamped = val.max(0.0);
-                    if (snap.duration - clamped).abs() > 0.01 {
-                        snap.duration = clamped;
+                    if (guard.duration - clamped).abs() > 0.01 {
+                        Arc::make_mut(&mut *guard).duration = clamped;
+                        snap_gen.fetch_add(1, Ordering::Release);
                         return true;
                     }
                 }
-            } else if prop.format == MPV_FORMAT_NONE && snap.duration != 0.0 {
-                snap.duration = 0.0;
+            } else if prop.format == MPV_FORMAT_NONE && guard.duration != 0.0 {
+                Arc::make_mut(&mut *guard).duration = 0.0;
+                snap_gen.fetch_add(1, Ordering::Release);
                 return true;
             }
             false
         }
-        PROP_PAUSE => read_flag(prop).is_some_and(|v| update_eq(&mut snap.paused, v)),
-        PROP_PAUSED_FOR_CACHE => read_flag(prop).is_some_and(|v| update_eq(&mut snap.buffering, v)),
-        PROP_CORE_IDLE => read_flag(prop).is_some_and(|v| update_eq(&mut snap.core_idle, v)),
+        PROP_PAUSE => read_flag(prop).is_some_and(|v| {
+            update_snap_eq(&mut guard, snap_gen, |s| &s.paused, |s| &mut s.paused, v)
+        }),
+        PROP_PAUSED_FOR_CACHE => read_flag(prop).is_some_and(|v| {
+            update_snap_eq(&mut guard, snap_gen, |s| &s.buffering, |s| &mut s.buffering, v)
+        }),
+        PROP_CORE_IDLE => read_flag(prop).is_some_and(|v| {
+            update_snap_eq(&mut guard, snap_gen, |s| &s.core_idle, |s| &mut s.core_idle, v)
+        }),
         PROP_CACHE_DURATION => {
             if prop.format == MPV_FORMAT_DOUBLE && !prop.data.is_null() {
                 let val = unsafe { *prop.data.cast::<f64>() };
                 if val.is_finite() {
                     let clamped = val.max(0.0);
-                    if (snap.cache_duration - clamped).abs() > 0.25 {
-                        snap.cache_duration = clamped;
-                        return true;
+                    if (guard.cache_duration - clamped).abs() > 0.25 {
+                        Arc::make_mut(&mut *guard).cache_duration = clamped;
+                        snap_gen.fetch_add(1, Ordering::Release);
+                        return time_repaint_mode.load(Ordering::Acquire) >= TIME_REPAINT_4HZ;
                     }
-                    snap.cache_duration = clamped;
                 }
-            } else if prop.format == MPV_FORMAT_NONE {
-                snap.cache_duration = 0.0;
+            } else if prop.format == MPV_FORMAT_NONE && guard.cache_duration != 0.0 {
+                Arc::make_mut(&mut *guard).cache_duration = 0.0;
+                snap_gen.fetch_add(1, Ordering::Release);
             }
             false
         }
         PROP_VOLUME => {
             if prop.format == MPV_FORMAT_DOUBLE && !prop.data.is_null() {
                 let val = unsafe { *prop.data.cast::<f64>() };
-                if val.is_finite() && (snap.volume - val).abs() > 0.05 {
-                    snap.volume = val;
+                if val.is_finite() && (guard.volume - val).abs() > 0.05 {
+                    Arc::make_mut(&mut *guard).volume = val;
+                    snap_gen.fetch_add(1, Ordering::Release);
                     return true;
                 }
             }
             false
         }
-        PROP_MUTE => read_flag(prop).is_some_and(|v| update_eq(&mut snap.muted, v)),
+        PROP_MUTE => read_flag(prop).is_some_and(|v| {
+            update_snap_eq(&mut guard, snap_gen, |s| &s.muted, |s| &mut s.muted, v)
+        }),
         PROP_SPEED => {
             if prop.format == MPV_FORMAT_DOUBLE && !prop.data.is_null() {
                 let val = unsafe { *prop.data.cast::<f64>() };
-                if val.is_finite() && (snap.speed - val).abs() > 0.005 {
-                    snap.speed = val;
+                if val.is_finite() && (guard.speed - val).abs() > 0.005 {
+                    Arc::make_mut(&mut *guard).speed = val;
+                    snap_gen.fetch_add(1, Ordering::Release);
                     return true;
                 }
             }
@@ -893,26 +974,48 @@ fn handle_property_change(
         }
         PROP_VIDEO_W => {
             let val = read_i64(prop).unwrap_or(0).max(0);
-            update_eq(&mut snap.video_w, val)
+            update_snap_eq(&mut guard, snap_gen, |s| &s.video_w, |s| &mut s.video_w, val)
         }
         PROP_VIDEO_H => {
             let val = read_i64(prop).unwrap_or(0).max(0);
-            update_eq(&mut snap.video_h, val)
+            update_snap_eq(&mut guard, snap_gen, |s| &s.video_h, |s| &mut s.video_h, val)
         }
         PROP_VIDEO_CODEC => {
             let val = read_string(prop).unwrap_or_default();
-            update_eq(&mut snap.video_codec, val)
+            update_snap_eq(
+                &mut guard,
+                snap_gen,
+                |s| &s.video_codec,
+                |s| &mut s.video_codec,
+                val,
+            )
         }
         PROP_AUDIO_CODEC => {
             let val = read_string(prop).unwrap_or_default();
-            update_eq(&mut snap.audio_codec, val)
+            update_snap_eq(
+                &mut guard,
+                snap_gen,
+                |s| &s.audio_codec,
+                |s| &mut s.audio_codec,
+                val,
+            )
         }
         PROP_SUB_TEXT => {
             let val = read_string(prop).unwrap_or_default();
-            update_eq(&mut snap.subtitle_text, val)
+            update_snap_eq(
+                &mut guard,
+                snap_gen,
+                |s| &s.subtitle_text,
+                |s| &mut s.subtitle_text,
+                val,
+            )
         }
-        PROP_EOF_REACHED => read_flag(prop).is_some_and(|v| update_eq(&mut snap.eof_reached, v)),
-        PROP_SEEKING => read_flag(prop).is_some_and(|v| update_eq(&mut snap.seeking, v)),
+        PROP_EOF_REACHED => read_flag(prop).is_some_and(|v| {
+            update_snap_eq(&mut guard, snap_gen, |s| &s.eof_reached, |s| &mut s.eof_reached, v)
+        }),
+        PROP_SEEKING => read_flag(prop).is_some_and(|v| {
+            update_snap_eq(&mut guard, snap_gen, |s| &s.seeking, |s| &mut s.seeking, v)
+        }),
         _ => false,
     }
 }
@@ -959,9 +1062,16 @@ fn cstr_lossy(ptr: *const c_char) -> String {
         .into_owned()
 }
 
-fn update_eq<T: PartialEq>(slot: &mut T, value: T) -> bool {
-    if *slot != value {
-        *slot = value;
+fn update_snap_eq<T: PartialEq>(
+    guard: &mut Arc<MpvSnapshot>,
+    snap_gen: &AtomicU64,
+    get: impl FnOnce(&MpvSnapshot) -> &T,
+    get_mut: impl FnOnce(&mut MpvSnapshot) -> &mut T,
+    value: T,
+) -> bool {
+    if *get(guard) != value {
+        *get_mut(Arc::make_mut(guard)) = value;
+        snap_gen.fetch_add(1, Ordering::Release);
         true
     } else {
         false

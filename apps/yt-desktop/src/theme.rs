@@ -189,10 +189,32 @@ pub fn apply_theme(ctx: &egui::Context, is_light: bool, ui_scale: u16) {
 
 pub fn install_fonts(ctx: &egui::Context) {
     let mut fonts = FontDefinitions::default();
-    let mut inserted_primary = Vec::new();
-    let mut inserted_fallbacks = Vec::new();
+    let primary = load_first_font(&mut fonts, system_font_candidates());
+    let monospace = load_first_font(&mut fonts, system_monospace_font_candidates());
 
-    for &(name, path, is_primary) in system_font_candidates() {
+    if let Some(ref primary_name) = primary
+        && let Some(prop) = fonts.families.get_mut(&FontFamily::Proportional)
+    {
+        prop.insert(0, primary_name.clone());
+    }
+
+    if let Some(mono_name) = monospace
+        && let Some(mono) = fonts.families.get_mut(&FontFamily::Monospace)
+    {
+        mono.insert(0, mono_name);
+        if let Some(primary_name) = primary {
+            mono.push(primary_name);
+        }
+    }
+
+    ctx.set_fonts(fonts);
+}
+
+fn load_first_font(
+    fonts: &mut FontDefinitions,
+    candidates: &[(&'static str, &'static str)],
+) -> Option<String> {
+    for &(name, path) in candidates {
         let Ok(bytes) = std::fs::read(path) else {
             continue;
         };
@@ -202,42 +224,21 @@ pub fn install_fonts(ctx: &egui::Context) {
         fonts
             .font_data
             .insert(name.to_owned(), Arc::new(FontData::from_owned(bytes)));
-        if is_primary {
-            inserted_primary.push(name.to_owned());
-        } else {
-            inserted_fallbacks.push(name.to_owned());
-        }
+        return Some(name.to_owned());
     }
-
-    if let Some(prop) = fonts.families.get_mut(&FontFamily::Proportional) {
-        for (idx, name) in inserted_primary.iter().enumerate() {
-            prop.insert(idx, name.clone());
-        }
-        let fallback_insert_at = inserted_primary.len().min(prop.len());
-        for (offset, name) in inserted_fallbacks.iter().enumerate() {
-            prop.insert(fallback_insert_at + offset, name.clone());
-        }
-    }
-
-    if let Some(mono) = fonts.families.get_mut(&FontFamily::Monospace) {
-        for name in inserted_primary.iter().chain(inserted_fallbacks.iter()) {
-            mono.push(name.clone());
-        }
-    }
-
-    ctx.set_fonts(fonts);
+    None
 }
 
-fn system_font_candidates() -> &'static [(&'static str, &'static str, bool)] {
+fn system_font_candidates() -> &'static [(&'static str, &'static str)] {
     #[cfg(target_os = "windows")]
     {
         // Load only the compact primary UI font; egui_system_font_provider resolves
         // CJK and emoji glyphs on demand via DirectWrite without duplicating multi-MB .ttc files.
-        &[("sys_segoe_ui", r"C:\Windows\Fonts\segoeui.ttf", true)]
+        &[("sys_segoe_ui", r"C:\Windows\Fonts\segoeui.ttf")]
     }
     #[cfg(target_os = "macos")]
     {
-        &[("sys_sfns", "/System/Library/Fonts/SFNS.ttf", true)]
+        &[("sys_sfns", "/System/Library/Fonts/SFNS.ttf")]
     }
     #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
     {
@@ -245,12 +246,51 @@ fn system_font_candidates() -> &'static [(&'static str, &'static str, bool)] {
             (
                 "sys_noto_sans",
                 "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
-                true,
             ),
+            ("sys_noto_sans", "/usr/share/fonts/noto/NotoSans-Regular.ttf"),
             (
                 "sys_dejavu_sans",
                 "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-                true,
+            ),
+            ("sys_dejavu_sans", "/usr/share/fonts/TTF/DejaVuSans.ttf"),
+            (
+                "sys_liberation_sans",
+                "/usr/share/fonts/liberation-sans/LiberationSans-Regular.ttf",
+            ),
+        ]
+    }
+}
+
+fn system_monospace_font_candidates() -> &'static [(&'static str, &'static str)] {
+    #[cfg(target_os = "windows")]
+    {
+        &[("sys_consolas", r"C:\Windows\Fonts\consola.ttf")]
+    }
+    #[cfg(target_os = "macos")]
+    {
+        &[
+            ("sys_sfns_mono", "/System/Library/Fonts/SFNSMono.ttf"),
+            ("sys_menlo", "/System/Library/Fonts/Menlo.ttc"),
+        ]
+    }
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+    {
+        &[
+            (
+                "sys_dejavu_mono",
+                "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
+            ),
+            (
+                "sys_dejavu_mono",
+                "/usr/share/fonts/TTF/DejaVuSansMono.ttf",
+            ),
+            (
+                "sys_dejavu_mono",
+                "/usr/share/fonts/dejavu-sans-mono-fonts/DejaVuSansMono.ttf",
+            ),
+            (
+                "sys_liberation_mono",
+                "/usr/share/fonts/liberation-mono/LiberationMono-Regular.ttf",
             ),
         ]
     }

@@ -350,7 +350,7 @@ impl ShellState {
         } else {
             SIDEBAR_EXPANDED_WIDTH
         };
-        let cur = env.nav.current();
+        let cur = env.nav.current().clone();
 
         let panel_resp = egui::Panel::left(Id::unique("yt_sidebar"))
             .exact_size(width)
@@ -824,9 +824,13 @@ impl ShellState {
         let nav_id = env.nav.current_nav_id();
         if nav_id != self.last_nav_id {
             self.last_nav_id = nav_id;
-            if let Route::Search { query, .. } = env.nav.current()
-                && env.nav.search_input != query
-            {
+            let new_query = match env.nav.current() {
+                Route::Search { query, .. } if env.nav.search_input != *query => {
+                    Some(query.clone())
+                }
+                _ => None,
+            };
+            if let Some(query) = new_query {
                 env.nav.search_input = query;
                 self.suggests.clear();
             }

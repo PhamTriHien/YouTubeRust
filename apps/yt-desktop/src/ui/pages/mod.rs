@@ -59,7 +59,7 @@ impl PagesState {
         cards: &mut CardsState,
         env: &mut UiEnv<'_>,
     ) {
-        let route = env.nav.current();
+        let route = env.nav.current().clone();
         match route {
             Route::Home => self.home.show(ui, cards, env),
             Route::Shorts { video_id } => {

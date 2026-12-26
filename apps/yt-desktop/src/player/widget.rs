@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::time::{Duration, Instant};
 
 use eframe::egui::{
@@ -24,6 +25,14 @@ use super::{
 
 fn full_uv() -> Rect {
     Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0))
+}
+
+fn active_poster_url(queue: &QueueState) -> Cow<'_, str> {
+    match queue.active.as_ref() {
+        Some(a) if !a.video.thumbnail.is_empty() => Cow::Borrowed(&a.video.thumbnail),
+        Some(a) => Cow::Owned(default_thumb(&a.video.id)),
+        None => Cow::Borrowed(""),
+    }
 }
 
 const SB_SUBMIT_CATS: &[&str] = &[
@@ -70,19 +79,6 @@ pub fn paint_stage(
     }
 
     let painter = ui.painter().with_clip_rect(rect);
-    painter.rect_filled(rect, rounding, Color32::BLACK);
-
-    let poster_url = queue
-        .active
-        .as_ref()
-        .map(|a| {
-            if a.video.thumbnail.is_empty() {
-                default_thumb(&a.video.id)
-            } else {
-                a.video.thumbnail.clone()
-            }
-        })
-        .unwrap_or_default();
 
     let is_live = ctrl.is_live(queue);
     let dur = ctrl.duration(queue);
@@ -90,14 +86,25 @@ pub fn paint_stage(
 
     // Paint live video frame or audio-only poster backdrop.
     if ctrl.mpv_error().is_none() && !queue.audio_only {
-        let rendered = ctrl
-            .surface
-            .as_mut()
-            .is_some_and(|s| s.paint_video(ui, frame, rect, corner_radius));
-        if (!rendered || ctrl.loading || !ctrl.snapshot().file_loaded) && !poster_url.is_empty() {
-            paint_cover_image(&painter, &ctx, images, &poster_url, rect, rounding, Color32::WHITE);
+        let rendered = ctrl.paint_surface_video(ui, frame, rect, corner_radius);
+        if !rendered || ctrl.loading || !ctrl.snapshot().file_loaded {
+            painter.rect_filled(rect, rounding, Color32::BLACK);
+            let poster_url = active_poster_url(queue);
+            if !poster_url.is_empty() {
+                paint_cover_image(
+                    &painter,
+                    &ctx,
+                    images,
+                    &poster_url,
+                    rect,
+                    rounding,
+                    Color32::WHITE,
+                );
+            }
         }
     } else if queue.audio_only {
+        painter.rect_filled(rect, rounding, Color32::BLACK);
+        let poster_url = active_poster_url(queue);
         if !poster_url.is_empty() {
             paint_cover_image(
                 &painter,
@@ -110,6 +117,8 @@ pub fn paint_stage(
             );
         }
         paint_audio_only_pill(&painter, rect, &lang);
+    } else {
+        painter.rect_filled(rect, rounding, Color32::BLACK);
     }
 
     let blocking_overlay = ctrl.mpv_error().is_some()
@@ -229,11 +238,6 @@ pub fn paint_mini_player(
     let vid = active.video.id.clone();
     let pl = active.playlist_id.clone();
     let title = active.video.title.clone();
-    let poster_url = if active.video.thumbnail.is_empty() {
-        default_thumb(&vid)
-    } else {
-        active.video.thumbnail.clone()
-    };
     let lang = settings.ui_language.clone();
     let is_live = ctrl.is_live(queue);
     let dur = ctrl.duration(queue);
@@ -250,12 +254,7 @@ pub fn paint_mini_player(
         .fill(palette.bg_surface)
         .stroke(Stroke::new(1.0, palette.border))
         .corner_radius(CornerRadius::same(12))
-        .shadow(Shadow {
-            offset: [0, 8],
-            blur: 24,
-            spread: 0,
-            color: Color32::from_black_alpha(120),
-        })
+        .shadow(Shadow::NONE)
         .inner_margin(Margin::ZERO);
 
     egui::Area::new(egui::Id::unique("yt_mini_player"))
@@ -328,26 +327,26 @@ pub fn paint_mini_player(
                 let (vid_rect, vid_resp) =
                     ui.allocate_exact_size(vec2(card_w, video_h), Sense::click());
                 let vp = ui.painter().with_clip_rect(vid_rect);
-                vp.rect_filled(vid_rect, CornerRadius::ZERO, Color32::BLACK);
                 if ctrl.mpv_error().is_none() && !queue.audio_only {
-                    let rendered = ctrl
-                        .surface
-                        .as_mut()
-                        .is_some_and(|s| s.paint_video(ui, frame, vid_rect, 0.0));
-                    if (!rendered || ctrl.loading || !ctrl.snapshot().file_loaded)
-                        && !poster_url.is_empty()
-                    {
-                        paint_cover_image(
-                            &vp,
-                            ctx,
-                            images,
-                            &poster_url,
-                            vid_rect,
-                            CornerRadius::ZERO,
-                            Color32::WHITE,
-                        );
+                    let rendered = ctrl.paint_surface_video(ui, frame, vid_rect, 0.0);
+                    if !rendered || ctrl.loading || !ctrl.snapshot().file_loaded {
+                        vp.rect_filled(vid_rect, CornerRadius::ZERO, Color32::BLACK);
+                        let poster_url = active_poster_url(queue);
+                        if !poster_url.is_empty() {
+                            paint_cover_image(
+                                &vp,
+                                ctx,
+                                images,
+                                &poster_url,
+                                vid_rect,
+                                CornerRadius::ZERO,
+                                Color32::WHITE,
+                            );
+                        }
                     }
                 } else {
+                    vp.rect_filled(vid_rect, CornerRadius::ZERO, Color32::BLACK);
+                    let poster_url = active_poster_url(queue);
                     if !poster_url.is_empty() {
                         paint_cover_image(
                             &vp,
@@ -1453,7 +1452,7 @@ fn paint_control_bar(
     let chapter_title = queue
         .active
         .as_ref()
-        .and_then(|a| active_chapter_title(a.watch.as_ref(), cur))
+        .and_then(|a| active_chapter_title(a.watch.as_deref(), cur))
         .map(str::to_string);
 
     let has_prev = is_shorts || queue.has_prev_track();
@@ -1837,7 +1836,7 @@ fn paint_seekbar(
     let painter = ui.painter();
 
     // YouTube heatmap curve painted directly above the seekbar track.
-    if let Some(watch) = queue.active.as_ref().and_then(|a| a.watch.as_ref())
+    if let Some(watch) = queue.active.as_ref().and_then(|a| a.watch.as_deref())
         && !watch.heatmap.is_empty()
         && !is_live
     {
@@ -1882,7 +1881,7 @@ fn paint_seekbar(
         && dur > 0.0
         && let Some(active) = queue.active.as_ref()
     {
-        for seg in &active.segments {
+        for seg in active.segments.iter() {
             let act = settings
                 .sb_actions
                 .get(&seg.category)
@@ -1913,7 +1912,7 @@ fn paint_seekbar(
 
     // Chapter tick separators.
     if dur > 0.0
-        && let Some(watch) = queue.active.as_ref().and_then(|a| a.watch.as_ref())
+        && let Some(watch) = queue.active.as_ref().and_then(|a| a.watch.as_deref())
     {
         for ch in &watch.chapters {
             if ch.start > 0.5 && ch.start < dur - 0.5 {
@@ -2025,13 +2024,13 @@ fn paint_seek_preview_tooltip(
     let ch_text = queue
         .active
         .as_ref()
-        .and_then(|a| active_chapter_title(a.watch.as_ref(), hover_secs))
+        .and_then(|a| active_chapter_title(a.watch.as_deref(), hover_secs))
         .map(str::to_string);
 
     let sb_frame = queue
         .active
         .as_ref()
-        .and_then(|a| a.stream.as_ref())
+        .and_then(|a| a.stream.as_deref())
         .and_then(|s| s.storyboard.as_ref())
         .and_then(|sb| {
             if ctrl.storyboard_sheets.is_empty() || sb.cols == 0 || sb.rows == 0 {

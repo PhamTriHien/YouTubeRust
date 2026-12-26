@@ -1,4 +1,5 @@
 use std::any::Any;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use eframe::egui::{
@@ -41,7 +42,7 @@ enum ShortsEvent {
         video_id: String,
         epoch: u64,
         auth_ver: u64,
-        res: Result<Box<WatchInfo>, String>,
+        res: Result<Arc<WatchInfo>, String>,
     },
     SubscribedDone {
         video_id: String,
@@ -229,7 +230,7 @@ impl ShortsPageState {
                     && let Some(active) = env.queue.active.as_mut()
                     && active.video.id == *video_id
                 {
-                    active.watch = Some(fresh.as_ref().clone());
+                    active.watch = Some(Arc::clone(fresh));
                     self.synced_vid = None;
                 }
             }
@@ -321,15 +322,14 @@ impl ShortsPageState {
         }
 
         let cur_short_id = cur_short.as_ref().map(|v| v.id.clone()).unwrap_or_default();
-        let active_media = env
+        let active_ref = env
             .queue
             .active
             .as_ref()
-            .filter(|a| a.video.id == cur_short_id)
-            .cloned();
-        let watch = active_media.as_ref().and_then(|a| a.watch.clone());
-        let stream = active_media.as_ref().and_then(|a| a.stream.clone());
-        let ryd = active_media.as_ref().and_then(|a| a.ryd.clone());
+            .filter(|a| a.video.id == cur_short_id);
+        let watch = active_ref.and_then(|a| a.watch.as_ref().map(Arc::clone));
+        let stream = active_ref.and_then(|a| a.stream.as_ref().map(Arc::clone));
+        let ryd = active_ref.and_then(|a| a.ryd.clone());
 
         let display_title = watch
             .as_ref()
@@ -503,7 +503,7 @@ impl ShortsPageState {
                 pos2(total_rect.max.x - drawer_w, total_rect.top() + 10.0),
                 pos2(total_rect.max.x - 10.0, total_rect.bottom() - 10.0),
             );
-            self.render_comments_drawer(ui, drawer_rect, &cur_short_id, watch.as_ref(), env);
+            self.render_comments_drawer(ui, drawer_rect, &cur_short_id, watch.as_deref(), env);
         }
     }
 
@@ -769,14 +769,14 @@ impl ShortsPageState {
         let Some(short_id) = self.list.get(self.cur_idx).map(|v| v.id.clone()) else {
             return;
         };
-        let active_snap = env
+        let watch = match env
             .queue
             .active
             .as_ref()
             .filter(|a| a.video.id == short_id)
-            .cloned();
-        let Some(active) = active_snap else {
-            return;
+        {
+            Some(a) => a.watch.as_ref().map(Arc::clone),
+            None => return,
         };
 
         let auth_ver = env.auth.version;
@@ -798,7 +798,7 @@ impl ShortsPageState {
                         .yt
                         .watch_next(&vid, None)
                         .await
-                        .map(Box::new)
+                        .map(Arc::new)
                         .map_err(|e| e.to_string());
                     svc.emit(AppEvent::Custom(Box::new(
                         ShortsEvent::WatchMetaRefreshed {
@@ -814,7 +814,7 @@ impl ShortsPageState {
         }
 
         let sync_key = (short_id.clone(), auth_ver);
-        if let Some(w) = &active.watch {
+        if let Some(w) = &watch {
             if self.synced_vid.as_ref() != Some(&sync_key) {
                 self.synced_vid = Some(sync_key);
                 if env.auth.signed_in {

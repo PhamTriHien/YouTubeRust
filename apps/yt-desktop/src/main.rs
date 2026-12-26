@@ -24,7 +24,8 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
-use tracing_subscriber::EnvFilter;
+use tracing_subscriber::filter::Targets;
+use tracing_subscriber::prelude::*;
 use yt_core::YtClient;
 use yt_proxy::StreamProxy;
 use yt_services::{InstalledAction, ServicesClient, UpdateCheckOutcome};
@@ -333,25 +334,27 @@ impl YouTubeDesktopApp {
             self.last_applied_theme = desired;
         }
 
-        let desired_title = self
+        let title_prefix = self
             .queue
             .active
             .as_ref()
             .map(|a| {
-                let t = a
-                    .watch
-                    .as_ref()
+                a.watch
+                    .as_deref()
                     .map(|w| w.title.as_str())
                     .filter(|s| !s.is_empty())
-                    .unwrap_or(&a.video.title);
-                if t.is_empty() {
-                    "YouTubeRust".to_string()
-                } else {
-                    format!("{t} - YouTubeRust")
-                }
+                    .unwrap_or(a.video.title.as_str())
             })
-            .unwrap_or_else(|| "YouTubeRust".to_string());
-        if desired_title != self.last_title {
+            .filter(|s| !s.is_empty());
+        let title_matches = match title_prefix {
+            Some(t) => self.last_title.strip_suffix(" - YouTubeRust") == Some(t),
+            None => self.last_title == "YouTubeRust",
+        };
+        if !title_matches {
+            let desired_title = match title_prefix {
+                Some(t) => format!("{t} - YouTubeRust"),
+                None => "YouTubeRust".to_string(),
+            };
             self.last_title = desired_title.clone();
             ctx.send_viewport_cmd(egui::ViewportCommand::Title(desired_title));
         }
@@ -424,9 +427,8 @@ impl YouTubeDesktopApp {
             platform::trim_process_memory();
         }
 
-        let cur_route = self.nav.current().clone();
-        if cur_route != self.last_route {
-            self.last_route = cur_route;
+        if *self.nav.current() != self.last_route {
+            self.last_route = self.nav.current().clone();
             self.images.trim_to_budget(6 * 1024 * 1024);
             self.pending_memory_trim_at = Some(Instant::now() + Duration::from_secs(2));
         }
@@ -434,7 +436,7 @@ impl YouTubeDesktopApp {
             && Instant::now() >= trim_at
         {
             self.pending_memory_trim_at = None;
-            platform::trim_process_memory();
+            platform::trim_heap_memory();
         }
     }
 }
@@ -442,9 +444,15 @@ impl YouTubeDesktopApp {
 impl eframe::App for YouTubeDesktopApp {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         let _rt_guard = self.svc.rt.enter();
+        self.images.drain_ready(ctx);
         self.poll_tray_and_close(ctx);
         self.drain_events(ctx);
         self.nav.tick_toast();
+        let minimized = ctx.input(|i| i.viewport().minimized.unwrap_or(false));
+        let occluded = self.hidden_in_tray || minimized;
+        self.player.set_video_visible(
+            !occluded && !self.queue.audio_only && self.queue.active.is_some(),
+        );
         self.player.tick(
             ctx,
             &self.svc,
@@ -458,10 +466,14 @@ impl eframe::App for YouTubeDesktopApp {
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let _rt_guard = self.svc.rt.enter();
-        let video_hidden =
-            self.hidden_in_tray || self.queue.audio_only || self.queue.active.is_none();
+        let minimized = ui.ctx().input(|i| i.viewport().minimized.unwrap_or(false));
+        let occluded = self.hidden_in_tray || minimized;
+        let video_hidden = occluded || self.queue.audio_only || self.queue.active.is_none();
         self.player
             .flush_deferred_memory_tasks(ui, video_hidden, platform::trim_process_memory);
+        if occluded {
+            return;
+        }
         let palette = theme::palette(self.settings.theme == "light");
         let mut env = UiEnv {
             svc: &self.svc,
@@ -499,9 +511,18 @@ fn boot_services() -> Result<BootContext, String> {
         let _ = std::env::set_current_dir(dir);
     }
 
-    let env_filter = EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| EnvFilter::new("info,winit=warn,eframe=warn,egui_glow=warn"));
-    let _ = tracing_subscriber::fmt().with_env_filter(env_filter).try_init();
+    let targets = std::env::var("RUST_LOG")
+        .ok()
+        .and_then(|s| s.parse::<Targets>().ok())
+        .unwrap_or_else(|| {
+            "info,winit=warn,eframe=warn,egui_glow=warn"
+                .parse::<Targets>()
+                .unwrap_or_default()
+        });
+    let _ = tracing_subscriber::registry()
+        .with(tracing_subscriber::fmt::layer().with_ansi(false))
+        .with(targets)
+        .try_init();
 
     let rt = Arc::new(
         tokio::runtime::Builder::new_multi_thread()

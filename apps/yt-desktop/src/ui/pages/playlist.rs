@@ -955,7 +955,7 @@ impl PlaylistPageState {
                         palette.text_muted,
                     );
 
-                    let prev_route = env.nav.current();
+                    let prev_nav_id = env.nav.current_nav_id();
                     ui.allocate_ui_with_layout(
                         vec2(row_w, 0.0),
                         Layout::top_down(Align::LEFT),
@@ -965,9 +965,8 @@ impl PlaylistPageState {
                         },
                     );
 
-                    let cur_route = env.nav.current();
-                    let opened_this_video = cur_route != prev_route
-                        && match &cur_route {
+                    let opened_this_video = env.nav.current_nav_id() != prev_nav_id
+                        && match env.nav.current() {
                             Route::Watch { video_id, .. } => video_id == &video.id,
                             Route::Shorts {
                                 video_id: Some(sid),
