@@ -62,8 +62,10 @@ struct YouTubeDesktopApp {
     win32_hwnd: Option<isize>,
     last_applied_theme: (bool, u16),
     last_title: String,
+    last_route: state::Route,
     last_geom: WindowGeom,
     geom_dirty_since: Option<Instant>,
+    pending_memory_trim_at: Option<Instant>,
     hidden_in_tray: bool,
     force_quit: bool,
 }
@@ -146,8 +148,10 @@ impl YouTubeDesktopApp {
             tray,
             win32_hwnd,
             last_title: "YouTubeRust".to_string(),
+            last_route: state::Route::Home,
             last_geom: init_geom,
             geom_dirty_since: None,
+            pending_memory_trim_at: Some(Instant::now() + Duration::from_secs(3)),
             hidden_in_tray: false,
             force_quit: false,
         }
@@ -416,6 +420,21 @@ impl YouTubeDesktopApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
             self.hidden_in_tray = true;
+            self.images.clear();
+            platform::trim_process_memory();
+        }
+
+        let cur_route = self.nav.current().clone();
+        if cur_route != self.last_route {
+            self.last_route = cur_route;
+            self.images.trim_to_budget(6 * 1024 * 1024);
+            self.pending_memory_trim_at = Some(Instant::now() + Duration::from_secs(2));
+        }
+        if let Some(trim_at) = self.pending_memory_trim_at
+            && Instant::now() >= trim_at
+        {
+            self.pending_memory_trim_at = None;
+            platform::trim_process_memory();
         }
     }
 }
@@ -439,6 +458,10 @@ impl eframe::App for YouTubeDesktopApp {
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let _rt_guard = self.svc.rt.enter();
+        let video_hidden =
+            self.hidden_in_tray || self.queue.audio_only || self.queue.active.is_none();
+        self.player
+            .flush_deferred_memory_tasks(ui, video_hidden, platform::trim_process_memory);
         let palette = theme::palette(self.settings.theme == "light");
         let mut env = UiEnv {
             svc: &self.svc,
@@ -483,6 +506,8 @@ fn boot_services() -> Result<BootContext, String> {
     let rt = Arc::new(
         tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
+            .max_blocking_threads(4)
+            .thread_keep_alive(Duration::from_secs(3))
             .enable_all()
             .build()
             .map_err(|e| format!("failed to build Tokio runtime: {e}"))?,

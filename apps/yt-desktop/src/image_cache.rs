@@ -8,12 +8,13 @@ use parking_lot::{Mutex, RwLock};
 use tokio::runtime::Runtime;
 use tokio::sync::Semaphore;
 
-const MAX_CACHED_TEXTURES: usize = 72;
-const MAX_CONCURRENT_DOWNLOADS: usize = 8;
+const MAX_CACHED_TEXTURES: usize = 48;
+const MAX_CACHED_BYTES: usize = 10 * 1024 * 1024;
+const MAX_CONCURRENT_DOWNLOADS: usize = 4;
 const FAILURE_TTL: Duration = Duration::from_secs(60);
 const FETCH_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_IMAGE_BYTES: usize = 16 * 1024 * 1024;
-const WIDTH_BUCKETS: &[u32] = &[64, 128, 256, 384, 512, 768, 1024, 1536, 2048];
+const WIDTH_BUCKETS: &[u32] = &[48, 96, 192, 320, 480, 640, 960];
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct CacheKey {
@@ -23,12 +24,14 @@ struct CacheKey {
 
 struct TextureEntry {
     handle: TextureHandle,
+    bytes: usize,
     last_used: u64,
 }
 
 struct CacheInner {
     generation: u64,
     tick: u64,
+    total_bytes: usize,
     textures: HashMap<CacheKey, TextureEntry>,
     in_flight: HashSet<CacheKey>,
     failed: HashMap<CacheKey, Instant>,
@@ -40,6 +43,7 @@ impl CacheInner {
         Self {
             generation: 0,
             tick: 0,
+            total_bytes: 0,
             textures: HashMap::new(),
             in_flight: HashSet::new(),
             failed: HashMap::new(),
@@ -52,8 +56,23 @@ impl CacheInner {
         self.tick
     }
 
-    fn evict_if_needed(&mut self) {
-        while self.textures.len() > MAX_CACHED_TEXTURES {
+    fn insert_texture(&mut self, key: CacheKey, handle: TextureHandle, bytes: usize) {
+        let ts = self.next_tick();
+        if let Some(prev) = self.textures.insert(
+            key,
+            TextureEntry {
+                handle,
+                bytes,
+                last_used: ts,
+            },
+        ) {
+            self.total_bytes = self.total_bytes.saturating_sub(prev.bytes);
+        }
+        self.total_bytes = self.total_bytes.saturating_add(bytes);
+    }
+
+    fn evict_to(&mut self, max_textures: usize, max_bytes: usize) {
+        while self.textures.len() > max_textures || self.total_bytes > max_bytes {
             let oldest_key = self
                 .textures
                 .iter()
@@ -62,8 +81,14 @@ impl CacheInner {
             let Some(key) = oldest_key else {
                 break;
             };
-            self.textures.remove(&key);
+            if let Some(removed) = self.textures.remove(&key) {
+                self.total_bytes = self.total_bytes.saturating_sub(removed.bytes);
+            }
         }
+    }
+
+    fn evict_if_needed(&mut self) {
+        self.evict_to(MAX_CACHED_TEXTURES, MAX_CACHED_BYTES);
     }
 }
 
@@ -190,26 +215,33 @@ impl ImageCache {
         }
 
         let color_image = decode_color_image(bytes, bucket).ok()?;
+        let byte_size = image_rgba_bytes(&color_image);
         let tex_name = format!("local:{key}@{bucket}");
         let handle = ctx.load_texture(tex_name, color_image, TextureOptions::LINEAR);
         let id = handle.id();
 
         let mut inner = self.inner.lock();
-        let ts = inner.next_tick();
-        inner
-            .textures
-            .insert(cache_key, TextureEntry { handle, last_used: ts });
+        inner.insert_texture(cache_key, handle, byte_size);
         inner.evict_if_needed();
         Some(id)
+    }
+
+    pub fn trim_to_budget(&self, max_bytes: usize) {
+        let mut inner = self.inner.lock();
+        inner.evict_to(MAX_CACHED_TEXTURES, max_bytes);
+        inner.failed.retain(|_, at| at.elapsed() < FAILURE_TTL);
     }
 
     pub fn clear(&self) {
         let mut inner = self.inner.lock();
         inner.generation = inner.generation.wrapping_add(1);
+        inner.total_bytes = 0;
         inner.textures.clear();
+        inner.textures.shrink_to_fit();
         inner.in_flight.clear();
         inner.failed.clear();
         inner.ready.clear();
+        inner.ready.shrink_to_fit();
     }
 
     fn drain_ready(&self, ctx: &egui::Context) {
@@ -221,24 +253,27 @@ impl ImageCache {
             std::mem::take(&mut inner.ready)
         };
 
-        let uploaded: Vec<(CacheKey, TextureHandle)> = pending
+        let uploaded: Vec<(CacheKey, TextureHandle, usize)> = pending
             .into_iter()
             .map(|(key, image)| {
+                let byte_size = image_rgba_bytes(&image);
                 let name = format!("img:{}@{}", key.url, key.max_width);
                 let handle = ctx.load_texture(name, image, TextureOptions::LINEAR);
-                (key, handle)
+                (key, handle, byte_size)
             })
             .collect();
 
         let mut inner = self.inner.lock();
-        for (key, handle) in uploaded {
-            let ts = inner.next_tick();
-            inner
-                .textures
-                .insert(key, TextureEntry { handle, last_used: ts });
+        for (key, handle, byte_size) in uploaded {
+            inner.insert_texture(key, handle, byte_size);
         }
         inner.evict_if_needed();
     }
+}
+
+fn image_rgba_bytes(image: &ColorImage) -> usize {
+    let [w, h] = image.resolution();
+    w.saturating_mul(h).saturating_mul(4)
 }
 
 fn normalize_image_url(url: &str) -> Option<String> {
@@ -264,7 +299,7 @@ fn bucket_width(max_width: u32) -> u32 {
             return b;
         }
     }
-    2048
+    *WIDTH_BUCKETS.last().unwrap_or(&960)
 }
 
 async fn fetch_and_decode(
@@ -324,7 +359,7 @@ fn decode_color_image(bytes: &[u8], max_width: u32) -> Result<ColorImage, String
     } else {
         decoded
     };
-    let rgba = resized.to_rgba8();
+    let rgba = resized.into_rgba8();
     let size = [rgba.width() as usize, rgba.height() as usize];
     Ok(ColorImage::from_rgba_unmultiplied(size, rgba.as_raw()))
 }
@@ -619,5 +654,16 @@ mod tests {
             )
             .is_none()
         );
+    }
+
+    #[test]
+    fn bucket_width_caps_at_960_and_rgba_bytes_calculates_exact_size() {
+        assert_eq!(bucket_width(0), 0);
+        assert_eq!(bucket_width(32), 48);
+        assert_eq!(bucket_width(320), 320);
+        assert_eq!(bucket_width(1280), 960);
+        assert_eq!(bucket_width(4096), 960);
+        let img = ColorImage::new([10, 20], vec![Color32::BLACK; 200]);
+        assert_eq!(image_rgba_bytes(&img), 800);
     }
 }

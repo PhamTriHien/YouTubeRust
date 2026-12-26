@@ -520,7 +520,7 @@ impl Store {
         }
         let conn = open_checked(&db_path)?;
         conn.execute_batch(&format!(
-            "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA temp_store=MEMORY; PRAGMA busy_timeout=5000; PRAGMA journal_size_limit=1048576; {TABLES}"
+            "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA temp_store=MEMORY; PRAGMA cache_size=-1024; PRAGMA busy_timeout=5000; PRAGMA journal_size_limit=1048576; {TABLES}"
         ))?;
         let user_version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         if user_version < 1 {

@@ -52,6 +52,7 @@ const PROGRESS_SAVE_INTERVAL: Duration = Duration::from_secs(4);
 const STABLE_PLAYBACK_RESET: Duration = Duration::from_secs(30);
 const SINGLE_CLICK_DELAY: Duration = Duration::from_millis(185);
 const UPNEXT_COUNTDOWN_SECS: u8 = 5;
+const MPV_IDLE_TEARDOWN_DELAY: Duration = Duration::from_secs(4);
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct CaptionEntry {
@@ -139,6 +140,8 @@ pub struct PlayerController {
     mpv_init_error: Option<String>,
     lazy_gl: Option<Arc<eframe::glow::Context>>,
     lazy_get_proc_address: Option<gl_surface::GlProcLoader>,
+    mpv_idle_since: Option<Instant>,
+    pending_mpv_teardown: bool,
     snap: MpvSnapshot,
 
     last_loaded_key: (u64, u64),
@@ -243,6 +246,8 @@ impl PlayerController {
             mpv_init_error: None,
             lazy_gl: cc.gl.clone(),
             lazy_get_proc_address: cc.get_proc_address.clone(),
+            mpv_idle_since: None,
+            pending_mpv_teardown: false,
             snap,
             last_loaded_key: (0, 0),
             load_gen: 0,
@@ -806,6 +811,21 @@ impl PlayerController {
             } else {
                 ctx.request_repaint_after(Duration::from_millis(250));
             }
+        }
+
+        // Tear down libmpv after a brief grace period once playback is fully closed.
+        if queue.active.is_none() && self.engine.is_some() && !self.pending_mpv_teardown {
+            let since = *self.mpv_idle_since.get_or_insert_with(Instant::now);
+            if since.elapsed() >= MPV_IDLE_TEARDOWN_DELAY {
+                self.pending_mpv_teardown = true;
+                self.mpv_idle_since = None;
+                ctx.request_repaint();
+            } else {
+                ctx.request_repaint_after(Duration::from_millis(500));
+            }
+        } else if queue.active.is_some() {
+            self.mpv_idle_since = None;
+            self.pending_mpv_teardown = false;
         }
 
         // Detect load epoch or reload tick changes.
@@ -1420,11 +1440,37 @@ impl PlayerController {
 
     pub fn shutdown(&mut self, gl: Option<&eframe::glow::Context>) {
         self.finish_watchtime();
+        self.pending_mpv_teardown = false;
+        self.mpv_idle_since = None;
         if let Some(mut surface) = self.surface.take() {
             surface.shutdown(gl);
         }
         if let Some(mut engine) = self.engine.take() {
             engine.shutdown();
+        }
+    }
+
+    pub fn flush_deferred_memory_tasks(
+        &mut self,
+        ui: &mut egui::Ui,
+        video_hidden: bool,
+        on_teardown_done: impl FnOnce() + Send + 'static,
+    ) {
+        if self.pending_mpv_teardown {
+            self.pending_mpv_teardown = false;
+            self.mpv_idle_since = None;
+            self.finish_watchtime();
+            if let (Some(surface), Some(engine)) = (self.surface.take(), self.engine.take()) {
+                surface.schedule_shutdown_with_engine(engine, ui, on_teardown_done);
+            } else if let Some(mut engine) = self.engine.take() {
+                engine.shutdown();
+                on_teardown_done();
+            }
+            return;
+        }
+
+        if video_hidden && let Some(surface) = self.surface.as_mut() {
+            surface.shrink_if_hidden(ui);
         }
     }
 

@@ -8581,7 +8581,7 @@ dependencies = [
 
 [[package]]
 name = "yt-app"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "base64 0.23.1",
  "chrono",
@@ -8605,7 +8605,7 @@ dependencies = [
 
 [[package]]
 name = "yt-core"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "base64 0.23.1",
  "bytes",
@@ -8627,7 +8627,7 @@ dependencies = [
 
 [[package]]
 name = "yt-desktop"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "base64 0.23.1",
  "chrono",
@@ -8654,7 +8654,7 @@ dependencies = [
 
 [[package]]
 name = "yt-proxy"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "bytes",
  "futures-util",
@@ -8669,7 +8669,7 @@ dependencies = [
 
 [[package]]
 name = "yt-services"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "chrono",
  "crc32fast",
@@ -8690,7 +8690,7 @@ dependencies = [
 
 [[package]]
 name = "yt-store"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "bytes",
  "chrono",

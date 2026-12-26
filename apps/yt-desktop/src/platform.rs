@@ -29,6 +29,31 @@ mod win32_titlebar {
         fn SetForegroundWindow(hwnd: isize) -> i32;
     }
 
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentProcess() -> isize;
+        fn GetProcessHeap() -> isize;
+        fn HeapCompact(h_heap: isize, dw_flags: u32) -> usize;
+        fn SetProcessWorkingSetSize(
+            h_process: isize,
+            dw_minimum_working_set_size: usize,
+            dw_maximum_working_set_size: usize,
+        ) -> i32;
+    }
+
+    pub fn trim_memory() {
+        unsafe {
+            let heap = GetProcessHeap();
+            if heap != 0 {
+                let _ = HeapCompact(heap, 0);
+            }
+            let proc = GetCurrentProcess();
+            if proc != 0 {
+                let _ = SetProcessWorkingSetSize(proc, usize::MAX, usize::MAX);
+            }
+        }
+    }
+
     pub fn bring_to_front(hwnd: isize) {
         if hwnd == 0 {
             return;
@@ -87,6 +112,13 @@ pub fn apply_win32_titlebar_theme(hwnd: isize, is_light: bool) {
     #[cfg(not(target_os = "windows"))]
     {
         let _ = (hwnd, is_light);
+    }
+}
+
+pub fn trim_process_memory() {
+    #[cfg(target_os = "windows")]
+    {
+        win32_titlebar::trim_memory();
     }
 }
 

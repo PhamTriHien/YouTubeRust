@@ -283,15 +283,89 @@ impl GlBackend {
             unsafe { gl.delete_framebuffer(fbo) };
         }
 
-        // Only delete the texture if it was never transferred to egui_glow via
-        // `Frame::register_native_glow_texture`, which takes ownership of deleting it.
+        // Release backing GPU storage before dropping handle; if already registered with
+        // egui_glow, shrink to 16x16 so egui_glow retains a valid minimal handle until exit.
         if let Some(tex) = inner.texture.take()
-            && !inner.texture_registered
             && let Some(gl) = gl
         {
-            unsafe { gl.delete_texture(tex) };
+            unsafe {
+                if inner.texture_registered {
+                    gl.bind_texture(glow::TEXTURE_2D, Some(tex));
+                    gl.tex_image_2d(
+                        glow::TEXTURE_2D,
+                        0,
+                        glow::RGBA8 as i32,
+                        16,
+                        16,
+                        0,
+                        glow::RGBA,
+                        glow::UNSIGNED_BYTE,
+                        glow::PixelUnpackData::Slice(None),
+                    );
+                    gl.bind_texture(glow::TEXTURE_2D, None);
+                } else {
+                    gl.delete_texture(tex);
+                }
+            }
         }
+        inner.fbo_w = 16;
+        inner.fbo_h = 16;
         inner.egui_tex_id = None;
+    }
+
+    fn shrink_fbo_if_large(&mut self, ui: &mut egui::Ui) {
+        let needs_shrink = {
+            let inner = self.inner.lock();
+            !inner.render_ctx.is_null() && (inner.fbo_w > 16 || inner.fbo_h > 16)
+        };
+        if !needs_shrink {
+            return;
+        }
+        let inner_arc = Arc::clone(&self.inner);
+        let cb_rect = egui::Rect::from_min_size(ui.clip_rect().min, egui::vec2(1.0, 1.0));
+        ui.painter().add(egui::PaintCallback {
+            rect: cb_rect,
+            callback: Arc::new(egui_glow::CallbackFn::new(move |_info, painter| {
+                let mut inner = inner_arc.lock();
+                let (Some(fbo), Some(tex)) = (inner.fbo, inner.texture) else {
+                    return;
+                };
+                if inner.fbo_w <= 16 && inner.fbo_h <= 16 {
+                    return;
+                }
+                let gl = painter.gl();
+                unsafe {
+                    gl.bind_texture(glow::TEXTURE_2D, Some(tex));
+                    gl.tex_image_2d(
+                        glow::TEXTURE_2D,
+                        0,
+                        glow::RGBA8 as i32,
+                        16,
+                        16,
+                        0,
+                        glow::RGBA,
+                        glow::UNSIGNED_BYTE,
+                        glow::PixelUnpackData::Slice(None),
+                    );
+                    gl.bind_texture(glow::TEXTURE_2D, None);
+                    gl.bind_framebuffer(glow::FRAMEBUFFER, Some(fbo));
+                    gl.framebuffer_texture_2d(
+                        glow::FRAMEBUFFER,
+                        glow::COLOR_ATTACHMENT0,
+                        glow::TEXTURE_2D,
+                        Some(tex),
+                        0,
+                    );
+                    gl.bind_framebuffer(glow::FRAMEBUFFER, painter.intermediate_fbo());
+                }
+                inner.fbo_w = 16;
+                inner.fbo_h = 16;
+            })),
+        });
+    }
+
+    fn take_gl_cleanup(&mut self) -> Arc<Mutex<GlInner>> {
+        Arc::clone(&self.inner)
     }
 
     fn has_rendered_frame(&self) -> bool {
@@ -710,6 +784,7 @@ impl SwBackend {
 enum SurfaceBackend {
     OpenGl(GlBackend),
     Software(SwBackend),
+    Disposed,
 }
 
 pub struct MpvSurface {
@@ -776,6 +851,7 @@ impl MpvSurface {
         match &mut self.backend {
             SurfaceBackend::OpenGl(gl) => gl.paint_video(ui, frame, rect, corner_radius),
             SurfaceBackend::Software(sw) => sw.paint_video(ui, rect, corner_radius),
+            SurfaceBackend::Disposed => false,
         }
     }
 
@@ -783,6 +859,67 @@ impl MpvSurface {
         match &mut self.backend {
             SurfaceBackend::OpenGl(gl_backend) => gl_backend.shutdown(gl),
             SurfaceBackend::Software(sw_backend) => sw_backend.shutdown(),
+            SurfaceBackend::Disposed => {}
+        }
+        self.backend = SurfaceBackend::Disposed;
+    }
+
+    pub fn shrink_if_hidden(&mut self, ui: &mut egui::Ui) {
+        match &mut self.backend {
+            SurfaceBackend::OpenGl(gl_backend) => gl_backend.shrink_fbo_if_large(ui),
+            SurfaceBackend::Software(sw_backend) => {
+                sw_backend.buffer.blocks.clear();
+                sw_backend.buffer.blocks.shrink_to_fit();
+                sw_backend.texture = None;
+                sw_backend.last_w = 0;
+                sw_backend.last_h = 0;
+            }
+            SurfaceBackend::Disposed => {}
+        }
+    }
+
+    pub fn schedule_shutdown_with_engine(
+        mut self,
+        mut engine: MpvEngine,
+        ui: &mut egui::Ui,
+        on_done: impl FnOnce() + Send + 'static,
+    ) {
+        let backend = std::mem::replace(&mut self.backend, SurfaceBackend::Disposed);
+        match backend {
+            SurfaceBackend::OpenGl(mut gl_backend) => {
+                let inner_arc = gl_backend.take_gl_cleanup();
+                let state = Mutex::new(Some((inner_arc, engine, on_done)));
+                let cb_rect = egui::Rect::from_min_size(ui.clip_rect().min, egui::vec2(1.0, 1.0));
+                ui.painter().add(egui::PaintCallback {
+                    rect: cb_rect,
+                    callback: Arc::new(egui_glow::CallbackFn::new(move |_info, painter| {
+                        let Some((inner_arc, mut eng, done_cb)) = state.lock().take() else {
+                            return;
+                        };
+                        let mut dummy = GlBackend { inner: inner_arc };
+                        dummy.shutdown(Some(painter.gl()));
+                        let _ = std::thread::Builder::new()
+                            .name("mpv-teardown".to_owned())
+                            .spawn(move || {
+                                eng.shutdown();
+                                done_cb();
+                            });
+                    })),
+                });
+            }
+            SurfaceBackend::Software(mut sw_backend) => {
+                sw_backend.shutdown();
+                let _ = std::thread::Builder::new()
+                    .name("mpv-teardown".to_owned())
+                    .spawn(move || {
+                        engine.shutdown();
+                        on_done();
+                    });
+            }
+            SurfaceBackend::Disposed => {
+                engine.shutdown();
+                on_done();
+            }
         }
     }
 
@@ -791,6 +928,7 @@ impl MpvSurface {
         match &self.backend {
             SurfaceBackend::OpenGl(_) => "opengl",
             SurfaceBackend::Software(_) => "software",
+            SurfaceBackend::Disposed => "disposed",
         }
     }
 
@@ -799,6 +937,7 @@ impl MpvSurface {
         match &self.backend {
             SurfaceBackend::OpenGl(gl) => gl.has_rendered_frame(),
             SurfaceBackend::Software(sw) => sw.rendered_any,
+            SurfaceBackend::Disposed => false,
         }
     }
 }
@@ -823,6 +962,7 @@ impl Drop for MpvSurface {
                 }
             }
             SurfaceBackend::Software(sw_backend) => sw_backend.shutdown(),
+            SurfaceBackend::Disposed => {}
         }
     }
 }
