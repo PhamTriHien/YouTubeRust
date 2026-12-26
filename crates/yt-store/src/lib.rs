@@ -60,6 +60,8 @@ pub struct Settings {
     #[serde(default)]
     pub ui_scale: u16,
     pub ambient_mode: bool,
+    #[serde(default)]
+    pub hardware_acceleration: bool,
     pub caption_font_size: u32,
     pub caption_bg_opacity: u32,
     pub minimize_to_tray: bool,
@@ -123,6 +125,7 @@ impl Default for Settings {
             ui_language: "en".into(),
             ui_scale: 0,
             ambient_mode: false,
+            hardware_acceleration: false,
             caption_font_size: 100,
             caption_bg_opacity: 75,
             minimize_to_tray: false,
@@ -207,6 +210,7 @@ pub(crate) fn strip_device_local_settings(s: &Settings) -> Settings {
     let d = Settings::default();
     c.proxy = d.proxy;
     c.ui_scale = d.ui_scale;
+    c.hardware_acceleration = d.hardware_acceleration;
     c.skipped_update_version = d.skipped_update_version;
     c.window_width = d.window_width;
     c.window_height = d.window_height;

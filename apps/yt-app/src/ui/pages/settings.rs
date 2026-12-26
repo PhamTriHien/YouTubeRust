@@ -758,6 +758,31 @@ pub fn SettingsPage() -> Element {
                     },
                 }
             }
+            if cfg!(all(feature = "desktop", target_os = "windows")) {
+                div { class: "setting-row",
+                    span { {crate::i18n::tr(&ui_lang, "Hardware GPU acceleration")} }
+                    input {
+                        class: "toggle-switch",
+                        r#type: "checkbox",
+                        checked: s.hardware_acceleration,
+                        onchange: {
+                            let ctx = ctx.clone();
+                            let ui_lang = ui_lang.clone();
+                            move |e| {
+                                let checked = e.checked();
+                                let next = ctx.apply_settings(|st| {
+                                    st.hardware_acceleration = checked;
+                                });
+                                nav.settings.set(next);
+                                nav.show_toast(
+                                    crate::i18n::tr(&ui_lang, "Restart app to apply GPU setting"),
+                                    false,
+                                );
+                            }
+                        },
+                    }
+                }
+            }
             div { class: "setting-row",
                 span { {crate::i18n::tr(&ui_lang, "Autoplay next video")} }
                 input {

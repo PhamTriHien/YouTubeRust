@@ -308,6 +308,8 @@ pub fn tr_str<'a>(lang: &str, key: &'a str) -> &'a str {
         "Caption font size" => "Cỡ chữ phụ đề",
         "Caption background opacity" => "Độ mờ nền phụ đề",
         "Ambient mode" => "Chế độ ánh sáng nền (Ambient)",
+        "Hardware GPU acceleration" => "Tăng tốc phần cứng GPU",
+        "Restart app to apply GPU setting" => "Khởi động lại app để áp dụng cài đặt GPU",
         "Autoplay next video" => "Tự động phát video kế tiếp",
         "Resume playback position" => "Khôi phục vị trí đang xem",
         "Prefer original audio track" => "Ưu tiên âm thanh gốc",

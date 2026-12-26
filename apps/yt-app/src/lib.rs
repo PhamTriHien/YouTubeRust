@@ -58,7 +58,19 @@ mod win_glass {
 }
 
 #[cfg(all(feature = "desktop", target_os = "windows"))]
-const WINDOWS_WEBVIEW2_ARGS: &str = "--autoplay-policy=no-user-gesture-required --disk-cache-size=33554432 --media-cache-size=16777216 --renderer-process-limit=2 --disable-background-networking --disable-component-update --disable-domain-reliability --disable-sync --disable-translate --metrics-recording-only --no-first-run --disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,BackForwardCache,Translate,OptimizationHints,MediaRouter,EdgeCollections,msEdgeSidebarV2";
+const WINDOWS_WEBVIEW2_ARGS_LOW_RAM: &str = "--autoplay-policy=no-user-gesture-required --disable-gpu --disk-cache-size=33554432 --media-cache-size=16777216 --renderer-process-limit=2 --disable-background-networking --disable-component-update --disable-domain-reliability --disable-sync --disable-translate --metrics-recording-only --no-first-run --disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,BackForwardCache,Translate,OptimizationHints,MediaRouter,EdgeCollections,msEdgeSidebarV2,SkiaGraphite,UseSkiaGraphite";
+
+#[cfg(all(feature = "desktop", target_os = "windows"))]
+const WINDOWS_WEBVIEW2_ARGS_HW_GPU: &str = "--autoplay-policy=no-user-gesture-required --disk-cache-size=33554432 --media-cache-size=16777216 --renderer-process-limit=2 --disable-background-networking --disable-component-update --disable-domain-reliability --disable-sync --disable-translate --metrics-recording-only --no-first-run --disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,BackForwardCache,Translate,OptimizationHints,MediaRouter,EdgeCollections,msEdgeSidebarV2,SkiaGraphite,UseSkiaGraphite";
+
+#[cfg(all(feature = "desktop", target_os = "windows"))]
+fn windows_webview2_args(hardware_acceleration: bool) -> &'static str {
+    if hardware_acceleration {
+        WINDOWS_WEBVIEW2_ARGS_HW_GPU
+    } else {
+        WINDOWS_WEBVIEW2_ARGS_LOW_RAM
+    }
+}
 
 #[cfg(all(feature = "desktop", target_os = "windows"))]
 fn windows_theme_bg_color(is_light: bool) -> (u8, u8, u8, u8) {
@@ -282,6 +294,8 @@ pub fn run() {
     let init_y = settings.window_y;
     let init_max = settings.window_maximized;
     let init_tray = settings.minimize_to_tray;
+    #[cfg(all(feature = "desktop", target_os = "windows"))]
+    let init_hw_accel = settings.hardware_acceleration;
     let app_ctx = AppContext {
         store,
         yt,
@@ -353,7 +367,7 @@ pub fn run() {
         {
             desktop_cfg = desktop_cfg
                 .with_background_color(windows_theme_bg_color(initial_theme == "light"))
-                .with_windows_browser_args(WINDOWS_WEBVIEW2_ARGS);
+                .with_windows_browser_args(windows_webview2_args(init_hw_accel));
         }
         dioxus::LaunchBuilder::desktop()
             .with_context(app_ctx)

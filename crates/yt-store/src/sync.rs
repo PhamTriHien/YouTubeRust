@@ -305,6 +305,7 @@ impl Store {
             match self.update_settings(|cur| {
                 let proxy = cur.proxy.clone();
                 let ui_scale = cur.ui_scale;
+                let hardware_acceleration = cur.hardware_acceleration;
                 let skipped_update_version = cur.skipped_update_version.clone();
                 let window_width = cur.window_width;
                 let window_height = cur.window_height;
@@ -315,6 +316,7 @@ impl Store {
                 *cur = incoming.settings.clone();
                 cur.proxy = proxy;
                 cur.ui_scale = ui_scale;
+                cur.hardware_acceleration = hardware_acceleration;
                 cur.skipped_update_version = skipped_update_version;
                 cur.window_width = window_width;
                 cur.window_height = window_height;

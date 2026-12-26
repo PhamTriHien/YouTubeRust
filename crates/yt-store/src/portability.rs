@@ -48,6 +48,7 @@ pub fn import_settings_bytes(store: &Store, raw: &[u8]) -> Result<()> {
 
     let parsed = settings_from_value(settings_val);
     store.update_settings(|s| {
+        let hardware_acceleration = s.hardware_acceleration;
         let window_width = s.window_width;
         let window_height = s.window_height;
         let window_x = s.window_x;
@@ -55,6 +56,7 @@ pub fn import_settings_bytes(store: &Store, raw: &[u8]) -> Result<()> {
         let window_maximized = s.window_maximized;
         let minimize_to_tray = s.minimize_to_tray;
         *s = parsed;
+        s.hardware_acceleration = hardware_acceleration;
         s.window_width = window_width;
         s.window_height = window_height;
         s.window_x = window_x;
