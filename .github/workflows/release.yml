@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v0.2.0)"
+        description: "Release tag (e.g. v0.2.1)"
         required: false
-        default: "v0.2.0"
+        default: "v0.2.1"
 
 permissions:
   contents: write
@@ -30,7 +30,7 @@ jobs:
           if [[ "${{ github.ref_type }}" == "tag" ]]; then
             TAG="${{ github.ref_name }}"
           else
-            TAG="${{ inputs.tag || 'v0.2.0' }}"
+            TAG="${{ inputs.tag || 'v0.2.1' }}"
           fi
           VERSION="${TAG#v}"
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
@@ -230,9 +230,13 @@ jobs:
       matrix:
         include:
           - arch: arm64
+            mpv_arch: arm64
+            mpv_sha256: 9bb168ec908b4801f4231f411e3278a0aea644a2b03ce375c880d2813ab7f949
             target: aarch64-apple-darwin
             runner: macos-15
           - arch: x86_64
+            mpv_arch: amd64
+            mpv_sha256: a80df4079e8a15db2237993bd4787fdd87ecb1e3c36de5dd832f4e4385f77704
             target: x86_64-apple-darwin
             runner: macos-15-intel
     steps:
@@ -243,10 +247,20 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: ${{ matrix.target }}
-      - name: Install libmpv & dylibbundler
+      - name: Fetch Pinned libmpv dylibs (macOS ${{ matrix.arch }})
+        shell: bash
+        env:
+          MPV_ARCH: ${{ matrix.mpv_arch }}
+          MPV_SHA256: ${{ matrix.mpv_sha256 }}
         run: |
-          brew update
-          brew install mpv dylibbundler
+          set -euo pipefail
+          MPV_TAG="v0.7.3"
+          ARCHIVE="libmpv-libs_${MPV_TAG}_macos-${MPV_ARCH}-video-full.tar.gz"
+          URL="https://github.com/media-kit/libmpv-darwin-build/releases/download/${MPV_TAG}/${ARCHIVE}"
+          mkdir -p mpv-libs
+          curl -fSL --retry 3 --retry-delay 5 -o "mpv-libs/${ARCHIVE}" "${URL}"
+          echo "${MPV_SHA256}  mpv-libs/${ARCHIVE}" | shasum -a 256 -c -
+          tar -xzf "mpv-libs/${ARCHIVE}" -C mpv-libs
       - name: Build macOS Release Binary
         env:
           MACOSX_DEPLOYMENT_TARGET: "11.0"
@@ -257,6 +271,7 @@ jobs:
           RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
           PKG_VERSION: ${{ needs.prepare.outputs.version }}
           MACOS_ARCH: ${{ matrix.arch }}
+          MPV_ARCH: ${{ matrix.mpv_arch }}
           RUST_TARGET: ${{ matrix.target }}
           MACOS_CERT_P12_BASE64: ${{ secrets.MACOS_CERT_P12_BASE64 }}
           MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
@@ -271,15 +286,15 @@ jobs:
 
           cp "target/${RUST_TARGET}/release/yt-desktop" "${APP}/Contents/MacOS/YouTubeRust"
           chmod 0755 "${APP}/Contents/MacOS/YouTubeRust"
+          install_name_tool -add_rpath "@executable_path/../Frameworks" "${APP}/Contents/MacOS/YouTubeRust" 2>/dev/null || true
 
-          MPV_LIB="$(brew --prefix mpv)/lib/libmpv.2.dylib"
-          if [ ! -f "${MPV_LIB}" ]; then
-            MPV_LIB="$(brew --prefix)/lib/libmpv.2.dylib"
-          fi
-          cp -L "${MPV_LIB}" "${APP}/Contents/Frameworks/libmpv.2.dylib"
-          chmod 0755 "${APP}/Contents/Frameworks/libmpv.2.dylib"
-          install_name_tool -id "@executable_path/../Frameworks/libmpv.2.dylib" "${APP}/Contents/Frameworks/libmpv.2.dylib"
-          dylibbundler -of -b -x "${APP}/Contents/Frameworks/libmpv.2.dylib" -d "${APP}/Contents/Frameworks" -p "@executable_path/../Frameworks/"
+          MPV_DIR="mpv-libs/libmpv-libs_v0.7.3_macos-${MPV_ARCH}-video-full"
+          cp -L "${MPV_DIR}/"*.dylib "${APP}/Contents/Frameworks/"
+          for dylib in "${APP}/Contents/Frameworks/"*.dylib; do
+            chmod 0755 "${dylib}"
+            install_name_tool -add_rpath "@loader_path" "${dylib}" 2>/dev/null || true
+          done
+          ln -sf libmpv.dylib "${APP}/Contents/Frameworks/libmpv.2.dylib"
 
           python3 - <<'PY'
           import struct, zlib
@@ -379,13 +394,15 @@ jobs:
             security import "${P12_FILE}" -k "${KEYCHAIN}" -P "${MACOS_CERT_PASSWORD:-}" -T /usr/bin/codesign
             security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "temp-keychain-pass" "${KEYCHAIN}"
             security list-keychains -d user -s "${KEYCHAIN}" login.keychain
-            codesign --force --deep --options runtime --timestamp --sign "${MACOS_SIGN_IDENTITY}" "${APP}/Contents/Frameworks/"*.dylib
+            find "${APP}/Contents/Frameworks" -type f -name '*.dylib' -exec codesign --force --options runtime --timestamp --sign "${MACOS_SIGN_IDENTITY}" {} +
             codesign --force --deep --options runtime --timestamp --sign "${MACOS_SIGN_IDENTITY}" "${APP}"
             rm -f "${P12_FILE}"
           else
-            codesign --force --sign - "${APP}/Contents/Frameworks/"*.dylib
+            find "${APP}/Contents/Frameworks" -type f -name '*.dylib' -exec codesign --force --sign - {} +
             codesign --force --deep --sign - "${APP}"
           fi
+
+          python3 -c 'import ctypes; lib = ctypes.CDLL("dmg-staging/YouTubeRust.app/Contents/Frameworks/libmpv.2.dylib"); v = lib.mpv_client_api_version(); print(f"Verified libmpv API {v>>16}.{v&0xffff}"); assert (v >> 16) >= 2'
 
           ln -s /Applications dmg-staging/Applications
           DMG_PATH="upload/YouTubeRust-${RELEASE_TAG}-macos-${MACOS_ARCH}.dmg"

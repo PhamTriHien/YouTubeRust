@@ -325,6 +325,7 @@ impl MpvLib {
         {
             if let Some(dir) = exe_dir.as_ref() {
                 candidates.push(dir.join("../Frameworks/libmpv.2.dylib"));
+                candidates.push(dir.join("../Frameworks/libmpv.dylib"));
             }
             candidates.push(PathBuf::from("libmpv.2.dylib"));
             candidates.push(PathBuf::from("/opt/homebrew/lib/libmpv.2.dylib"));
