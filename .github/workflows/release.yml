@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v0.2.1)"
+        description: "Release tag (e.g. v0.2.2)"
         required: false
-        default: "v0.2.1"
+        default: "v0.2.2"
 
 permissions:
   contents: write
@@ -30,7 +30,7 @@ jobs:
           if [[ "${{ github.ref_type }}" == "tag" ]]; then
             TAG="${{ github.ref_name }}"
           else
-            TAG="${{ inputs.tag || 'v0.2.1' }}"
+            TAG="${{ inputs.tag || 'v0.2.2' }}"
           fi
           VERSION="${TAG#v}"
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
@@ -224,7 +224,7 @@ jobs:
   build-macos:
     name: Build macOS (${{ matrix.arch }})
     needs: prepare
-    runs-on: ${{ matrix.runner }}
+    runs-on: macos-15-intel
     strategy:
       fail-fast: false
       matrix:
@@ -233,12 +233,10 @@ jobs:
             mpv_arch: arm64
             mpv_sha256: 9bb168ec908b4801f4231f411e3278a0aea644a2b03ce375c880d2813ab7f949
             target: aarch64-apple-darwin
-            runner: macos-15
           - arch: x86_64
             mpv_arch: amd64
             mpv_sha256: a80df4079e8a15db2237993bd4787fdd87ecb1e3c36de5dd832f4e4385f77704
             target: x86_64-apple-darwin
-            runner: macos-15-intel
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -402,7 +400,15 @@ jobs:
             codesign --force --deep --sign - "${APP}"
           fi
 
-          python3 -c 'import ctypes; lib = ctypes.CDLL("dmg-staging/YouTubeRust.app/Contents/Frameworks/libmpv.2.dylib"); v = lib.mpv_client_api_version(); print(f"Verified libmpv API {v>>16}.{v&0xffff}"); assert (v >> 16) >= 2'
+          if [ "$(uname -m)" = "${MACOS_ARCH}" ]; then
+            python3 -c 'import ctypes; lib = ctypes.CDLL("dmg-staging/YouTubeRust.app/Contents/Frameworks/libmpv.2.dylib"); v = lib.mpv_client_api_version(); print(f"Verified libmpv API {v>>16}.{v&0xffff}"); assert (v >> 16) >= 2'
+          else
+            file "${APP}/Contents/MacOS/YouTubeRust" | grep -q "${MACOS_ARCH}"
+            file -L "${APP}/Contents/Frameworks/libmpv.2.dylib" | grep -q "${MACOS_ARCH}"
+            nm -gU "${APP}/Contents/Frameworks/libmpv.2.dylib" | grep -q "_mpv_client_api_version"
+            nm -gU "${APP}/Contents/Frameworks/libmpv.2.dylib" | grep -q "_mpv_render_context_create"
+            ! otool -L "${APP}/Contents/Frameworks/"*.dylib | grep -E "(/opt/homebrew|/usr/local)"
+          fi
 
           ln -s /Applications dmg-staging/Applications
           DMG_PATH="upload/YouTubeRust-${RELEASE_TAG}-macos-${MACOS_ARCH}.dmg"

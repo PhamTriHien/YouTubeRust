@@ -44,10 +44,10 @@ All four files below must advance together in the same release commit before cre
    - Packages both:
      - `YouTubeRust-${RELEASE_TAG}-linux-x86_64.tar.gz` (`youtuberust`, `youtuberust.desktop`, `youtuberust.png`, `LICENSE`)
      - `YouTubeRust-${RELEASE_TAG}-linux-x86_64.deb` (package `youtuberust`, arch `amd64`, installs binary to `/usr/bin/youtuberust`, depends on `libmpv2`, `libgl1`, `libxkbcommon0`).
-4. **`build-macos` (`macos-15` for `arm64`, `macos-15-intel` for `x86_64`)**
-   - Installs `mpv` and `dylibbundler` via Homebrew.
+4. **`build-macos` (`macos-15-intel` for both `arm64` and `x86_64`)**
+   - Downloads and SHA-256 verifies pinned prebuilt `libmpv` dylibs (`media-kit/libmpv-darwin-build` `v0.7.3`) for `arm64` and `amd64`.
    - Targets `aarch64-apple-darwin` and `x86_64-apple-darwin` with `MACOSX_DEPLOYMENT_TARGET=11.0`.
-   - Builds `cargo build --release --bin yt-desktop -p yt-desktop --target <target>`, assembles `YouTubeRust.app` (`CFBundleIdentifier: dev.youtuberust.app`), bundles `libmpv.2.dylib` and its transitive dylibs into `Contents/Frameworks/`, generates `AppIcon.icns`, and signs all bundled frameworks and the app bundle with Developer ID or ad-hoc (`codesign --force --deep --sign -`).
+   - Builds `cargo build --release --bin yt-desktop -p yt-desktop --target <target>`, assembles `YouTubeRust.app` (`CFBundleIdentifier: dev.youtuberust.app`), bundles `libmpv.dylib` (`libmpv.2.dylib` symlink) and its transitive dylibs into `Contents/Frameworks/` with `@loader_path` / `@executable_path/../Frameworks` rpaths, generates `AppIcon.icns`, signs all bundled frameworks and the app bundle with Developer ID or ad-hoc (`codesign --force --deep --sign -`), and verifies `libmpv` ABI exports.
    - Builds `YouTubeRust-${RELEASE_TAG}-macos-${MACOS_ARCH}.dmg` (`hdiutil create ... -format UDZO`), then optionally notarizes (`xcrun notarytool submit --wait`) and staples (`xcrun stapler staple`) when Apple credentials are configured.
 5. **`build-android` (`ubuntu-24.04`)**
    - Uses Temurin Java 21, Gradle `8.12.1`, Rust target `aarch64-linux-android`, and NDK `aarch64-linux-android26-clang` / `llvm-ar`.
