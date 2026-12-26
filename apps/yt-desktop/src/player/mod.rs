@@ -177,6 +177,8 @@ pub struct PlayerController {
 
     failed_sources: Vec<StreamSource>,
     same_source_refreshed: bool,
+    ever_loaded_current: bool,
+    tried_full_refresh_reset: bool,
     force_skip_hls: bool,
     fallback_codec_override: Option<String>,
     fallback_in_flight: bool,
@@ -280,6 +282,8 @@ impl PlayerController {
             storyboard_registered: false,
             failed_sources: Vec::new(),
             same_source_refreshed: false,
+            ever_loaded_current: false,
+            tried_full_refresh_reset: false,
             force_skip_hls: false,
             fallback_codec_override: None,
             fallback_in_flight: false,
@@ -913,11 +917,16 @@ impl PlayerController {
                 && !self.snap.buffering
                 && !self.snap.eof_reached;
 
+            if self.snap.file_loaded {
+                self.ever_loaded_current = true;
+            }
+
             if playing {
                 let since = *self.playing_since.get_or_insert_with(Instant::now);
                 if since.elapsed() >= STABLE_PLAYBACK_RESET {
                     self.failed_sources.clear();
                     self.same_source_refreshed = false;
+                    self.tried_full_refresh_reset = false;
                     self.playing_since = Some(Instant::now());
                 }
             } else if !self.snap.buffering {
@@ -1619,6 +1628,8 @@ impl PlayerController {
             self.sb_active_mute_uuid = None;
             self.failed_sources.clear();
             self.same_source_refreshed = false;
+            self.ever_loaded_current = false;
+            self.tried_full_refresh_reset = false;
             self.force_skip_hls = false;
             self.fallback_codec_override = None;
             self.fallback_in_flight = false;
@@ -2001,6 +2012,41 @@ impl PlayerController {
                 self.load_online_media_with_pos(svc, queue, settings, resume, paused);
             }
             Err(err) => {
+                if self.ever_loaded_current && !self.tried_full_refresh_reset {
+                    self.tried_full_refresh_reset = true;
+                    self.failed_sources.clear();
+                    self.same_source_refreshed = false;
+                    self.force_skip_hls = false;
+                    if let Some(eng) = &self.engine {
+                        eng.stop();
+                    }
+                    svc.proxy.clear_remote_entries();
+                    svc.reset_network_state(None);
+                    let Some(vid) = queue.active.as_ref().map(|a| a.video.id.clone()) else {
+                        self.loading = false;
+                        self.playback_error = Some(err);
+                        return;
+                    };
+                    let epoch = queue.load_epoch;
+                    self.fallback_in_flight = true;
+                    self.fallback_epoch = epoch;
+                    self.fallback_track_gen = self.track_switch_gen;
+                    self.playback_error = None;
+                    let svc_fb = svc.clone();
+                    svc.rt.clone().spawn(async move {
+                        svc_fb.yt.invalidate_stream(&vid);
+                        let res = svc_fb.yt.get_streams(&vid).await.map_err(|e| e.to_string());
+                        if svc_fb.yt.take_auth_dirty() {
+                            sync_auth_dirty(&svc_fb);
+                        }
+                        svc_fb.emit(AppEvent::FallbackStreamsLoaded {
+                            epoch,
+                            source_excluded,
+                            res: res.map(Box::new),
+                        });
+                    });
+                    return;
+                }
                 self.loading = false;
                 self.playback_error = Some(err);
             }
@@ -2260,6 +2306,9 @@ impl PlayerController {
             && stream_has_direct_formats(&cur_stream, queue.audio_only)
         {
             self.force_skip_hls = true;
+            if let Some(eng) = &self.engine {
+                eng.stop();
+            }
             svc.proxy.clear_remote_entries();
             let mut caps = build_caption_entries(&svc.proxy, &cur_stream);
             if let Some(tlang) = self.translate_lang.as_deref() {
@@ -2273,10 +2322,11 @@ impl PlayerController {
         }
 
         // Step 3: Same-source refresh or exclude StreamSource up to 8 sources.
-        // Allow one same-source refresh on mid-playback HTTP 403/410 (e.g. expired URL or IP change),
+        // Allow one same-source refresh on mid-playback HTTP 403/410 (e.g. expired ~30m HLS token or IP change),
         // while skipping redundant refreshes when upstream rejects a stream before playback starts.
         let is_http_rejected = err_msg.contains("403") || err_msg.contains("410");
-        let was_playing = preserve_pos.is_some() || self.snap.file_loaded;
+        let was_playing =
+            preserve_pos.is_some() || self.snap.file_loaded || self.ever_loaded_current;
         let do_same_source_refresh = !is_decode
             && (!is_http_rejected || was_playing || self.pending_net_refresh)
             && (self.pending_net_refresh || !self.same_source_refreshed);
@@ -2296,6 +2346,9 @@ impl PlayerController {
         }
         self.pending_net_refresh = false;
         self.force_skip_hls = false;
+        if let Some(eng) = &self.engine {
+            eng.stop();
+        }
         svc.proxy.clear_remote_entries();
 
         let excluded = if do_same_source_refresh {
@@ -2477,6 +2530,8 @@ impl PlayerController {
         self.storyboard_registered = false;
         self.failed_sources.clear();
         self.same_source_refreshed = false;
+        self.ever_loaded_current = false;
+        self.tried_full_refresh_reset = false;
         self.force_skip_hls = false;
         self.fallback_codec_override = None;
         self.fallback_in_flight = false;

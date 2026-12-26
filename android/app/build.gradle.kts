@@ -11,8 +11,8 @@ android {
         applicationId = "dev.youtuberust.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 27
-        versionName = "0.2.4"
+        versionCode = 28
+        versionName = "0.2.5"
 
         ndk {
             abiFilters += listOf("arm64-v8a")

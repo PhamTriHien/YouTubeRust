@@ -689,6 +689,25 @@ fn apply_caption_style(
     let _ = lib.set_property_string(handle, "sub-back-color", &bg_color);
 }
 
+fn record_mid_play_http_error(
+    count: &mut u32,
+    window_start: &mut Option<Instant>,
+    now: Instant,
+) -> bool {
+    const WINDOW: Duration = Duration::from_secs(12);
+    const THRESHOLD: u32 = 3;
+    match *window_start {
+        Some(start) if now.saturating_duration_since(start) <= WINDOW => {
+            *count = count.saturating_add(1);
+        }
+        _ => {
+            *window_start = Some(now);
+            *count = 1;
+        }
+    }
+    *count >= THRESHOLD
+}
+
 fn run_event_loop(
     lib: Arc<MpvLib>,
     handle: SendMpvHandle,
@@ -700,8 +719,13 @@ fn run_event_loop(
 ) {
     let mut last_decode_err_at: Option<Instant> = None;
     let mut last_time_repaint_bucket: (u8, i64) = (0, -1);
+    let mut file_loading = false;
     let mut pre_load_http_err_count: u32 = 0;
     let mut pre_load_aborted = false;
+    let mut mid_play_http_err_count: u32 = 0;
+    let mut mid_play_http_err_window: Option<Instant> = None;
+    let mut mid_play_aborted = false;
+    let mut last_progress_reset_pos: f64 = 0.0;
 
     while !shutdown_flag.load(Ordering::Acquire) {
         let ev_ptr = unsafe { (lib.mpv_wait_event)(handle.0, 0.25) };
@@ -730,16 +754,18 @@ fn run_event_loop(
                         }
 
                         // Abort quickly when FFmpeg's HLS demuxer hits HTTP 403/410 on initial
-                        // segments, instead of crawling thousands of dead playlist entries.
+                        // segments, or when an active HLS session gets revoked mid-playback
+                        // (~30 min YouTube token cutoff), so the player can seamlessly refresh.
                         let is_fatal_http = trimmed.contains("HTTP error 403")
                             || trimmed.contains("HTTP error 410")
                             || trimmed.contains("HTTP error 404");
-                        if is_fatal_http && !pre_load_aborted {
-                            let not_loaded = !snapshot.lock().file_loaded;
-                            if not_loaded {
+                        if is_fatal_http {
+                            let loaded = snapshot.lock().file_loaded;
+                            if !loaded && file_loading && !pre_load_aborted {
                                 pre_load_http_err_count = pre_load_http_err_count.saturating_add(1);
                                 if pre_load_http_err_count >= 2 {
                                     pre_load_aborted = true;
+                                    file_loading = false;
                                     tracing::warn!(
                                         "aborting stream load after {pre_load_http_err_count} initial HTTP errors ({trimmed})"
                                     );
@@ -754,14 +780,42 @@ fn run_event_loop(
                                     });
                                     egui_ctx.request_repaint();
                                 }
+                            } else if loaded
+                                && !mid_play_aborted
+                                && (trimmed.contains("HTTP error 403")
+                                    || trimmed.contains("HTTP error 410"))
+                                && record_mid_play_http_error(
+                                    &mut mid_play_http_err_count,
+                                    &mut mid_play_http_err_window,
+                                    Instant::now(),
+                                )
+                            {
+                                mid_play_aborted = true;
+                                tracing::warn!(
+                                    "refreshing active stream after {mid_play_http_err_count} mid-playback HTTP errors ({trimmed})"
+                                );
+                                let _ = lib.command(handle.0, &["stop"]);
+                                update_snapshot(&snapshot, &snap_gen, |snap| {
+                                    snap.buffering = true;
+                                    snap.seeking = false;
+                                    snap.error_seq = snap.error_seq.wrapping_add(1);
+                                    snap.last_error = Some(trimmed.to_owned());
+                                    snap.last_error_is_decode = false;
+                                });
+                                egui_ctx.request_repaint();
                             }
                         }
                     }
                 }
             }
             MPV_EVENT_START_FILE => {
+                file_loading = true;
                 pre_load_http_err_count = 0;
                 pre_load_aborted = false;
+                mid_play_http_err_count = 0;
+                mid_play_http_err_window = None;
+                mid_play_aborted = false;
+                last_progress_reset_pos = 0.0;
                 update_snapshot(&snapshot, &snap_gen, |snap| {
                     snap.file_loaded = false;
                     snap.eof_reached = false;
@@ -770,8 +824,12 @@ fn run_event_loop(
                 egui_ctx.request_repaint();
             }
             MPV_EVENT_FILE_LOADED => {
+                file_loading = false;
                 pre_load_http_err_count = 0;
                 pre_load_aborted = false;
+                mid_play_http_err_count = 0;
+                mid_play_http_err_window = None;
+                mid_play_aborted = false;
                 update_snapshot(&snapshot, &snap_gen, |snap| {
                     snap.file_loaded = true;
                     snap.eof_reached = false;
@@ -788,6 +846,8 @@ fn run_event_loop(
                 egui_ctx.request_repaint();
             }
             MPV_EVENT_PLAYBACK_RESTART => {
+                mid_play_http_err_count = 0;
+                mid_play_http_err_window = None;
                 update_snapshot(&snapshot, &snap_gen, |snap| {
                     snap.seeking = false;
                     snap.buffering = false;
@@ -795,6 +855,7 @@ fn run_event_loop(
                 egui_ctx.request_repaint();
             }
             MPV_EVENT_END_FILE => {
+                file_loading = false;
                 if !ev.data.is_null() {
                     let end = unsafe { &*ev.data.cast::<MpvEventEndFile>() };
                     match end.reason {
@@ -842,6 +903,17 @@ fn run_event_loop(
             }
             MPV_EVENT_PROPERTY_CHANGE if !ev.data.is_null() => {
                 let prop = unsafe { &*ev.data.cast::<MpvEventProperty>() };
+                if ev.reply_userdata == PROP_TIME_POS
+                    && prop.format == MPV_FORMAT_DOUBLE
+                    && !prop.data.is_null()
+                {
+                    let val = unsafe { *prop.data.cast::<f64>() };
+                    if val.is_finite() && (val - last_progress_reset_pos).abs() >= 2.0 {
+                        last_progress_reset_pos = val;
+                        mid_play_http_err_count = 0;
+                        mid_play_http_err_window = None;
+                    }
+                }
                 let should_repaint = handle_property_change(
                     ev.reply_userdata,
                     prop,
@@ -1088,4 +1160,42 @@ fn looks_like_decode_error(prefix: &str, text: &str) -> bool {
     }
     let t = text.to_ascii_lowercase();
     t.contains("decoder") || t.contains("hwdec") || t.contains("codec")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mid_play_http_error_triggers_on_third_error_within_window_and_resets_after_window() {
+        let t0 = Instant::now();
+        let mut count = 0;
+        let mut window = None;
+        assert!(!record_mid_play_http_error(&mut count, &mut window, t0));
+        assert!(!record_mid_play_http_error(
+            &mut count,
+            &mut window,
+            t0 + Duration::from_secs(3)
+        ));
+        assert!(record_mid_play_http_error(
+            &mut count,
+            &mut window,
+            t0 + Duration::from_secs(6)
+        ));
+
+        let mut count2 = 0;
+        let mut window2 = None;
+        assert!(!record_mid_play_http_error(&mut count2, &mut window2, t0));
+        assert!(!record_mid_play_http_error(
+            &mut count2,
+            &mut window2,
+            t0 + Duration::from_secs(2)
+        ));
+        assert!(!record_mid_play_http_error(
+            &mut count2,
+            &mut window2,
+            t0 + Duration::from_secs(20)
+        ));
+        assert_eq!(count2, 1);
+    }
 }

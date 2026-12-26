@@ -7,11 +7,11 @@ use serde_json::{Value, json};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-const STREAM_CACHE_TTL: Duration = Duration::from_secs(4 * 3600);
+const STREAM_CACHE_TTL: Duration = Duration::from_secs(20 * 60);
 const STREAM_EXCLUDED_CACHE_TTL: Duration = Duration::from_secs(5 * 60);
 const STREAM_CACHE_MAX_ENTRIES: usize = 32;
 const STREAM_EXPIRE_MARGIN_SECS: u64 = 300;
-const VISITOR_CACHE_TTL: Duration = Duration::from_secs(6 * 3600);
+const VISITOR_CACHE_TTL: Duration = Duration::from_secs(10 * 60);
 const STREAM_CASCADE_DEADLINE: Duration = Duration::from_secs(22);
 const STREAM_IPV4_FALLBACK_MIN_BUDGET: Duration = Duration::from_secs(12);
 
@@ -169,6 +169,8 @@ fn stream_is_expired(info: &StreamInfo, now_unix: u64) -> bool {
 impl YtClient {
     pub fn invalidate_stream(&self, video_id: &str) {
         self.inner.stream_cache.lock().remove(video_id);
+        self.clear_visitor_cache();
+        self.inner.ios_visitor.lock().clear();
     }
 
     pub fn clear_stream_cache(&self) {
@@ -1248,14 +1250,17 @@ impl YtClient {
             }
         };
 
-        let r = if spec.use_cached_visitor {
+        let mut used_cached_visitor = false;
+        let mut r = if spec.use_cached_visitor {
             let vd = self.visitor_data().await.unwrap_or_default();
+            used_cached_visitor = !vd.is_empty();
             match call(vd.clone()).await {
                 Ok(resp) => resp,
                 Err(err @ YtError::Playability { .. }) if !is_terminal_playability_error(&err) => {
                     if !vd.is_empty() {
                         self.clear_visitor_cache();
                     }
+                    used_cached_visitor = false;
                     if let Some(vd2) = self.visitor_data().await
                         && !vd2.is_empty()
                         && vd2 != vd
@@ -1325,7 +1330,28 @@ impl YtClient {
 
         let mut info = parse_player(&r);
         if let Some(hls) = info.hls_url.clone() {
-            let hls_err = match self.fetch_hls_variants(&hls, spec.ua).await {
+            let mut hls_res = self.fetch_hls_variants(&hls, spec.ua).await;
+            if matches!(
+                hls_res,
+                Err(YtError::HttpStatus {
+                    status: 403 | 410,
+                    ..
+                })
+            ) && used_cached_visitor
+            {
+                self.clear_visitor_cache();
+                if let Some(vd2) = self.visitor_data().await
+                    && !vd2.is_empty()
+                    && let Ok(fresh_r) = call(vd2).await
+                {
+                    r = fresh_r;
+                    info = parse_player(&r);
+                    if let Some(fresh_hls) = info.hls_url.clone() {
+                        hls_res = self.fetch_hls_variants(&fresh_hls, spec.ua).await;
+                    }
+                }
+            }
+            let hls_err = match hls_res {
                 Ok((resolved_url, text, video, audio)) if !video.is_empty() => {
                     info.audio.clear();
                     info.muxed.clear();
@@ -4252,5 +4278,20 @@ v60.m3u8
             .await
             .unwrap();
         server.await.unwrap();
+    }
+
+    #[test]
+    fn invalidate_stream_clears_stale_visitor_caches_and_bounds_ttls() {
+        assert!(VISITOR_CACHE_TTL <= Duration::from_secs(10 * 60));
+        assert!(STREAM_CACHE_TTL <= Duration::from_secs(20 * 60));
+        let client = YtClient::new(Default::default()).unwrap();
+        *client.inner.visitor_cache.lock() =
+            Some(("stale_vd".into(), Instant::now(), client.network_epoch()));
+        *client.inner.ios_visitor.lock() = "stale_ios_vd".into();
+        client.cache_put_stream("abc12345678", &StreamInfo::default());
+        client.invalidate_stream("abc12345678");
+        assert!(client.inner.visitor_cache.lock().is_none());
+        assert!(client.inner.ios_visitor.lock().is_empty());
+        assert!(client.cache_get_stream("abc12345678").is_none());
     }
 }
