@@ -7,6 +7,8 @@ use std::time::Duration;
 use yt_core::{ChannelNotificationPref, ChannelPage as ChannelData, ChannelSortChip, Item, VideoItem};
 use yt_store::is_filtered;
 
+const MAX_CHANNEL_ITEMS: usize = 240;
+
 fn item_dedup_key(it: &Item) -> String {
     match it {
         Item::Video(v) => format!("v:{}", v.id),
@@ -94,8 +96,10 @@ pub fn ChannelPage(channel_id: String) -> Element {
                             if let Some(ch) = channel_data.peek().as_ref() {
                                 yt_core::backfill_items_channel_meta(&mut page.items, &ch.info);
                             }
+                            let hit_cap = page.items.len() >= MAX_CHANNEL_ITEMS;
+                            page.items.truncate(MAX_CHANNEL_ITEMS);
                             items.set(page.items);
-                            continuation.set(page.continuation);
+                            continuation.set(if hit_cap { None } else { page.continuation });
                             loading.set(false);
                         }
                     }
@@ -121,8 +125,11 @@ pub fn ChannelPage(channel_id: String) -> Element {
                             if let Some(sel_sort) = ch.sort_chips.iter().find(|s| s.selected) {
                                 active_sort_title.set(Some(sel_sort.title.clone()));
                             }
-                            items.set(ch.page.items.clone());
-                            continuation.set(ch.page.continuation.clone());
+                            let mut loaded = ch.page.items.clone();
+                            let hit_cap = loaded.len() >= MAX_CHANNEL_ITEMS;
+                            loaded.truncate(MAX_CHANNEL_ITEMS);
+                            items.set(loaded);
+                            continuation.set(if hit_cap { None } else { ch.page.continuation.clone() });
                             channel_data.set(Some(ch));
                             loading.set(false);
                         }
@@ -157,15 +164,21 @@ pub fn ChannelPage(channel_id: String) -> Element {
                             if let Some(ref info) = info_backfill {
                                 yt_core::backfill_items_channel_meta(&mut page.items, info);
                             }
-                            let mut existing = items.write();
-                            let mut seen: HashSet<String> =
-                                existing.iter().map(item_dedup_key).collect();
-                            for it in page.items {
-                                if seen.insert(item_dedup_key(&it)) {
-                                    existing.push(it);
+                            let hit_cap = {
+                                let mut existing = items.write();
+                                let mut seen: HashSet<String> =
+                                    existing.iter().map(item_dedup_key).collect();
+                                for it in page.items {
+                                    if existing.len() >= MAX_CHANNEL_ITEMS {
+                                        break;
+                                    }
+                                    if seen.insert(item_dedup_key(&it)) {
+                                        existing.push(it);
+                                    }
                                 }
-                            }
-                            continuation.set(page.continuation);
+                                existing.len() >= MAX_CHANNEL_ITEMS
+                            };
+                            continuation.set(if hit_cap { None } else { page.continuation });
                         }
                         Err(e) => load_more_error.set(Some(e.to_string())),
                     }
@@ -182,11 +195,18 @@ pub fn ChannelPage(channel_id: String) -> Element {
         let is_loading_more = loading_more();
         let has_err = load_more_error().is_some();
         let cont = continuation();
+        let item_count = items.read().len();
         let has_channel = channel_data.read().is_some();
         let next_ep = *inf_epoch.peek() + 1;
         inf_epoch.set(next_ep);
 
-        if !enabled || !has_channel || is_loading || is_loading_more || has_err {
+        if !enabled
+            || !has_channel
+            || is_loading
+            || is_loading_more
+            || has_err
+            || item_count >= MAX_CHANNEL_ITEMS
+        {
             crate::ui::shell::stop_infinite_observer("yt-inf-channel");
             return;
         }
@@ -843,8 +863,10 @@ pub fn ChannelPage(channel_id: String) -> Element {
                                             Ok(mut page) => {
                                                 if *load_seq.peek() == seq {
                                                     yt_core::backfill_items_channel_meta(&mut page.items, &info_backfill);
+                                                    let hit_cap = page.items.len() >= MAX_CHANNEL_ITEMS;
+                                                    page.items.truncate(MAX_CHANNEL_ITEMS);
                                                     items.set(page.items);
-                                                    continuation.set(page.continuation);
+                                                    continuation.set(if hit_cap { None } else { page.continuation });
                                                     loading.set(false);
                                                 }
                                             }
@@ -892,8 +914,10 @@ pub fn ChannelPage(channel_id: String) -> Element {
                                         Ok(mut page) => {
                                             if *load_seq.peek() == seq {
                                                 yt_core::backfill_items_channel_meta(&mut page.items, &info_backfill);
+                                                let hit_cap = page.items.len() >= MAX_CHANNEL_ITEMS;
+                                                page.items.truncate(MAX_CHANNEL_ITEMS);
                                                 items.set(page.items);
-                                                continuation.set(page.continuation);
+                                                continuation.set(if hit_cap { None } else { page.continuation });
                                                 loading.set(false);
                                             }
                                         }
@@ -1144,7 +1168,12 @@ pub fn ChannelPage(channel_id: String) -> Element {
             }
 
             if let Some(tok) = continuation() {
-                if settings.infinite_scroll && !loading() && !loading_more() && load_more_error().is_none() {
+                if settings.infinite_scroll
+                    && !loading()
+                    && !loading_more()
+                    && load_more_error().is_none()
+                    && raw_items.len() < MAX_CHANNEL_ITEMS
+                {
                     div { id: "yt-inf-channel", class: "infinite-sentinel" }
                 }
                 div { class: "center-actions",

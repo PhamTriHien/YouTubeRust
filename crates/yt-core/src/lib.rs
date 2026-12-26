@@ -39,7 +39,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-const PAGE_CACHE_MAX_ENTRIES: usize = 32;
+const PAGE_CACHE_MAX_ENTRIES: usize = 16;
 const PAGE_CACHE_TTL: Duration = Duration::from_secs(120);
 
 pub(crate) struct CachedStreamEntry {
@@ -175,8 +175,7 @@ impl YtClient {
         let system_proxy = self.inner.system_proxy.read().clone();
         let api_clients = build_api_http_clients(&config, system_proxy.as_deref())
             .unwrap_or_else(|_| self.inner.api_clients.read().clone());
-        let stream_clients = build_stream_http_clients(&config, system_proxy.as_deref())
-            .unwrap_or_else(|_| self.stream_http_clients());
+        let stream_clients = self.stream_http_clients();
         Self::from_parts(
             config,
             api_clients,
@@ -187,7 +186,9 @@ impl YtClient {
     }
 
     pub fn clear_page_cache(&self) {
-        self.inner.page_cache.write().clear();
+        let mut cache = self.inner.page_cache.write();
+        cache.clear();
+        cache.shrink_to(16);
     }
 
     pub(crate) fn page_cache_get(&self, key: &str) -> Option<PageCacheValue> {

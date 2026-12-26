@@ -19,11 +19,11 @@ use url::Url;
 use yt_core::{IpFamily, StreamHttpClients, extract_url_ip_family, stream_user_agent};
 
 const FIRST_CHUNK: u64 = 512 << 10;
-const CHUNK: u64 = 4 << 20;
+const CHUNK: u64 = 2 << 20;
 const LOCAL_FILE_CHUNK: usize = 256 * 1024;
-const MAX_REGISTRY_ENTRIES: usize = 16_000;
-const MAX_LONG_LIVED_REMOTE: usize = 2_000;
-const HLS_MANIFEST_CACHE_MAX: usize = 32;
+const MAX_REGISTRY_ENTRIES: usize = 4_000;
+const MAX_LONG_LIVED_REMOTE: usize = 256;
+const HLS_MANIFEST_CACHE_MAX: usize = 8;
 const HLS_MANIFEST_CACHE_TTL: Duration = Duration::from_secs(60);
 const PINNED_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const PINNED_FAILOVER_THRESHOLD: u32 = 2;
@@ -45,7 +45,7 @@ pub enum ProxyError {
 #[derive(Clone)]
 enum StreamEntry {
     Hls {
-        url: String,
+        url: Arc<str>,
         ua: &'static str,
     },
     Pass {
@@ -81,7 +81,7 @@ struct Registry {
     touch_seq: AtomicU64,
     long_lived: HashMap<u64, StreamEntry>,
     long_lived_seq: HashMap<u64, u64>,
-    hls_by_url: HashMap<String, u64>,
+    hls_by_url: HashMap<Arc<str>, u64>,
     hls_manifest_cache: HashMap<u64, (String, String, Instant)>,
     local_file_by_key: HashMap<(PathBuf, String), u64>,
     local_dir_by_path: HashMap<PathBuf, u64>,
@@ -216,7 +216,7 @@ impl Registry {
                 self.long_lived.insert(
                     id,
                     StreamEntry::Hls {
-                        url: url.clone(),
+                        url: Arc::clone(&url),
                         ua,
                     },
                 );
@@ -374,6 +374,12 @@ impl StreamProxy {
         reg.hls_manifest_cache.clear();
         reg.pass.clear();
         reg.pass_by_url.clear();
+        reg.pass.shrink_to(256);
+        reg.pass_by_url.shrink_to(256);
+        reg.long_lived.shrink_to(32);
+        reg.long_lived_seq.shrink_to(32);
+        reg.hls_by_url.shrink_to(32);
+        reg.hls_manifest_cache.shrink_to(32);
     }
 
     fn reset_pinned_family_health(&self) {
@@ -476,7 +482,7 @@ impl StreamProxy {
         let id = {
             let mut reg = self.registry.write();
             let id = reg.insert(StreamEntry::Hls {
-                url: url.to_string(),
+                url: Arc::from(url),
                 ua,
             });
             if let Some((resolved_url, text)) = manifest {
@@ -604,7 +610,7 @@ impl StreamProxy {
 
     fn register_sub_playlist_with_ua(&self, url: &str, ua: &'static str) -> String {
         let id = self.insert_entry(StreamEntry::Hls {
-            url: url.to_string(),
+            url: Arc::from(url),
             ua,
         });
         format!("http://127.0.0.1:{}/h/{id}?max=0", self.port)
@@ -928,7 +934,12 @@ impl StreamProxy {
             let pass_ids = reg.register_pass_batch(&pass_reqs);
             let hls_ids = hls_reqs
                 .into_iter()
-                .map(|(url, entry_ua)| reg.insert(StreamEntry::Hls { url, ua: entry_ua }))
+                .map(|(url, entry_ua)| {
+                    reg.insert(StreamEntry::Hls {
+                        url: Arc::from(url),
+                        ua: entry_ua,
+                    })
+                })
                 .collect::<Vec<_>>();
             (pass_ids, hls_ids)
         };
@@ -2039,7 +2050,10 @@ async fn serve_pass<W: AsyncWriteExt + Unpin>(
             let _ = write!(head, "Content-Range: {cr}\r\n");
         }
         let conn = if keep_alive { "keep-alive" } else { "close" };
-        let _ = write!(head, "Content-Length: 0\r\nConnection: {conn}\r\n\r\n");
+        let _ = write!(
+            head,
+            "Cache-Control: no-store\r\nContent-Length: 0\r\nConnection: {conn}\r\n\r\n"
+        );
         writer.write_all(head.as_bytes()).await?;
         writer.flush().await?;
         return Ok(keep_alive);
@@ -2049,6 +2063,7 @@ async fn serve_pass<W: AsyncWriteExt + Unpin>(
     let can_keep_alive = keep_alive && (head_only || expected_len.is_some());
     let content_type = header_str(&headers, CONTENT_TYPE).unwrap_or("application/octet-stream");
     let _ = write!(head, "Content-Type: {content_type}\r\n");
+    let _ = write!(head, "Cache-Control: no-store\r\n");
     if let Some(cl) = header_str(&headers, CONTENT_LENGTH) {
         let _ = write!(head, "Content-Length: {cl}\r\n");
     }
@@ -2212,6 +2227,7 @@ async fn write_ranged_head<W: AsyncWriteExt + Unpin>(
             let _ = write!(
                 head,
                 "Content-Type: {mime}\r\n\
+                 Cache-Control: no-store\r\n\
                  Accept-Ranges: bytes\r\n\
                  Content-Length: 0\r\n\
                  Connection: {conn}\r\n\r\n"
@@ -2225,7 +2241,8 @@ async fn write_ranged_head<W: AsyncWriteExt + Unpin>(
             append_status_and_cors(&mut head, 416, "Range Not Satisfiable");
             let _ = write!(
                 head,
-                "Content-Range: bytes */{total}\r\n\
+                "Cache-Control: no-store\r\n\
+                 Content-Range: bytes */{total}\r\n\
                  Content-Length: 0\r\n\
                  Connection: {conn}\r\n\r\n"
             );
@@ -2242,6 +2259,7 @@ async fn write_ranged_head<W: AsyncWriteExt + Unpin>(
         let _ = write!(
             head,
             "Content-Type: {mime}\r\n\
+             Cache-Control: no-store\r\n\
              Accept-Ranges: bytes\r\n\
              Content-Range: bytes {start}-{end}/{total}\r\n\
              Content-Length: {body_len}\r\n\
@@ -2252,6 +2270,7 @@ async fn write_ranged_head<W: AsyncWriteExt + Unpin>(
         let _ = write!(
             head,
             "Content-Type: {mime}\r\n\
+             Cache-Control: no-store\r\n\
              Accept-Ranges: bytes\r\n\
              Content-Length: {body_len}\r\n\
              Connection: {conn}\r\n\r\n"
@@ -2758,7 +2777,7 @@ video/2160_vp9.m3u8
             .unwrap();
         match proxy.get_entry(var_id) {
             Some(StreamEntry::Hls { url, .. }) => assert_eq!(
-                url,
+                url.as_ref(),
                 "https://manifest.googlevideo.com/api/manifest/hls_playlist/video/1080_vp9.m3u8"
             ),
             _ => panic!("expected HLS entry for selected variant"),
@@ -3826,15 +3845,15 @@ https://cdn.example.com/seg/103.ts
             dir: PathBuf::from("local_hls"),
         });
 
-        let first_hls_url = "https://manifest.googlevideo.com/0.m3u8".to_string();
+        let first_hls_url: Arc<str> = Arc::from("https://manifest.googlevideo.com/0.m3u8");
         let first_hls_id = reg.insert(StreamEntry::Hls {
-            url: first_hls_url.clone(),
+            url: Arc::clone(&first_hls_url),
             ua: "ua",
         });
         for i in 1..MAX_LONG_LIVED_REMOTE {
             let entry = match i % 3 {
                 0 => StreamEntry::Hls {
-                    url: format!("https://manifest.googlevideo.com/{i}.m3u8"),
+                    url: Arc::from(format!("https://manifest.googlevideo.com/{i}.m3u8")),
                     ua: "ua",
                 },
                 1 => StreamEntry::Stream {
@@ -4542,6 +4561,132 @@ v144.m3u8
         assert_eq!(resp_raw.status(), StatusCode::OK);
         let raw_body = resp_raw.text().await.unwrap();
         assert_eq!(raw_body, "WEBVTT\n\nNOTE empty caption track\n");
+
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn media_responses_send_cache_control_no_store_while_assets_stay_cacheable() {
+        use reqwest::header::CACHE_CONTROL;
+
+        let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_port = upstream.local_addr().unwrap().port();
+        let payload = b"0123456789abcdefghijklmnopqrstuvwxyz";
+
+        let server_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = upstream.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 2048];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    continue;
+                }
+                let head = String::from_utf8_lossy(&buf[..n]);
+                let range_hdr = head.lines().find_map(|l| {
+                    let (k, v) = l.split_once(':')?;
+                    k.trim().eq_ignore_ascii_case("range").then(|| v.trim())
+                });
+                if let Some((start, end)) = range_hdr
+                    .and_then(|v| v.strip_prefix("bytes="))
+                    .and_then(|v| v.split_once('-'))
+                    .and_then(|(s, e)| Some((s.parse::<usize>().ok()?, e.parse::<usize>().ok()?)))
+                {
+                    let end = end.min(payload.len() - 1);
+                    let slice = &payload[start..=end];
+                    let resp = format!(
+                        "HTTP/1.1 206 Partial Content\r\nContent-Type: video/mp4\r\nContent-Range: bytes {start}-{end}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        payload.len(),
+                        slice.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.write_all(slice).await;
+                } else {
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: video/mp2t\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        payload.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.write_all(payload).await;
+                }
+                let _ = sock.flush().await;
+            }
+        });
+
+        let proxy = StreamProxy::start_with_assets(
+            StreamHttpClients::single(reqwest::Client::new()),
+            b"/* js */",
+            b"/* css */",
+        )
+        .await
+        .unwrap();
+        let http = reqwest::Client::new();
+
+        let pass_url = proxy.register_pass(&format!("http://127.0.0.1:{upstream_port}/seg.ts"));
+        let pass_resp = http.get(&pass_url).send().await.unwrap();
+        assert_eq!(pass_resp.status(), StatusCode::OK);
+        assert_eq!(
+            pass_resp
+                .headers()
+                .get(CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("no-store")
+        );
+        assert_eq!(pass_resp.bytes().await.unwrap().as_ref(), payload);
+
+        let stream_target = format!("http://127.0.0.1:{upstream_port}/videoplayback");
+        let stream_id = proxy.insert_entry(StreamEntry::Stream {
+            ua: stream_user_agent(&stream_target),
+            url: stream_target,
+            len: Some(payload.len() as u64),
+            mime: "video/mp4".to_string(),
+        });
+        let stream_url = format!("{}/s/{stream_id}", proxy.base_url());
+
+        let full_resp = http.get(&stream_url).send().await.unwrap();
+        assert_eq!(full_resp.status(), StatusCode::OK);
+        assert_eq!(
+            full_resp
+                .headers()
+                .get(CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("no-store")
+        );
+        assert_eq!(full_resp.bytes().await.unwrap().as_ref(), payload);
+
+        let partial_resp = http
+            .get(&stream_url)
+            .header(RANGE, "bytes=0-9")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(partial_resp.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(
+            partial_resp
+                .headers()
+                .get(CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("no-store")
+        );
+        assert_eq!(partial_resp.bytes().await.unwrap().as_ref(), &payload[..10]);
+
+        let css_resp = http.get(proxy.style_css_url()).send().await.unwrap();
+        assert_eq!(
+            css_resp
+                .headers()
+                .get(CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("public, max-age=86400")
+        );
+        let js_resp = http.get(proxy.hls_js_url()).send().await.unwrap();
+        assert_eq!(
+            js_resp
+                .headers()
+                .get(CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("public, max-age=86400")
+        );
 
         server_task.abort();
     }

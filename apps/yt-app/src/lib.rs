@@ -30,20 +30,9 @@ mod win_glass {
     use std::ffi::c_void;
 
     const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
-    const DWMWA_SYSTEMBACKDROP_TYPE: u32 = 38;
-    const DWMSBT_TRANSIENTWINDOW: i32 = 3;
-
-    #[repr(C)]
-    struct Margins {
-        cx_left_width: i32,
-        cx_right_width: i32,
-        cy_top_height: i32,
-        cy_bottom_height: i32,
-    }
 
     #[link(name = "dwmapi")]
     unsafe extern "system" {
-        fn DwmExtendFrameIntoClientArea(hwnd: isize, p_mar_inset: *const Margins) -> i32;
         fn DwmSetWindowAttribute(
             hwnd: isize,
             dw_attribute: u32,
@@ -52,35 +41,50 @@ mod win_glass {
         ) -> i32;
     }
 
-    pub fn apply_acrylic(hwnd: isize, is_light: bool) -> bool {
+    pub fn apply_titlebar_theme(hwnd: isize, is_light: bool) {
         if hwnd == 0 {
-            return false;
+            return;
         }
-        let margins = Margins {
-            cx_left_width: -1,
-            cx_right_width: -1,
-            cy_top_height: -1,
-            cy_bottom_height: -1,
-        };
         let dark_val: i32 = i32::from(!is_light);
-        let backdrop: i32 = DWMSBT_TRANSIENTWINDOW;
         unsafe {
-            let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
             let _ = DwmSetWindowAttribute(
                 hwnd,
                 DWMWA_USE_IMMERSIVE_DARK_MODE,
                 (&raw const dark_val).cast::<c_void>(),
                 size_of::<i32>() as u32,
             );
-            let hr = DwmSetWindowAttribute(
-                hwnd,
-                DWMWA_SYSTEMBACKDROP_TYPE,
-                (&raw const backdrop).cast::<c_void>(),
-                size_of::<i32>() as u32,
-            );
-            hr == 0
         }
     }
+}
+
+#[cfg(all(feature = "desktop", target_os = "windows"))]
+const WINDOWS_WEBVIEW2_ARGS: &str = "--autoplay-policy=no-user-gesture-required --disk-cache-size=33554432 --media-cache-size=16777216 --renderer-process-limit=2 --disable-background-networking --disable-component-update --disable-domain-reliability --disable-sync --disable-translate --metrics-recording-only --no-first-run --disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,BackForwardCache,Translate,OptimizationHints,MediaRouter,EdgeCollections,msEdgeSidebarV2";
+
+#[cfg(all(feature = "desktop", target_os = "windows"))]
+fn windows_theme_bg_color(is_light: bool) -> (u8, u8, u8, u8) {
+    if is_light {
+        (244, 248, 255, 255)
+    } else {
+        (6, 10, 18, 255)
+    }
+}
+
+#[cfg(all(feature = "desktop", target_os = "windows"))]
+fn set_webview_memory_level(low: bool) {
+    use dioxus_desktop::wry::{MemoryUsageLevel, WebViewExtWindows};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static IS_LOW: AtomicBool = AtomicBool::new(false);
+    if IS_LOW.swap(low, Ordering::AcqRel) == low {
+        return;
+    }
+    let level = if low {
+        MemoryUsageLevel::Low
+    } else {
+        MemoryUsageLevel::Normal
+    };
+    let _ = dioxus_desktop::window()
+        .webview
+        .set_memory_usage_level(level);
 }
 
 pub fn app_data_dir() -> PathBuf {
@@ -259,10 +263,17 @@ pub fn run() {
         .expect("start local stream proxy");
     proxy.set_caption_cookie(session_caption_cookie(&yt));
     let css_url = proxy.style_css_url();
-    let hls_js_url = proxy.hls_js_url();
-    let hls_script_tag = format!(
-        r#"<script defer src="{hls_js_url}" onload="this.dataset.ytHlsState='loaded'" onerror="this.dataset.ytHlsState='error'"></script>"#
-    );
+    #[cfg(all(
+        not(feature = "desktop"),
+        feature = "mobile",
+        any(target_os = "ios", target_os = "android")
+    ))]
+    let hls_script_tag = {
+        let hls_js_url = proxy.hls_js_url();
+        format!(
+            r#"<script defer src="{hls_js_url}" onload="this.dataset.ytHlsState='loaded'" onerror="this.dataset.ytHlsState='error'"></script>"#
+        )
+    };
 
     let initial_theme = settings.theme.clone();
     let init_w = settings.window_width.clamp(640, 7680) as f64;
@@ -336,11 +347,13 @@ pub fn run() {
             .with_close_behaviour(close_behav)
             .with_menu(None)
             .with_custom_head(format!(
-                "{DESKTOP_FAVICON_HEAD}<link rel=\"stylesheet\" href=\"{css_url}\">{hls_script_tag}"
+                "{DESKTOP_FAVICON_HEAD}<link rel=\"stylesheet\" href=\"{css_url}\">"
             ));
         #[cfg(target_os = "windows")]
         {
-            desktop_cfg = desktop_cfg.with_background_color((0, 0, 0, 0));
+            desktop_cfg = desktop_cfg
+                .with_background_color(windows_theme_bg_color(initial_theme == "light"))
+                .with_windows_browser_args(WINDOWS_WEBVIEW2_ARGS);
         }
         dioxus::LaunchBuilder::desktop()
             .with_context(app_ctx)
@@ -359,7 +372,6 @@ pub fn run() {
             init_max,
             init_tray,
             &css_url,
-            &hls_script_tag,
         );
         #[allow(unused_mut)]
         let mut builder = dioxus::LaunchBuilder::new().with_context(app_ctx);
@@ -502,12 +514,11 @@ pub fn App() -> Element {
     });
 
     #[cfg(all(feature = "desktop", target_os = "windows"))]
-    let native_glass = use_signal(|| {
+    use_hook(move || {
         use dioxus_desktop::tao::platform::windows::WindowExtWindows;
         let win = dioxus_desktop::window();
-        win_glass::apply_acrylic(win.window.hwnd(), initial_is_light)
+        win_glass::apply_titlebar_theme(win.window.hwnd(), initial_is_light);
     });
-    #[cfg(not(all(feature = "desktop", target_os = "windows")))]
     let native_glass = use_signal(|| false);
 
     #[cfg(target_os = "android")]
@@ -712,6 +723,8 @@ pub fn App() -> Element {
                     win.set_visible(true);
                     win.set_minimized(false);
                     win.set_focus();
+                    #[cfg(target_os = "windows")]
+                    set_webview_memory_level(false);
                 }
                 "quit" => {
                     let maximized = win.is_maximized();
@@ -746,6 +759,8 @@ pub fn App() -> Element {
                 win.set_visible(true);
                 win.set_minimized(false);
                 win.set_focus();
+                #[cfg(target_os = "windows")]
+                set_webview_memory_level(false);
             }
         });
 
@@ -761,6 +776,27 @@ pub fn App() -> Element {
             let Event::WindowEvent { event, .. } = ev else {
                 return;
             };
+            #[cfg(target_os = "windows")]
+            match event {
+                WindowEvent::Focused(focused) => {
+                    let win = dioxus_desktop::window();
+                    let low = !*focused || win.is_minimized() || !win.is_visible();
+                    set_webview_memory_level(low);
+                }
+                WindowEvent::Resized(size) => {
+                    let win = dioxus_desktop::window();
+                    if size.width == 0 || size.height == 0 || win.is_minimized() || !win.is_visible()
+                    {
+                        set_webview_memory_level(true);
+                    } else if win.is_focused() {
+                        set_webview_memory_level(false);
+                    }
+                }
+                WindowEvent::CloseRequested if nav.settings.peek().minimize_to_tray => {
+                    set_webview_memory_level(true);
+                }
+                _ => {}
+            }
             let is_close = matches!(event, WindowEvent::CloseRequested);
             if !is_close && !matches!(event, WindowEvent::Resized(_) | WindowEvent::Moved(_)) {
                 return;
@@ -809,6 +845,30 @@ pub fn App() -> Element {
                         persist_window_geometry(&store_task, max, dims, xy);
                     })
                     .await;
+                }
+            });
+        });
+
+        #[cfg(target_os = "windows")]
+        use_hook(move || {
+            spawn(async move {
+                let mut eval = document::eval(
+                    r#"
+                    if (window.__ytMemVisListener) document.removeEventListener('visibilitychange', window.__ytMemVisListener);
+                    window.__ytMemVisListener = () => dioxus.send(document.hidden);
+                    document.addEventListener('visibilitychange', window.__ytMemVisListener);
+                    await new Promise(() => {});
+                    "#,
+                );
+                while let Ok(hidden) = eval.recv::<bool>().await {
+                    if hidden {
+                        set_webview_memory_level(true);
+                    } else {
+                        let win = dioxus_desktop::window();
+                        if win.is_visible() && !win.is_minimized() && win.is_focused() {
+                            set_webview_memory_level(false);
+                        }
+                    }
                 }
             });
         });
@@ -920,11 +980,10 @@ fn AppShell(native_glass: Signal<bool>) -> Element {
             #[cfg(target_os = "windows")]
             {
                 use dioxus_desktop::tao::platform::windows::WindowExtWindows;
-                let mut native_glass = native_glass;
-                let applied = win_glass::apply_acrylic(win.window.hwnd(), light);
-                if *native_glass.peek() != applied {
-                    native_glass.set(applied);
-                }
+                win_glass::apply_titlebar_theme(win.window.hwnd(), light);
+                let _ = win
+                    .webview
+                    .set_background_color(windows_theme_bg_color(light));
             }
         }));
     }

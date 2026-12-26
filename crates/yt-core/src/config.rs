@@ -250,12 +250,17 @@ fn build_clients(
     cfg: &ClientConfig,
     system_proxy: Option<&str>,
     total_timeout: Option<Duration>,
+    include_ipv6: bool,
 ) -> Result<StreamHttpClients> {
     let default = build_client_inner(cfg, system_proxy, total_timeout, None)?;
     let (ipv4, ipv6) = if !cfg.ipv4_only && effective_proxy(cfg, system_proxy).is_none() {
         (
             build_client_inner(cfg, system_proxy, total_timeout, Some(IpFamily::V4)).ok(),
-            build_client_inner(cfg, system_proxy, total_timeout, Some(IpFamily::V6)).ok(),
+            include_ipv6
+                .then(|| {
+                    build_client_inner(cfg, system_proxy, total_timeout, Some(IpFamily::V6)).ok()
+                })
+                .flatten(),
         )
     } else {
         (None, None)
@@ -284,6 +289,7 @@ pub fn build_api_http_clients(
         cfg,
         system_proxy,
         Some(Duration::from_secs(cfg.timeout_secs.max(5))),
+        false,
     )
 }
 
@@ -291,7 +297,7 @@ pub fn build_stream_http_clients(
     cfg: &ClientConfig,
     system_proxy: Option<&str>,
 ) -> Result<StreamHttpClients> {
-    build_clients(cfg, system_proxy, None)
+    build_clients(cfg, system_proxy, None, true)
 }
 
 #[cfg(test)]
@@ -338,5 +344,12 @@ mod tests {
             extract_url_ip_family("https://r1.googlevideo.com/videoplayback?itag=18"),
             None
         );
+    }
+
+    #[test]
+    fn build_api_http_clients_omits_ipv6_pool() {
+        let clients = build_api_http_clients(&ClientConfig::default(), None).unwrap();
+        assert!(clients.ipv6.is_none());
+        assert!(!clients.client_for_url("https://r1.googlevideo.com/videoplayback?ip=2001:db8::1").1);
     }
 }

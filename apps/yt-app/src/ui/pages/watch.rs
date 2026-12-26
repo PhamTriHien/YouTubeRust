@@ -28,9 +28,17 @@ fn related_dedup_key(it: &Item) -> Option<String> {
     }
 }
 
+const MAX_RELATED_ITEMS: usize = 120;
+
 fn push_unique_related(dst: &mut Vec<Item>, incoming: impl IntoIterator<Item = Item>) {
+    if dst.len() >= MAX_RELATED_ITEMS {
+        return;
+    }
     let mut seen: HashSet<String> = dst.iter().filter_map(related_dedup_key).collect();
     for it in incoming {
+        if dst.len() >= MAX_RELATED_ITEMS {
+            break;
+        }
         if let Some(k) = related_dedup_key(&it)
             && seen.insert(k)
         {
@@ -1024,8 +1032,13 @@ pub fn WatchPage(
             inf_triggered.set(None);
             let mut deduped = Vec::new();
             push_unique_related(&mut deduped, w.related.iter().cloned());
+            let hit_cap = deduped.len() >= MAX_RELATED_ITEMS;
             related_items.set(deduped);
-            related_cont.set(w.related_continuation.clone());
+            related_cont.set(if hit_cap {
+                None
+            } else {
+                w.related_continuation.clone()
+            });
             related_error.set(None);
             if let Some(pl) = &w.playlist
                 && !pl.items.is_empty()
@@ -1072,8 +1085,12 @@ pub fn WatchPage(
                         if !alive_flag.load(Ordering::SeqCst) {
                             return;
                         }
-                        push_unique_related(&mut related_items.write(), page.items);
-                        related_cont.set(page.continuation);
+                        let hit_cap = {
+                            let mut list = related_items.write();
+                            push_unique_related(&mut list, page.items);
+                            list.len() >= MAX_RELATED_ITEMS
+                        };
+                        related_cont.set(if hit_cap { None } else { page.continuation });
                     }
                     Err(e) => {
                         if alive_flag.load(Ordering::SeqCst) {
@@ -1116,10 +1133,16 @@ pub fn WatchPage(
             let is_loading_more = related_loading_more();
             let has_err = related_error().is_some();
             let cont = related_cont();
+            let item_count = related_items.read().len();
             let next_ep = *inf_epoch.peek() + 1;
             inf_epoch.set(next_ep);
 
-            if !enabled || !on_related || is_loading_more || has_err {
+            if !enabled
+                || !on_related
+                || is_loading_more
+                || has_err
+                || item_count >= MAX_RELATED_ITEMS
+            {
                 crate::ui::shell::stop_infinite_observer("yt-inf-watch-related");
                 return;
             }
@@ -3223,7 +3246,11 @@ pub fn WatchPage(
                             {if related_loading_more() { tr(&ui_lang, "Loading...") } else { tr(&ui_lang, "Load more") }}
                         }
                     }
-                    if settings.infinite_scroll {
+                    if settings.infinite_scroll
+                        && related_items.read().len() < MAX_RELATED_ITEMS
+                        && !related_loading_more()
+                        && related_error().is_none()
+                    {
                         div { id: "yt-inf-watch-related", class: "infinite-sentinel" }
                     }
                 }

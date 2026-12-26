@@ -5,6 +5,8 @@ use std::collections::HashSet;
 use yt_core::{ChannelItem, Item, PostItem, SearchFilter, VideoItem};
 use yt_store::is_filtered;
 
+const MAX_SEARCH_ITEMS: usize = 240;
+
 fn item_dedup_key(it: &Item) -> String {
     match it {
         Item::Video(v) => format!("v:{}", v.id),
@@ -114,7 +116,11 @@ pub fn SearchPage(query: String, initial_filter: SearchFilter) -> Element {
             match yt.search_in_region(&q, &f, &reg).await {
                 Ok(page) => {
                     if *load_seq.peek() == seq {
-                        if !page.items.is_empty() {
+                        let mut loaded = page.items;
+                        let hit_cap = loaded.len() >= MAX_SEARCH_ITEMS;
+                        loaded.truncate(MAX_SEARCH_ITEMS);
+                        let next_cont = if hit_cap { None } else { page.continuation };
+                        if !loaded.is_empty() {
                             ctx_save.put_feed_snapshot(
                                 format!("search:{}:{}", q.trim(), reg),
                                 FeedSnapshot {
@@ -123,15 +129,15 @@ pub fn SearchPage(query: String, initial_filter: SearchFilter) -> Element {
                                     active_chip_title: page.spelling_correction.clone(),
                                     selected_chip: None,
                                     home_chips: Vec::new(),
-                                    items: page.items.clone(),
-                                    continuation: page.continuation.clone(),
+                                    items: loaded.clone(),
+                                    continuation: next_cont.clone(),
                                     updated_at: std::time::Instant::now(),
                                 },
                             );
                         }
-                        items.set(page.items);
+                        items.set(loaded);
                         spelling_correction.set(page.spelling_correction);
-                        continuation.set(page.continuation);
+                        continuation.set(next_cont);
                         loading.set(false);
                     }
                 }
@@ -161,17 +167,22 @@ pub fn SearchPage(query: String, initial_filter: SearchFilter) -> Element {
                 if *load_seq.peek() == seq {
                     match res {
                         Ok(page) => {
-                            let snap_items = {
+                            let (snap_items, hit_cap) = {
                                 let mut existing = items.write();
                                 let mut seen: HashSet<String> =
                                     existing.iter().map(item_dedup_key).collect();
                                 for it in page.items {
+                                    if existing.len() >= MAX_SEARCH_ITEMS {
+                                        break;
+                                    }
                                     if seen.insert(item_dedup_key(&it)) {
                                         existing.push(it);
                                     }
                                 }
-                                existing.clone()
+                                let hit_cap = existing.len() >= MAX_SEARCH_ITEMS;
+                                (existing.clone(), hit_cap)
                             };
+                            let next_cont = if hit_cap { None } else { page.continuation };
                             if !snap_items.is_empty() {
                                 let snap_key = format!(
                                     "search:{}:{}",
@@ -187,12 +198,12 @@ pub fn SearchPage(query: String, initial_filter: SearchFilter) -> Element {
                                         selected_chip: None,
                                         home_chips: Vec::new(),
                                         items: snap_items,
-                                        continuation: page.continuation.clone(),
+                                        continuation: next_cont.clone(),
                                         updated_at: std::time::Instant::now(),
                                     },
                                 );
                             }
-                            continuation.set(page.continuation);
+                            continuation.set(next_cont);
                         }
                         Err(e) => load_more_error.set(Some(e.to_string())),
                     }
@@ -209,10 +220,11 @@ pub fn SearchPage(query: String, initial_filter: SearchFilter) -> Element {
         let is_loading_more = loading_more();
         let has_err = load_more_error().is_some();
         let cont = continuation();
+        let item_count = items.read().len();
         let next_ep = *inf_epoch.peek() + 1;
         inf_epoch.set(next_ep);
 
-        if !enabled || is_loading || is_loading_more || has_err {
+        if !enabled || is_loading || is_loading_more || has_err || item_count >= MAX_SEARCH_ITEMS {
             crate::ui::shell::stop_infinite_observer("yt-inf-search");
             return;
         }
@@ -615,7 +627,12 @@ pub fn SearchPage(query: String, initial_filter: SearchFilter) -> Element {
             }
 
             if let Some(tok) = continuation() {
-                if settings.infinite_scroll && !loading() && !loading_more() && load_more_error().is_none() {
+                if settings.infinite_scroll
+                    && !loading()
+                    && !loading_more()
+                    && load_more_error().is_none()
+                    && raw_items.len() < MAX_SEARCH_ITEMS
+                {
                     div { id: "yt-inf-search", class: "infinite-sentinel" }
                 }
                 div { class: "center-actions",

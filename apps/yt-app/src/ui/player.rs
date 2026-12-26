@@ -1282,7 +1282,7 @@ fn build_playback_script(
         if (audioSrcUrl) {{
             audioEl = document.createElement('audio');
             audioEl.id = 'yt-audio';
-            audioEl.preload = 'auto';
+            audioEl.preload = 'metadata';
             audioEl.crossOrigin = 'anonymous';
             audioEl.style.display = 'none';
             audioEl.src = audioSrcUrl;
@@ -1479,7 +1479,20 @@ fn build_playback_script(
 
         const sendState = (force, allowSave) => {{
             const now = Date.now();
-            const minGap = window.__ytAndroidBg ? 4000 : 250;
+            let minGap = 500;
+            if (window.__ytAndroidBg) {{
+                minGap = 4000;
+            }} else {{
+                const hostEl = document.getElementById('yt-player-host');
+                const shellEl = document.getElementById('yt-player-shell');
+                const controlsVisible = !!(window.__ytCtrlVisible || (shellEl && shellEl.classList.contains('controls-visible')));
+                const isMini = !!(hostEl && hostEl.classList.contains('mode-mini'));
+                const isScrubbing = !!(window.__ytScrubbing || window.__ytBarScrubbing || window.__ytStageSwipeActive);
+                const statsOpen = !!document.getElementById('yt-stats-overlay');
+                if (controlsVisible || isMini || isScrubbing || statsOpen || video.paused) {{
+                    minGap = 250;
+                }}
+            }}
             if (!force && now - lastStateAt < minGap) return;
             lastStateAt = now;
             const t = isFinite(video.currentTime) ? video.currentTime : 0;
@@ -2007,12 +2020,13 @@ fn build_playback_script(
                     return;
                 }}
                 const hlsConfig = {{
-                    enableWorker: true,
+                    enableWorker: false,
                     startPosition: resumeAt > 0 ? resumeAt : -1,
-                    backBufferLength: 30,
-                    maxBufferLength: 30,
-                    maxMaxBufferLength: 60,
-                    maxBufferSize: 30 * 1000 * 1000,
+                    backBufferLength: 12,
+                    maxBufferLength: 15,
+                    maxMaxBufferLength: 30,
+                    maxBufferSize: 15 * 1000 * 1000,
+                    frontBufferFlushThreshold: 30,
                     manifestLoadingTimeOut: 12000,
                     manifestLoadingMaxRetry: 2,
                     manifestLoadingRetryDelay: 1000,
@@ -2893,9 +2907,13 @@ pub fn PersistentPlayer() -> Element {
                     shell.classList.toggle('cursor-hidden', !!curHidden);
                 }
                 if (window.__ytCtrlVisible !== !!vis || window.__ytCursorHidden !== !!curHidden) {
+                    const becameVisible = !window.__ytCtrlVisible && !!vis;
                     window.__ytCtrlVisible = !!vis;
                     window.__ytCursorHidden = !!curHidden;
                     dioxus.send({ action: 'controls_vis', visible: !!vis, cursor_hidden: !!curHidden });
+                    if (becameVisible && window.__ytSendStateNow) {
+                        window.__ytSendStateNow();
+                    }
                 }
             };
             const isPlayerInteracting = () => !!(window.__ytBarScrubbing || window.__ytStageSwipeActive);
@@ -4087,6 +4105,7 @@ pub fn PersistentPlayer() -> Element {
                 let _ = prev_tx.send(WatchtimeEvent::Finish { secs: last_t });
             }
             reset_js_player();
+            ctx_loader.proxy.clear_remote_entries();
             if *player.is_fullscreen.peek() {
                 player.is_fullscreen.set(false);
                 set_native_fullscreen(false);
@@ -5787,11 +5806,12 @@ pub fn PersistentPlayer() -> Element {
         }
     };
 
+    let controls_shown = !is_playing || show_player_settings() || controls_visible();
     let mut shell_class = String::from("player-shell");
     if !is_playing || show_player_settings() {
         shell_class.push_str(" is-paused controls-visible");
     } else {
-        if controls_visible() {
+        if controls_shown {
             shell_class.push_str(" controls-visible");
         }
         if cursor_hidden() {
@@ -5876,6 +5896,7 @@ pub fn PersistentPlayer() -> Element {
                     class: "video-el",
                     style: if is_audio_only { "opacity: 0; position: absolute; inset: 0; pointer-events: none;" } else { "" },
                     poster: "{poster_url}",
+                    preload: "metadata",
                     controls: false,
                     playsinline: true,
                     crossorigin: "anonymous",
@@ -6700,6 +6721,7 @@ pub fn PersistentPlayer() -> Element {
                             heatmap_path,
                             sb_bars,
                             chapter_ticks,
+                            controls_shown,
                         }
 
                         div { class: "ctrl-row",
@@ -6796,6 +6818,7 @@ pub fn PersistentPlayer() -> Element {
                             PlayerTimeAndChapter {
                                 scrub_frac,
                                 is_live,
+                                controls_shown,
                                 ui_lang: ui_lang.clone(),
                             }
 
@@ -7099,14 +7122,28 @@ fn PlayerSeekBar(
     heatmap_path: Signal<Option<String>>,
     sb_bars: Memo<Vec<SbBarEntry>>,
     chapter_ticks: Memo<Vec<(String, f64, String)>>,
+    controls_shown: bool,
 ) -> Element {
     let ctx = use_context::<AppContext>();
     let player = use_context::<PlayerState>();
-    let cur = (player.current_time)();
-    let dur = (player.duration)();
-    let buf_s = buffered_secs();
     let scrub_val = scrub_frac();
     let hover_val = hover_frac();
+    let active_ui = controls_shown || scrub_val.is_some() || hover_val.is_some();
+    let cur = if active_ui {
+        (player.current_time)()
+    } else {
+        *player.current_time.peek()
+    };
+    let dur = if active_ui {
+        (player.duration)()
+    } else {
+        *player.duration.peek()
+    };
+    let buf_s = if active_ui {
+        buffered_secs()
+    } else {
+        *buffered_secs.peek()
+    };
     let pct = if dur > 0.0 {
         ((cur / dur) * 100.0).clamp(0.0, 100.0)
     } else {
@@ -7120,7 +7157,11 @@ fn PlayerSeekBar(
     let display_pct = scrub_val
         .map(|f| (f * 100.0).clamp(0.0, 100.0))
         .unwrap_or(pct);
-    let hm_path = heatmap_path.read().clone();
+    let hm_path = if active_ui {
+        heatmap_path.read().clone()
+    } else {
+        heatmap_path.peek().clone()
+    };
     let storyboard_tooltip = hover_val.and_then(|frac| {
         if dur <= 0.0 {
             return None;
@@ -7311,16 +7352,35 @@ fn PlayerSeekBar(
 }
 
 #[component]
-fn PlayerTimeAndChapter(scrub_frac: Signal<Option<f64>>, is_live: bool, ui_lang: String) -> Element {
+fn PlayerTimeAndChapter(
+    scrub_frac: Signal<Option<f64>>,
+    is_live: bool,
+    controls_shown: bool,
+    ui_lang: String,
+) -> Element {
     let player = use_context::<PlayerState>();
-    let cur = (player.current_time)();
-    let dur = (player.duration)();
-    let display_cur = scrub_frac()
+    let scrub_val = scrub_frac();
+    let active_ui = controls_shown || scrub_val.is_some();
+    let cur = if active_ui {
+        (player.current_time)()
+    } else {
+        *player.current_time.peek()
+    };
+    let dur = if active_ui {
+        (player.duration)()
+    } else {
+        *player.duration.peek()
+    };
+    let display_cur = scrub_val
         .filter(|_| dur > 0.0)
         .map(|f| f * dur)
         .unwrap_or(cur);
     let current_chapter = {
-        let active_guard = player.active.read();
+        let active_guard = if active_ui {
+            player.active.read()
+        } else {
+            player.active.peek()
+        };
         let active_watch = active_guard.as_ref().and_then(|a| a.watch.as_ref());
         active_chapter_title(active_watch, display_cur).map(str::to_string)
     };
@@ -7637,6 +7697,7 @@ fn PlayerStatsOverlay(
     let vol_now = if is_muted { 0.0 } else { volume() };
     rsx! {
         div {
+            id: "yt-stats-overlay",
             class: "stats-overlay",
             onclick: move |e: MouseEvent| e.stop_propagation(),
             div { style: "display: flex; align-items: center; justify-content: space-between; gap: 0.75rem; margin-bottom: 0.375rem; font-weight: 700;",
@@ -7772,6 +7833,14 @@ mod tests {
                 assert!(script.contains("s.remove()"));
                 assert!(script.contains("ensureHls"));
                 assert!(script.contains("hls.loadSource"));
+                assert!(script.contains("audioEl.preload = 'metadata';"));
+                assert!(script.contains("enableWorker: false,"));
+                assert!(script.contains("backBufferLength: 12,"));
+                assert!(script.contains("maxBufferLength: 15,"));
+                assert!(script.contains("maxMaxBufferLength: 30,"));
+                assert!(script.contains("maxBufferSize: 15 * 1000 * 1000,"));
+                assert!(script.contains("frontBufferFlushThreshold: 30,"));
+                assert!(script.contains("let minGap = 500;"));
             }
         }
     }

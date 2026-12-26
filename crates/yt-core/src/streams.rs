@@ -9,7 +9,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const STREAM_CACHE_TTL: Duration = Duration::from_secs(4 * 3600);
 const STREAM_EXCLUDED_CACHE_TTL: Duration = Duration::from_secs(5 * 60);
-const STREAM_CACHE_MAX_ENTRIES: usize = 128;
+const STREAM_CACHE_MAX_ENTRIES: usize = 32;
 const STREAM_EXPIRE_MARGIN_SECS: u64 = 300;
 const VISITOR_CACHE_TTL: Duration = Duration::from_secs(6 * 3600);
 const STREAM_CASCADE_DEADLINE: Duration = Duration::from_secs(22);
@@ -172,7 +172,9 @@ impl YtClient {
     }
 
     pub fn clear_stream_cache(&self) {
-        self.inner.stream_cache.lock().clear();
+        let mut cache = self.inner.stream_cache.lock();
+        cache.clear();
+        cache.shrink_to(16);
     }
 
     fn cache_get_stream(&self, video_id: &str) -> Option<StreamInfo> {
@@ -212,10 +214,12 @@ impl YtClient {
         {
             cache.remove(&oldest_key);
         }
+        let mut cached_info = info.clone();
+        cached_info.hls_master_manifest = None;
         cache.insert(
             video_id.to_string(),
             crate::CachedStreamEntry {
-                info: info.clone(),
+                info: cached_info,
                 inserted_at: Instant::now(),
                 ttl,
                 earliest_expire,
@@ -2989,14 +2993,24 @@ v60.m3u8
                     "https://manifest.googlevideo.com/api/manifest/expire/{}/master.m3u8",
                     now + 7200
                 )),
+                hls_master_manifest: Some((
+                    "https://manifest.googlevideo.com/master.m3u8".into(),
+                    "#EXTM3U\n".into(),
+                )),
                 ..Default::default()
             };
             client.cache_put_stream(&id, &info);
+            assert!(info.hls_master_manifest.is_some());
         }
-        let cache = client.inner.stream_cache.lock();
-        assert_eq!(cache.len(), STREAM_CACHE_MAX_ENTRIES);
-        assert!(cache.contains_key(&format!("vid_{}", STREAM_CACHE_MAX_ENTRIES + 19)));
-        assert!(!cache.contains_key("vid_0"));
+        let latest_id = format!("vid_{}", STREAM_CACHE_MAX_ENTRIES + 19);
+        {
+            let cache = client.inner.stream_cache.lock();
+            assert_eq!(cache.len(), STREAM_CACHE_MAX_ENTRIES);
+            assert!(cache.contains_key(&latest_id));
+            assert!(!cache.contains_key("vid_0"));
+        }
+        let cached = client.cache_get_stream(&latest_id).unwrap();
+        assert!(cached.hls_master_manifest.is_none());
     }
 
     #[test]

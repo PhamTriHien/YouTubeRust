@@ -122,7 +122,7 @@ impl Default for Settings {
             theater_mode: false,
             ui_language: "en".into(),
             ui_scale: 0,
-            ambient_mode: true,
+            ambient_mode: false,
             caption_font_size: 100,
             caption_bg_opacity: 75,
             minimize_to_tray: false,
@@ -2047,6 +2047,7 @@ pub(crate) mod tests {
         let snap = store.settings_snapshot();
         assert!(!snap.shorts_autoadvance);
         assert!(!snap.theater_mode);
+        assert!(!snap.ambient_mode);
         assert!(store.auth_session_load().is_none());
 
         let mut cookies = std::collections::BTreeMap::new();

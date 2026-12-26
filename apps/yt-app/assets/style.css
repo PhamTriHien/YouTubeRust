@@ -8,7 +8,7 @@
         radial-gradient(ellipse 56% 48% at 88% 10%, rgba(99, 102, 241, 0.14), transparent 60%),
         radial-gradient(ellipse 64% 55% at 52% 96%, rgba(14, 165, 233, 0.12), transparent 64%),
         linear-gradient(160deg, #060a12 0%, #091221 48%, #070d18 100%);
-    --glass-chrome: rgba(8, 16, 30, 0.34);
+    --glass-chrome: rgba(9, 14, 24, 0.94);
     --glass-surface: rgba(12, 24, 42, 0.30);
     --glass-elev: rgba(8, 17, 32, 0.56);
     --surface-card: rgba(13, 23, 41, 0.72);
@@ -74,7 +74,7 @@
         radial-gradient(ellipse 58% 48% at 88% 8%, rgba(147, 197, 253, 0.28), transparent 60%),
         radial-gradient(ellipse 62% 54% at 50% 96%, rgba(165, 243, 252, 0.24), transparent 64%),
         linear-gradient(160deg, #ecf5fd 0%, #f5faff 48%, #e4f0fb 100%);
-    --glass-chrome: rgba(255, 255, 255, 0.28);
+    --glass-chrome: rgba(246, 250, 255, 0.95);
     --glass-surface: rgba(255, 255, 255, 0.32);
     --glass-elev: rgba(248, 252, 255, 0.62);
     --surface-card: rgba(255, 255, 255, 0.76);
@@ -347,12 +347,6 @@ html:has(.app-shell.native-glass) body {
         rgba(238, 246, 255, 0.68);
 }
 
-.app-shell.native-glass .top-bar,
-.app-shell.native-glass .sidebar {
-    backdrop-filter: blur(4px) saturate(140%);
-    -webkit-backdrop-filter: blur(4px) saturate(140%);
-}
-
 .top-bar {
     height: calc(var(--header-h) + env(safe-area-inset-top, 0px));
     min-height: calc(var(--header-h) + env(safe-area-inset-top, 0px));
@@ -362,9 +356,7 @@ html:has(.app-shell.native-glass) body {
     padding: env(safe-area-inset-top, 0px) 1.1429rem 0;
     background-color: var(--glass-chrome);
     background-image: var(--surface-sheen);
-    backdrop-filter: blur(var(--blur-chrome)) saturate(190%) brightness(1.05);
-    -webkit-backdrop-filter: blur(var(--blur-chrome)) saturate(190%) brightness(1.05);
-    border-bottom: 1px solid var(--glass-border);
+    border-bottom: 1px solid var(--border);
     box-shadow: var(--glass-inset), 0 6px 20px rgba(2, 8, 20, 0.12);
     position: fixed;
     top: 0;
@@ -692,15 +684,13 @@ html:has(.app-shell.native-glass) body {
     z-index: 42;
     width: var(--sidebar-w);
     min-width: var(--sidebar-w);
-    border-right: 1px solid var(--glass-border);
+    border-right: 1px solid var(--border);
     padding: 0.8571rem 0.6429rem calc(0.8571rem + env(safe-area-inset-bottom, 0px));
     display: flex;
     flex-direction: column;
     gap: 0.2857rem;
     background-color: var(--glass-chrome);
     background-image: var(--surface-sheen);
-    backdrop-filter: blur(var(--blur-chrome)) saturate(190%) brightness(1.05);
-    -webkit-backdrop-filter: blur(var(--blur-chrome)) saturate(190%) brightness(1.05);
     box-shadow: inset -1px 0 0 rgba(255, 255, 255, 0.05);
     overflow-y: auto;
 }
@@ -952,7 +942,15 @@ html:has(.app-shell.native-glass) body {
     flex-direction: column;
     gap: 0.6429rem;
     cursor: pointer;
-    contain: style;
+    content-visibility: auto;
+    contain: layout style;
+    contain-intrinsic-size: auto 18rem;
+}
+
+.video-card.has-open-menu {
+    content-visibility: visible !important;
+    contain: style !important;
+    z-index: 20;
 }
 
 .thumb-wrap {
@@ -1235,10 +1233,8 @@ html:has(.app-shell.native-glass) body {
     height: auto;
     z-index: 48;
     border-radius: 1.2857rem;
-    background-color: var(--glass-elev);
+    background-color: var(--glass-chrome);
     background-image: var(--surface-sheen);
-    backdrop-filter: blur(14px) saturate(220%);
-    -webkit-backdrop-filter: blur(14px) saturate(220%);
     box-shadow: var(--glass-inset), var(--shadow-pop);
     border: 1px solid var(--glass-border-strong);
     animation: miniPlayerIn 220ms var(--ease-drawer) backwards;
@@ -1256,7 +1252,9 @@ html:has(.app-shell.native-glass) body {
 }
 
 .app-shell.native-fullscreen .player-host.mode-docked,
-.app-shell.native-fullscreen .player-host.mode-mini {
+.app-shell.native-fullscreen .player-host.mode-mini,
+.player-host.mode-fullscreen,
+.player-host.native-fullscreen {
     left: 0 !important;
     top: 0 !important;
     right: auto !important;
@@ -1267,6 +1265,8 @@ html:has(.app-shell.native-glass) body {
     display: flex !important;
     border-radius: 0 !important;
     border: none !important;
+    box-shadow: none !important;
+    clip-path: none !important;
     transform: none !important;
     z-index: 80 !important;
 }
@@ -1287,6 +1287,8 @@ html:has(.app-shell.native-glass) body {
     height: 100dvh !important;
     border-radius: 0 !important;
     border: none !important;
+    box-shadow: none !important;
+    clip-path: none !important;
     transform: none !important;
     z-index: 9999;
 }
@@ -1405,9 +1407,7 @@ html:has(.app-shell.native-glass) body {
     align-items: center;
     justify-content: safe center;
     gap: 0.7143rem;
-    background: rgba(6, 12, 22, 0.78);
-    backdrop-filter: blur(8px);
-    -webkit-backdrop-filter: blur(8px);
+    background: rgba(10, 15, 26, 0.90);
     color: #fff;
     padding: 0.85rem 1rem;
     text-align: center;
@@ -1430,8 +1430,6 @@ html:has(.app-shell.native-glass) body {
 .player-status-overlay.is-buffering {
     pointer-events: none;
     background: rgba(6, 10, 18, 0.25);
-    backdrop-filter: none;
-    -webkit-backdrop-filter: none;
     z-index: 4;
 }
 
@@ -1466,16 +1464,19 @@ html:has(.app-shell.native-glass) body {
     color: #fff;
     z-index: 5;
     opacity: 0;
+    visibility: hidden;
     transform: translate3d(0, 0.35rem, 0);
     pointer-events: none;
-    transition: opacity 180ms var(--ease-out), transform 180ms var(--ease-out);
+    transition: opacity 180ms var(--ease-out), transform 180ms var(--ease-out), visibility 0s linear 180ms;
 }
 
 .player-shell.controls-visible .player-overlay-controls,
 .player-shell.is-paused .player-overlay-controls {
     opacity: 1;
+    visibility: visible;
     transform: none;
     pointer-events: auto;
+    transition: opacity 150ms var(--ease-out), transform 150ms var(--ease-out), visibility 0s;
 }
 
 .player-shell.cursor-hidden {
@@ -1578,10 +1579,8 @@ html:has(.app-shell.native-glass) body {
     transform: translateX(-50%);
     padding: 0.5714rem 1.2857rem;
     border-radius: 999px;
-    background: rgba(12, 22, 39, 0.72);
-    background-image: linear-gradient(180deg, rgba(255, 255, 255, 0.22) 0%, transparent 62%);
-    backdrop-filter: blur(var(--blur-overlay)) saturate(180%);
-    -webkit-backdrop-filter: blur(var(--blur-overlay)) saturate(180%);
+    background: rgba(10, 15, 26, 0.90);
+    background-image: linear-gradient(180deg, rgba(255, 255, 255, 0.14) 0%, transparent 62%);
     border: 1px solid rgba(255, 255, 255, 0.24);
     box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.34), 0 10px 24px rgba(0, 0, 0, 0.36);
     color: #fff;
@@ -1600,10 +1599,8 @@ html:has(.app-shell.native-glass) body {
     min-width: 12.1429rem;
     padding: 0.6429rem 1rem 0.7143rem;
     border-radius: 1rem;
-    background: rgba(12, 22, 39, 0.78);
-    background-image: linear-gradient(180deg, rgba(255, 255, 255, 0.2) 0%, transparent 62%);
-    backdrop-filter: blur(var(--blur-overlay)) saturate(180%);
-    -webkit-backdrop-filter: blur(var(--blur-overlay)) saturate(180%);
+    background: rgba(10, 15, 26, 0.92);
+    background-image: linear-gradient(180deg, rgba(255, 255, 255, 0.14) 0%, transparent 62%);
     border: 1px solid rgba(255, 255, 255, 0.24);
     box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.34), 0 10px 24px rgba(0, 0, 0, 0.38);
     color: #fff;
@@ -1712,9 +1709,7 @@ html:has(.app-shell.native-glass) body {
     position: absolute;
     bottom: 2rem;
     transform: translateX(-50%);
-    background: rgba(12, 22, 39, 0.84);
-    backdrop-filter: blur(14px) saturate(180%);
-    -webkit-backdrop-filter: blur(14px) saturate(180%);
+    background: rgba(10, 15, 26, 0.94);
     border: 1px solid rgba(255, 255, 255, 0.34);
     border-radius: 0.7143rem;
     overflow: hidden;
@@ -1797,10 +1792,8 @@ html:has(.app-shell.native-glass) body {
     max-width: calc(100% - 1.7143rem);
     max-height: 70%;
     overflow-y: auto;
-    background: rgba(12, 22, 39, 0.80);
-    background-image: linear-gradient(180deg, rgba(255, 255, 255, 0.12) 0%, transparent 40%);
-    backdrop-filter: blur(22px) saturate(190%);
-    -webkit-backdrop-filter: blur(22px) saturate(190%);
+    background: rgba(10, 15, 26, 0.94);
+    background-image: linear-gradient(180deg, rgba(255, 255, 255, 0.10) 0%, transparent 40%);
     color: #fff;
     border: 1px solid rgba(255, 255, 255, 0.24);
     border-radius: 1.1429rem;
@@ -1827,13 +1820,11 @@ html:has(.app-shell.native-glass) body {
     right: 1.1429rem;
     bottom: 4.4286rem;
     z-index: 11;
-    background: rgba(12, 22, 39, 0.74);
-    background-image: linear-gradient(180deg, rgba(255, 255, 255, 0.22) 0%, transparent 60%);
-    backdrop-filter: blur(var(--blur-overlay)) saturate(180%);
-    -webkit-backdrop-filter: blur(var(--blur-overlay)) saturate(180%);
+    background: rgba(10, 15, 26, 0.90);
+    background-image: linear-gradient(180deg, rgba(255, 255, 255, 0.14) 0%, transparent 60%);
     color: #fff;
     border: 1px solid rgba(255, 255, 255, 0.30);
-    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.34), 0 8px 20px rgba(0, 0, 0, 0.36);
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.30), 0 8px 20px rgba(0, 0, 0, 0.42);
     border-radius: 999px;
     padding: 0.4286rem 1.0714rem;
     font-size: 0.8929rem;
@@ -1845,7 +1836,7 @@ html:has(.app-shell.native-glass) body {
 
 @media (hover: hover) and (pointer: fine) {
     .sb-manual-skip:hover {
-        background: rgba(24, 42, 72, 0.86);
+        background: rgba(20, 32, 54, 0.96);
     }
 }
 
@@ -1873,9 +1864,7 @@ html:has(.app-shell.native-glass) body {
     top: 0.8571rem;
     z-index: 11;
     max-width: min(25.7143rem, calc(100% - 1.7143rem));
-    background: rgba(12, 22, 39, 0.76);
-    backdrop-filter: blur(18px) saturate(180%);
-    -webkit-backdrop-filter: blur(18px) saturate(180%);
+    background: rgba(10, 15, 26, 0.92);
     color: #f1f6ff;
     border: 1px solid rgba(255, 255, 255, 0.22);
     box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.26), 0 10px 26px rgba(0, 0, 0, 0.42);
@@ -2125,10 +2114,8 @@ html:has(.app-shell.native-glass) body {
     align-items: center;
     gap: 0.7143rem;
     padding: 0.6429rem 1rem;
-    background: rgba(12, 22, 39, 0.80);
-    background-image: linear-gradient(180deg, rgba(255, 255, 255, 0.14) 0%, transparent 55%);
-    backdrop-filter: blur(18px) saturate(185%);
-    -webkit-backdrop-filter: blur(18px) saturate(185%);
+    background: rgba(10, 15, 26, 0.92);
+    background-image: linear-gradient(180deg, rgba(255, 255, 255, 0.12) 0%, transparent 55%);
     border: 1px solid rgba(255, 123, 137, 0.55);
     box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.26), 0 10px 26px rgba(0, 0, 0, 0.42);
     border-radius: 1rem;
@@ -2991,10 +2978,8 @@ html:has(.app-shell.native-glass) body {
     width: 4.4286rem;
     height: 4.4286rem;
     border-radius: 50%;
-    background: rgba(12, 22, 39, 0.68);
-    background-image: linear-gradient(180deg, rgba(255, 255, 255, 0.24) 0%, transparent 60%);
-    backdrop-filter: blur(14px) saturate(180%);
-    -webkit-backdrop-filter: blur(14px) saturate(180%);
+    background: rgba(10, 15, 26, 0.88);
+    background-image: linear-gradient(180deg, rgba(255, 255, 255, 0.16) 0%, transparent 60%);
     border: 1px solid rgba(255, 255, 255, 0.28);
     box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.36), 0 10px 28px rgba(0, 0, 0, 0.40);
     color: #fff;
@@ -3051,12 +3036,10 @@ html:has(.app-shell.native-glass) body {
     width: 2.9rem;
     height: 2.9rem;
     border-radius: 50%;
-    background-color: rgba(10, 18, 34, 0.60);
-    background-image: linear-gradient(180deg, rgba(255, 255, 255, 0.16) 0%, transparent 58%);
-    backdrop-filter: blur(6px);
-    -webkit-backdrop-filter: blur(6px);
+    background-color: rgba(10, 15, 26, 0.88);
+    background-image: linear-gradient(180deg, rgba(255, 255, 255, 0.14) 0%, transparent 58%);
     border: 1px solid rgba(255, 255, 255, 0.26);
-    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.32), 0 6px 18px rgba(0, 0, 0, 0.36);
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.28), 0 6px 18px rgba(0, 0, 0, 0.42);
     color: #fff;
     display: flex;
     align-items: center;
@@ -3067,7 +3050,7 @@ html:has(.app-shell.native-glass) body {
 
 @media (hover: hover) and (pointer: fine) {
     .shorts-rail-btn:not(:disabled):hover .shorts-rail-circle {
-        background-color: rgba(18, 28, 46, 0.72);
+        background-color: rgba(18, 28, 46, 0.94);
         border-color: rgba(255, 255, 255, 0.42);
     }
 }
@@ -3092,9 +3075,7 @@ html:has(.app-shell.native-glass) body {
     pointer-events: none;
     max-width: min(82%, 18rem);
     text-align: center;
-    background: rgba(10, 16, 28, 0.76);
-    backdrop-filter: blur(12px) saturate(170%);
-    -webkit-backdrop-filter: blur(12px) saturate(170%);
+    background: rgba(10, 15, 26, 0.90);
     color: #fff;
     padding: 0.38rem 0.9rem;
     border-radius: 999px;
@@ -3630,11 +3611,9 @@ input[type="checkbox"]:not(.toggle-switch):disabled {
     width: 25.7143rem;
     height: 100%;
     max-height: 100%;
-    background-color: var(--glass-surface);
+    background-color: var(--glass-chrome);
     background-image: var(--surface-sheen);
-    backdrop-filter: blur(var(--blur-chrome)) saturate(190%) brightness(1.05);
-    -webkit-backdrop-filter: blur(var(--blur-chrome)) saturate(190%) brightness(1.05);
-    border: 1px solid var(--glass-border);
+    border: 1px solid var(--border);
     box-shadow: var(--glass-inset), var(--shadow-pop);
     border-radius: 1.2857rem;
     display: flex;
@@ -4449,9 +4428,7 @@ input[type="checkbox"]:not(.toggle-switch):disabled {
         grid-template-columns: repeat(5, minmax(0, 1fr));
         background-color: var(--glass-chrome);
         background-image: var(--surface-sheen);
-        backdrop-filter: blur(var(--blur-chrome)) saturate(190%) brightness(1.05);
-        -webkit-backdrop-filter: blur(var(--blur-chrome)) saturate(190%) brightness(1.05);
-        border-top: 1px solid var(--glass-border);
+        border-top: 1px solid var(--border);
         box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.22);
         z-index: 40;
     }
@@ -4602,8 +4579,6 @@ input[type="checkbox"]:not(.toggle-switch):disabled {
 
     .app-shell.route-shorts .top-bar {
         background: linear-gradient(180deg, rgba(4, 9, 18, 0.62) 0%, transparent 100%);
-        backdrop-filter: none;
-        -webkit-backdrop-filter: none;
         border-bottom: none;
         box-shadow: none;
         color: #fff;
@@ -4920,13 +4895,12 @@ video::cue {
 
 .ambient-glow {
     position: absolute;
-    inset: -1.7143rem;
+    inset: -0.75rem;
     background-size: cover;
     background-position: center;
-    filter: blur(32px) saturate(1.25);
+    filter: blur(18px) saturate(1.15);
     contain: strict;
-    transform: translateZ(0);
-    opacity: 0.45;
+    opacity: 0.30;
     pointer-events: none;
     z-index: 0;
 }
@@ -4937,7 +4911,7 @@ video::cue {
 
 @media (max-width: 767px) {
     .ambient-glow {
-        filter: blur(20px) saturate(1.2);
+        filter: blur(14px) saturate(1.12);
     }
 }
 
@@ -4948,9 +4922,7 @@ video::cue {
     align-items: center;
     justify-content: center;
     padding: 1rem;
-    background: rgba(6, 12, 22, 0.74);
-    backdrop-filter: blur(var(--blur-overlay)) saturate(170%);
-    -webkit-backdrop-filter: blur(var(--blur-overlay)) saturate(170%);
+    background: rgba(10, 15, 26, 0.90);
     color: #fff;
     z-index: 6;
     animation: backdropFadeIn 170ms var(--ease-out) backwards;
@@ -4979,21 +4951,11 @@ video::cue {
     gap: 0.5714rem;
     padding: 0.6429rem 1.2857rem;
     border-radius: 999px;
-    background: rgba(12, 22, 39, 0.64);
-    backdrop-filter: blur(14px) saturate(175%);
-    -webkit-backdrop-filter: blur(14px) saturate(175%);
+    background: rgba(10, 15, 26, 0.88);
     border: 1px solid rgba(255, 255, 255, 0.26);
-    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.32), 0 0.5714rem 1.7143rem rgba(0, 0, 0, 0.36);
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.28), 0 0.5714rem 1.7143rem rgba(0, 0, 0, 0.42);
     color: #fff;
     font-weight: 600;
-}
-
-.theme-light .top-bar,
-.theme-light .sidebar,
-.theme-light .mobile-nav,
-.theme-light .shorts-comments-drawer {
-    backdrop-filter: blur(var(--blur-chrome)) saturate(190%) brightness(1.03);
-    -webkit-backdrop-filter: blur(var(--blur-chrome)) saturate(190%) brightness(1.03);
 }
 
 .app-shell.pip-window .top-bar,
@@ -5023,6 +4985,8 @@ video::cue {
     display: flex !important;
     border-radius: 0 !important;
     border: none !important;
+    box-shadow: none !important;
+    clip-path: none !important;
     transform: none !important;
     z-index: 80 !important;
 }
@@ -5176,10 +5140,8 @@ video::cue {
     width: 5.2857rem;
     height: 5.2857rem;
     border-radius: 50%;
-    background: rgba(12, 22, 39, 0.72);
-    background-image: linear-gradient(180deg, rgba(255, 255, 255, 0.24) 0%, transparent 60%);
-    backdrop-filter: blur(var(--blur-overlay)) saturate(185%);
-    -webkit-backdrop-filter: blur(var(--blur-overlay)) saturate(185%);
+    background: rgba(10, 15, 26, 0.88);
+    background-image: linear-gradient(180deg, rgba(255, 255, 255, 0.16) 0%, transparent 60%);
     border: 1px solid rgba(255, 255, 255, 0.28);
     box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.36), 0 12px 30px rgba(0, 0, 0, 0.42);
     color: #ff2e54;
@@ -5327,12 +5289,6 @@ video::cue {
     .card-menu-btn {
         width: 2.4rem;
         height: 2.4rem;
-    }
-
-    .shorts-rail-circle:not(.active) {
-        backdrop-filter: none;
-        -webkit-backdrop-filter: none;
-        background-color: rgba(10, 18, 34, 0.74);
     }
 }
 

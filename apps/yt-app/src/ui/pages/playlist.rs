@@ -5,6 +5,8 @@ use dioxus::prelude::*;
 use std::collections::HashSet;
 use yt_core::{Item, PlaylistItem, PlaylistPage as RemotePlaylist, PlaylistPrivacy, VideoItem};
 
+const MAX_PLAYLIST_ITEMS: usize = 400;
+
 fn format_video_count(n: usize) -> String {
     if n == 1 {
         "1 video".to_string()
@@ -152,10 +154,13 @@ pub fn PlaylistPage(playlist_id: String) -> Element {
                                 .filter(|d| !d.trim().is_empty())
                                 .or_else(|| info.channel_name.clone()),
                         );
+                        let mut loaded = vids;
+                        let hit_cap = loaded.len() >= MAX_PLAYLIST_ITEMS;
+                        loaded.truncate(MAX_PLAYLIST_ITEMS);
                         playlist_info.set(Some(info));
                         remote_editable.set(is_editable);
-                        videos.set(vids);
-                        continuation.set(cont);
+                        videos.set(loaded);
+                        continuation.set(if hit_cap { None } else { cont });
                         loading.set(false);
                     }
                 }
@@ -184,21 +189,27 @@ pub fn PlaylistPage(playlist_id: String) -> Element {
                 if *load_seq.peek() == seq {
                     match res {
                         Ok(page) => {
-                            let mut existing = videos.write();
-                            let mut seen: HashSet<String> = existing
-                                .iter()
-                                .map(|v| v.set_video_id.clone().unwrap_or_else(|| v.id.clone()))
-                                .collect();
-                            for it in page.items {
-                                if let Item::Video(v) = it {
-                                    let key =
-                                        v.set_video_id.clone().unwrap_or_else(|| v.id.clone());
-                                    if seen.insert(key) {
-                                        existing.push(v);
+                            let hit_cap = {
+                                let mut existing = videos.write();
+                                let mut seen: HashSet<String> = existing
+                                    .iter()
+                                    .map(|v| v.set_video_id.clone().unwrap_or_else(|| v.id.clone()))
+                                    .collect();
+                                for it in page.items {
+                                    if existing.len() >= MAX_PLAYLIST_ITEMS {
+                                        break;
+                                    }
+                                    if let Item::Video(v) = it {
+                                        let key =
+                                            v.set_video_id.clone().unwrap_or_else(|| v.id.clone());
+                                        if seen.insert(key) {
+                                            existing.push(v);
+                                        }
                                     }
                                 }
-                            }
-                            continuation.set(page.continuation);
+                                existing.len() >= MAX_PLAYLIST_ITEMS
+                            };
+                            continuation.set(if hit_cap { None } else { page.continuation });
                         }
                         Err(e) => load_more_error.set(Some(e.to_string())),
                     }
@@ -254,13 +265,20 @@ pub fn PlaylistPage(playlist_id: String) -> Element {
         let is_loading_more = loading_more();
         let has_err = load_more_error().is_some();
         let cont = continuation();
+        let item_count = videos.read().len();
         let has_web_now = *auth.has_web.read();
         let signed_in_now = *auth.signed_in.read();
         let locked = (pid_inf == "WL" && !has_web_now) || (pid_inf == "LL" && !signed_in_now);
         let next_ep = *inf_epoch.peek() + 1;
         inf_epoch.set(next_ep);
 
-        if locked || !enabled || is_loading || is_loading_more || has_err {
+        if locked
+            || !enabled
+            || is_loading
+            || is_loading_more
+            || has_err
+            || item_count >= MAX_PLAYLIST_ITEMS
+        {
             crate::ui::shell::stop_infinite_observer("yt-inf-playlist");
             return;
         }
@@ -892,7 +910,12 @@ pub fn PlaylistPage(playlist_id: String) -> Element {
             }
 
             if let Some(tok) = continuation() {
-                if settings_snap.infinite_scroll && !loading() && !loading_more() && load_more_error().is_none() {
+                if settings_snap.infinite_scroll
+                    && !loading()
+                    && !loading_more()
+                    && load_more_error().is_none()
+                    && list.len() < MAX_PLAYLIST_ITEMS
+                {
                     div { id: "yt-inf-playlist", class: "infinite-sentinel" }
                 }
                 div { class: "center-actions",

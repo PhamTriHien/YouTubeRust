@@ -6,6 +6,8 @@ use std::collections::{HashMap, HashSet};
 use yt_core::{Item, VideoItem};
 use yt_store::is_filtered;
 
+const MAX_SUBS_ITEMS: usize = 240;
+
 fn channel_initial(name: &str) -> String {
     name.trim()
         .chars()
@@ -244,7 +246,7 @@ pub fn SubscriptionsPage() -> Element {
             match yt.subscriptions_feed().await {
                 Ok(page) => {
                     if *yt_seq.peek() == seq {
-                        let videos: Vec<VideoItem> = page
+                        let mut videos: Vec<VideoItem> = page
                             .items
                             .into_iter()
                             .filter_map(|it| match it {
@@ -252,6 +254,9 @@ pub fn SubscriptionsPage() -> Element {
                                 _ => None,
                             })
                             .collect();
+                        let hit_cap = videos.len() >= MAX_SUBS_ITEMS;
+                        videos.truncate(MAX_SUBS_ITEMS);
+                        let next_cont = if hit_cap { None } else { page.continuation };
                         if !videos.is_empty() {
                             ctx_save.put_feed_snapshot(
                                 "subscriptions".to_string(),
@@ -262,13 +267,13 @@ pub fn SubscriptionsPage() -> Element {
                                     selected_chip: None,
                                     home_chips: Vec::new(),
                                     items: videos.iter().cloned().map(Item::Video).collect(),
-                                    continuation: page.continuation.clone(),
+                                    continuation: next_cont.clone(),
                                     updated_at: std::time::Instant::now(),
                                 },
                             );
                         }
                         yt_items.set(videos);
-                        yt_cont.set(page.continuation);
+                        yt_cont.set(next_cont);
                         yt_loading.set(false);
                     }
                 }
@@ -298,19 +303,24 @@ pub fn SubscriptionsPage() -> Element {
                 if *yt_seq.peek() == seq {
                     match res {
                         Ok(page) => {
-                            let snap_items: Vec<Item> = {
+                            let (snap_items, hit_cap): (Vec<Item>, bool) = {
                                 let mut existing = yt_items.write();
                                 let mut seen: HashSet<String> =
                                     existing.iter().map(|v| v.id.clone()).collect();
                                 for it in page.items {
+                                    if existing.len() >= MAX_SUBS_ITEMS {
+                                        break;
+                                    }
                                     if let Item::Video(v) = it
                                         && seen.insert(v.id.clone())
                                     {
                                         existing.push(v);
                                     }
                                 }
-                                existing.iter().cloned().map(Item::Video).collect()
+                                let hit_cap = existing.len() >= MAX_SUBS_ITEMS;
+                                (existing.iter().cloned().map(Item::Video).collect(), hit_cap)
                             };
+                            let next_cont = if hit_cap { None } else { page.continuation };
                             if !snap_items.is_empty() {
                                 ctx_save.put_feed_snapshot(
                                     "subscriptions".to_string(),
@@ -321,12 +331,12 @@ pub fn SubscriptionsPage() -> Element {
                                         selected_chip: None,
                                         home_chips: Vec::new(),
                                         items: snap_items,
-                                        continuation: page.continuation.clone(),
+                                        continuation: next_cont.clone(),
                                         updated_at: std::time::Instant::now(),
                                     },
                                 );
                             }
-                            yt_cont.set(page.continuation);
+                            yt_cont.set(next_cont);
                         }
                         Err(e) => yt_more_error.set(Some(e.to_string())),
                     }
@@ -345,10 +355,18 @@ pub fn SubscriptionsPage() -> Element {
         let is_loading_more = yt_loading_more();
         let has_err = yt_more_error().is_some();
         let cont = yt_cont();
+        let item_count = yt_items.read().len();
         let next_ep = *inf_epoch.peek() + 1;
         inf_epoch.set(next_ep);
 
-        if !enabled || !signed || !is_yt || is_loading || is_loading_more || has_err {
+        if !enabled
+            || !signed
+            || !is_yt
+            || is_loading
+            || is_loading_more
+            || has_err
+            || item_count >= MAX_SUBS_ITEMS
+        {
             crate::ui::shell::stop_infinite_observer("yt-inf-subs");
             return;
         }
@@ -639,7 +657,12 @@ pub fn SubscriptionsPage() -> Element {
             }
 
             if let Some(tok) = yt_cont() {
-                if settings.infinite_scroll && !yt_loading() && !yt_loading_more() && yt_more_error().is_none() {
+                if settings.infinite_scroll
+                    && !yt_loading()
+                    && !yt_loading_more()
+                    && yt_more_error().is_none()
+                    && raw_yt.len() < MAX_SUBS_ITEMS
+                {
                     div { id: "yt-inf-subs", class: "infinite-sentinel" }
                 }
                 div { class: "center-actions",

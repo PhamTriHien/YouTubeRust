@@ -256,7 +256,7 @@ pub fn VideoCard(
 
     rsx! {
         div {
-            class: "video-card",
+            class: if menu_open() { "video-card has-open-menu" } else { "video-card" },
             onclick: move |_| on_open.call((*vid_open).clone()),
             div {
                 class: "thumb-wrap",

@@ -102,6 +102,56 @@ pub struct AppContext {
     pub startup_warning: Arc<parking_lot::Mutex<Option<&'static str>>>,
 }
 
+const FEED_SNAPSHOT_TTL: std::time::Duration = std::time::Duration::from_secs(300);
+const FEED_SNAPSHOT_MAX_ENTRIES: usize = 6;
+const FEED_SNAPSHOT_MAX_ITEMS: usize = 120;
+const NAV_HISTORY_MAX: usize = 50;
+const AUTOPLAY_QUEUE_MAX: usize = 300;
+const OFFLINE_MAP_MAX: usize = 256;
+
+fn insert_feed_snapshot_at(
+    snapshots: &mut std::collections::HashMap<String, FeedSnapshotEntry>,
+    key: String,
+    mut snap: FeedSnapshot,
+    region: String,
+    language: String,
+    now: std::time::Instant,
+) {
+    snap.items.truncate(FEED_SNAPSHOT_MAX_ITEMS);
+    let entry = FeedSnapshotEntry {
+        snap,
+        region,
+        language,
+    };
+    snapshots.retain(|_, v| now.saturating_duration_since(v.snap.updated_at) < FEED_SNAPSHOT_TTL);
+    while !snapshots.contains_key(&key) && snapshots.len() >= FEED_SNAPSHOT_MAX_ENTRIES {
+        let Some(oldest_key) = snapshots
+            .iter()
+            .min_by_key(|(_, v)| v.snap.updated_at)
+            .map(|(k, _)| k.clone())
+        else {
+            break;
+        };
+        snapshots.remove(&oldest_key);
+    }
+    snapshots.insert(key, entry);
+}
+
+fn push_nav_history(
+    hist: &mut Vec<Route>,
+    cur_idx: usize,
+    route: Route,
+    max_len: usize,
+) -> usize {
+    hist.truncate(cur_idx.saturating_add(1));
+    hist.push(route);
+    if hist.len() > max_len {
+        let excess = hist.len() - max_len;
+        hist.drain(..excess);
+    }
+    hist.len().saturating_sub(1)
+}
+
 impl AppContext {
     pub fn get_feed_snapshot(&self, key: &str, auth_ver: u64) -> Option<FeedSnapshot> {
         let st = self.store.settings_snapshot();
@@ -110,7 +160,7 @@ impl AppContext {
         if entry.snap.auth_ver == auth_ver
             && entry.region == st.region
             && entry.language == st.language
-            && entry.snap.updated_at.elapsed() < std::time::Duration::from_secs(300)
+            && entry.snap.updated_at.elapsed() < FEED_SNAPSHOT_TTL
         {
             Some(entry.snap.clone())
         } else {
@@ -120,22 +170,15 @@ impl AppContext {
 
     pub fn put_feed_snapshot(&self, key: String, snap: FeedSnapshot) {
         let st = self.store.settings_snapshot();
-        let entry = FeedSnapshotEntry {
-            snap,
-            region: st.region.clone(),
-            language: st.language.clone(),
-        };
         let mut guard = self.feed_snapshots.lock();
-        if !guard.contains_key(&key)
-            && guard.len() >= 12
-            && let Some(oldest_key) = guard
-                .iter()
-                .min_by_key(|(_, v)| v.snap.updated_at)
-                .map(|(k, _)| k.clone())
-        {
-            guard.remove(&oldest_key);
-        }
-        guard.insert(key, entry);
+        insert_feed_snapshot_at(
+            &mut guard,
+            key,
+            snap,
+            st.region.clone(),
+            st.language.clone(),
+            std::time::Instant::now(),
+        );
     }
 
     pub fn clear_feed_snapshots(&self) {
@@ -284,9 +327,7 @@ impl NavState {
         }
         let idx = *self.index.read();
         let mut hist = self.history.write();
-        hist.truncate(idx + 1);
-        hist.push(route);
-        let next_idx = hist.len() - 1;
+        let next_idx = push_nav_history(&mut hist, idx, route, NAV_HISTORY_MAX);
         drop(hist);
         self.index.set(next_idx);
     }
@@ -698,6 +739,47 @@ fn shuffle_place_at_end(order: &mut Vec<usize>, shuffle_pos: &mut usize, idx: us
     order.retain(|&x| x != idx);
     order.push(idx);
     *shuffle_pos = order.len().saturating_sub(1);
+}
+
+fn trim_autoplay_queue<T>(
+    queue: &mut Vec<T>,
+    queue_index: &mut usize,
+    shuffle_order: &mut Vec<usize>,
+    shuffle_pos: &mut usize,
+    max_len: usize,
+) -> usize {
+    if queue.len() <= max_len || *queue_index == 0 {
+        return 0;
+    }
+    let trim = (queue.len() - max_len).min(*queue_index);
+    if trim == 0 {
+        return 0;
+    }
+    queue.drain(..trim);
+    *queue_index -= trim;
+    if !shuffle_order.is_empty() {
+        let old_pos = *shuffle_pos;
+        let mut removed_before = 0usize;
+        let mut new_order = Vec::with_capacity(shuffle_order.len().saturating_sub(trim));
+        for (spos, &q_idx) in shuffle_order.iter().enumerate() {
+            if q_idx < trim {
+                if spos < old_pos {
+                    removed_before += 1;
+                }
+            } else {
+                new_order.push(q_idx - trim);
+            }
+        }
+        *shuffle_order = new_order;
+        if shuffle_order.is_empty() {
+            *shuffle_pos = 0;
+        } else {
+            *shuffle_pos = old_pos
+                .saturating_sub(removed_before)
+                .min(shuffle_order.len() - 1);
+        }
+    }
+    trim
 }
 
 fn shuffle_move_pos(order: &mut [usize], pos: &mut usize, from_spos: usize, to_spos: usize) {
@@ -1507,15 +1589,26 @@ impl PlayerState {
                 }
             } else {
                 q.push(vid.clone());
-                let new_i = q.len() - 1;
-                self.queue_index.set(new_i);
+                let mut new_i = q.len() - 1;
                 if shuf {
                     let mut order = self.shuffle_order.write();
                     let mut pos = *self.shuffle_pos.peek();
                     shuffle_place_at_end(&mut order, &mut pos, new_i);
+                    trim_autoplay_queue(&mut q, &mut new_i, &mut order, &mut pos, AUTOPLAY_QUEUE_MAX);
                     drop(order);
                     self.shuffle_pos.set(pos);
+                } else {
+                    let mut empty_order = Vec::new();
+                    let mut dummy_pos = 0;
+                    trim_autoplay_queue(
+                        &mut q,
+                        &mut new_i,
+                        &mut empty_order,
+                        &mut dummy_pos,
+                        AUTOPLAY_QUEUE_MAX,
+                    );
                 }
+                self.queue_index.set(new_i);
             }
         }
         let preserve_mini = *self.force_mini.peek();
@@ -1678,6 +1771,13 @@ impl PlayerState {
         self.queue_detached.set(false);
         self.queue_source_playlist_id.set(None);
         self.queue_user_modified.set(false);
+        let clear_offline = {
+            let map = self.offline_map.peek();
+            !map.is_empty() && (!*self.is_offline_session.peek() || map.len() > OFFLINE_MAP_MAX)
+        };
+        if clear_offline {
+            self.offline_map.write().clear();
+        }
     }
 }
 
@@ -1811,5 +1911,91 @@ mod tests {
         assert_eq!(clear_queue_transition(1, true), (0, false, vec![0], 0));
         assert_eq!(clear_queue_transition(0, true), (0, true, Vec::new(), 0));
         assert_eq!(clear_queue_transition(0, false), (0, false, Vec::new(), 0));
+    }
+
+    #[test]
+    fn feed_snapshot_bounds_entries_items_and_prunes_expired() {
+        let mut map = std::collections::HashMap::new();
+        let base = std::time::Instant::now();
+        let now = base + std::time::Duration::from_secs(410);
+        let make_snap = |item_count: usize, offset_secs: u64| FeedSnapshot {
+            auth_ver: 0,
+            selected_tab: String::new(),
+            active_chip_title: None,
+            selected_chip: None,
+            home_chips: Vec::new(),
+            items: (0..item_count)
+                .map(|i| {
+                    yt_core::Item::Video(VideoItem {
+                        id: format!("v{i}"),
+                        ..Default::default()
+                    })
+                })
+                .collect(),
+            continuation: None,
+            updated_at: base + std::time::Duration::from_secs(offset_secs),
+        };
+
+        insert_feed_snapshot_at(
+            &mut map,
+            "expired".into(),
+            make_snap(10, 0),
+            "US".into(),
+            "en".into(),
+            base,
+        );
+        for i in 0..8 {
+            insert_feed_snapshot_at(
+                &mut map,
+                format!("k{i}"),
+                make_snap(200, 400 + i),
+                "US".into(),
+                "en".into(),
+                now,
+            );
+        }
+        assert!(!map.contains_key("expired"));
+        assert_eq!(map.len(), FEED_SNAPSHOT_MAX_ENTRIES);
+        assert!(map.values().all(|e| e.snap.items.len() == FEED_SNAPSHOT_MAX_ITEMS));
+        assert!(!map.contains_key("k0"));
+        assert!(!map.contains_key("k1"));
+        assert!(map.contains_key("k7"));
+    }
+
+    #[test]
+    fn nav_history_caps_entries_and_tracks_index() {
+        let mut hist = vec![Route::Home];
+        let mut idx = 0usize;
+        for i in 0..70 {
+            idx = push_nav_history(&mut hist, idx, Route::watch(format!("vid{i}"), None), NAV_HISTORY_MAX);
+        }
+        assert_eq!(hist.len(), NAV_HISTORY_MAX);
+        assert_eq!(idx, NAV_HISTORY_MAX - 1);
+        assert_eq!(hist[idx], Route::watch("vid69", None));
+        assert_eq!(hist[0], Route::watch("vid20", None));
+    }
+
+    #[test]
+    fn trim_autoplay_queue_caps_linear_and_shuffle_state() {
+        let mut q: Vec<usize> = (0..10).collect();
+        let mut qi = 9usize;
+        let mut empty_order = Vec::new();
+        let mut empty_pos = 0usize;
+        let trimmed = trim_autoplay_queue(&mut q, &mut qi, &mut empty_order, &mut empty_pos, 6);
+        assert_eq!(trimmed, 4);
+        assert_eq!(q, vec![4, 5, 6, 7, 8, 9]);
+        assert_eq!(qi, 5);
+
+        let mut sq = vec!["a", "b", "c", "d"];
+        let mut sqi = 3usize;
+        let mut order = vec![2, 0, 1, 3];
+        let mut spos = 3usize;
+        let strimmed = trim_autoplay_queue(&mut sq, &mut sqi, &mut order, &mut spos, 3);
+        assert_eq!(strimmed, 1);
+        assert_eq!(sq, vec!["b", "c", "d"]);
+        assert_eq!(sqi, 2);
+        assert_eq!(order, vec![1, 0, 2]);
+        assert_eq!(spos, 2);
+        assert_eq!(order[spos], sqi);
     }
 }

@@ -5,6 +5,8 @@ use dioxus::prelude::*;
 use std::collections::HashSet;
 use yt_core::{Item, PlaylistItem, PlaylistPrivacy, VideoItem};
 
+const MAX_HISTORY_ITEMS: usize = 240;
+
 fn normalize_tab(raw: &str) -> &'static str {
     match raw {
         "playlists" => "playlists",
@@ -173,7 +175,7 @@ pub fn LibraryPage(initial_tab: String) -> Element {
             match yt.remote_history().await {
                 Ok(page) => {
                     if *remote_hist_seq.peek() == seq {
-                        let vids: Vec<VideoItem> = page
+                        let mut vids: Vec<VideoItem> = page
                             .items
                             .into_iter()
                             .filter_map(|it| match it {
@@ -181,8 +183,10 @@ pub fn LibraryPage(initial_tab: String) -> Element {
                                 _ => None,
                             })
                             .collect();
+                        let hit_cap = vids.len() >= MAX_HISTORY_ITEMS;
+                        vids.truncate(MAX_HISTORY_ITEMS);
                         remote_hist_items.set(vids);
-                        remote_hist_cont.set(page.continuation);
+                        remote_hist_cont.set(if hit_cap { None } else { page.continuation });
                     }
                 }
                 Err(e) => {
@@ -245,7 +249,7 @@ pub fn LibraryPage(initial_tab: String) -> Element {
                 match yt.remote_history_search(&q).await {
                     Ok(page) => {
                         if *remote_hist_seq.peek() == seq {
-                            let vids: Vec<VideoItem> = page
+                            let mut vids: Vec<VideoItem> = page
                                 .items
                                 .into_iter()
                                 .filter_map(|it| match it {
@@ -253,8 +257,10 @@ pub fn LibraryPage(initial_tab: String) -> Element {
                                     _ => None,
                                 })
                                 .collect();
+                            let hit_cap = vids.len() >= MAX_HISTORY_ITEMS;
+                            vids.truncate(MAX_HISTORY_ITEMS);
                             remote_hist_items.set(vids);
-                            remote_hist_cont.set(page.continuation);
+                            remote_hist_cont.set(if hit_cap { None } else { page.continuation });
                         }
                     }
                     Err(e) => {
@@ -285,17 +291,23 @@ pub fn LibraryPage(initial_tab: String) -> Element {
                 if *remote_hist_seq.peek() == seq {
                     match res {
                         Ok(page) => {
-                            let mut existing = remote_hist_items.write();
-                            let mut seen: HashSet<String> =
-                                existing.iter().map(|v| v.id.clone()).collect();
-                            for it in page.items {
-                                if let Item::Video(v) = it
-                                    && seen.insert(v.id.clone())
-                                {
-                                    existing.push(v);
+                            let hit_cap = {
+                                let mut existing = remote_hist_items.write();
+                                let mut seen: HashSet<String> =
+                                    existing.iter().map(|v| v.id.clone()).collect();
+                                for it in page.items {
+                                    if existing.len() >= MAX_HISTORY_ITEMS {
+                                        break;
+                                    }
+                                    if let Item::Video(v) = it
+                                        && seen.insert(v.id.clone())
+                                    {
+                                        existing.push(v);
+                                    }
                                 }
-                            }
-                            remote_hist_cont.set(page.continuation);
+                                existing.len() >= MAX_HISTORY_ITEMS
+                            };
+                            remote_hist_cont.set(if hit_cap { None } else { page.continuation });
                         }
                         Err(e) => remote_hist_more_err.set(Some(e.to_string())),
                     }
@@ -314,6 +326,7 @@ pub fn LibraryPage(initial_tab: String) -> Element {
         let is_loading_more = remote_hist_loading_more();
         let has_err = remote_hist_more_err().is_some();
         let cont = remote_hist_cont();
+        let item_count = remote_hist_items.read().len();
         let next_ep = *inf_epoch.peek() + 1;
         inf_epoch.set(next_ep);
 
@@ -323,6 +336,7 @@ pub fn LibraryPage(initial_tab: String) -> Element {
             || is_loading
             || is_loading_more
             || has_err
+            || item_count >= MAX_HISTORY_ITEMS
         {
             crate::ui::shell::stop_infinite_observer("yt-inf-lib-hist");
             return;
@@ -366,6 +380,7 @@ pub fn LibraryPage(initial_tab: String) -> Element {
     let skip_client_filter = remote_hist_search_q()
         .as_deref()
         .is_some_and(|sq| sq == cur_filter.trim());
+    let total_remote_hist = remote_hist_items.read().len();
     let filtered_remote_hist: Vec<VideoItem> = remote_hist_items
         .read()
         .iter()
@@ -708,6 +723,7 @@ pub fn LibraryPage(initial_tab: String) -> Element {
                             && !remote_hist_loading()
                             && !remote_hist_loading_more()
                             && remote_hist_more_err().is_none()
+                            && total_remote_hist < MAX_HISTORY_ITEMS
                         {
                             div { id: "yt-inf-lib-hist", class: "infinite-sentinel" }
                         }

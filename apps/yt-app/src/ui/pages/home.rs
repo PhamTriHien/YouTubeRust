@@ -7,6 +7,7 @@ use yt_core::{Item, VideoItem, explore_categories};
 use yt_store::is_filtered;
 
 const TAB_YT_HOME: &str = "__yt_home__";
+const MAX_FEED_ITEMS: usize = 240;
 
 fn item_dedup_key(it: &Item) -> String {
     match it {
@@ -169,7 +170,11 @@ pub fn HomePage() -> Element {
                                 }
                                 home_chips.set(feed.chips);
                             }
-                            if !feed.page.items.is_empty() {
+                            let mut loaded = feed.page.items;
+                            let hit_cap = loaded.len() >= MAX_FEED_ITEMS;
+                            loaded.truncate(MAX_FEED_ITEMS);
+                            let next_cont = if hit_cap { None } else { feed.page.continuation };
+                            if !loaded.is_empty() {
                                 ctx_save.put_feed_snapshot(
                                     "home".to_string(),
                                     FeedSnapshot {
@@ -178,14 +183,14 @@ pub fn HomePage() -> Element {
                                         active_chip_title: active_chip_title.peek().clone(),
                                         selected_chip: chip.clone(),
                                         home_chips: home_chips.peek().clone(),
-                                        items: feed.page.items.clone(),
-                                        continuation: feed.page.continuation.clone(),
+                                        items: loaded.clone(),
+                                        continuation: next_cont.clone(),
                                         updated_at: std::time::Instant::now(),
                                     },
                                 );
                             }
-                            items.set(feed.page.items);
-                            continuation.set(feed.page.continuation);
+                            items.set(loaded);
+                            continuation.set(next_cont);
                             loading.set(false);
                         }
                     }
@@ -200,7 +205,11 @@ pub fn HomePage() -> Element {
                 match yt.explore(&tab).await {
                     Ok(page) => {
                         if *load_seq.peek() == seq {
-                            if !page.items.is_empty() {
+                            let mut loaded = page.items;
+                            let hit_cap = loaded.len() >= MAX_FEED_ITEMS;
+                            loaded.truncate(MAX_FEED_ITEMS);
+                            let next_cont = if hit_cap { None } else { page.continuation };
+                            if !loaded.is_empty() {
                                 ctx_save.put_feed_snapshot(
                                     "home".to_string(),
                                     FeedSnapshot {
@@ -209,14 +218,14 @@ pub fn HomePage() -> Element {
                                         active_chip_title: None,
                                         selected_chip: None,
                                         home_chips: Vec::new(),
-                                        items: page.items.clone(),
-                                        continuation: page.continuation.clone(),
+                                        items: loaded.clone(),
+                                        continuation: next_cont.clone(),
                                         updated_at: std::time::Instant::now(),
                                     },
                                 );
                             }
-                            items.set(page.items);
-                            continuation.set(page.continuation);
+                            items.set(loaded);
+                            continuation.set(next_cont);
                             loading.set(false);
                         }
                     }
@@ -251,17 +260,22 @@ pub fn HomePage() -> Element {
                 if *load_seq.peek() == seq {
                     match res {
                         Ok(page) => {
-                            let snap_items = {
+                            let (snap_items, hit_cap) = {
                                 let mut existing = items.write();
                                 let mut seen: HashSet<String> =
                                     existing.iter().map(item_dedup_key).collect();
                                 for it in page.items {
+                                    if existing.len() >= MAX_FEED_ITEMS {
+                                        break;
+                                    }
                                     if seen.insert(item_dedup_key(&it)) {
                                         existing.push(it);
                                     }
                                 }
-                                existing.clone()
+                                let hit_cap = existing.len() >= MAX_FEED_ITEMS;
+                                (existing.clone(), hit_cap)
                             };
+                            let next_cont = if hit_cap { None } else { page.continuation };
                             if !snap_items.is_empty() {
                                 ctx_save.put_feed_snapshot(
                                     "home".to_string(),
@@ -272,12 +286,12 @@ pub fn HomePage() -> Element {
                                         selected_chip: selected_chip.peek().clone(),
                                         home_chips: home_chips.peek().clone(),
                                         items: snap_items,
-                                        continuation: page.continuation.clone(),
+                                        continuation: next_cont.clone(),
                                         updated_at: std::time::Instant::now(),
                                     },
                                 );
                             }
-                            continuation.set(page.continuation);
+                            continuation.set(next_cont);
                         }
                         Err(e) => load_more_error.set(Some(e.to_string())),
                     }
@@ -294,11 +308,12 @@ pub fn HomePage() -> Element {
         let is_loading_more = loading_more();
         let has_err = load_more_error().is_some();
         let cont = continuation();
+        let item_count = items.read().len();
         let is_yt_home = selected_tab() == TAB_YT_HOME;
         let next_ep = *inf_epoch.peek() + 1;
         inf_epoch.set(next_ep);
 
-        if !enabled || is_loading || is_loading_more || has_err {
+        if !enabled || is_loading || is_loading_more || has_err || item_count >= MAX_FEED_ITEMS {
             crate::ui::shell::stop_infinite_observer("yt-inf-home");
             return;
         }
@@ -502,7 +517,12 @@ pub fn HomePage() -> Element {
             }
 
             if let Some(tok) = continuation() {
-                if settings.infinite_scroll && !loading() && !loading_more() && load_more_error().is_none() {
+                if settings.infinite_scroll
+                    && !loading()
+                    && !loading_more()
+                    && load_more_error().is_none()
+                    && total_loaded < MAX_FEED_ITEMS
+                {
                     div { id: "yt-inf-home", class: "infinite-sentinel" }
                 }
                 div { class: "center-actions",

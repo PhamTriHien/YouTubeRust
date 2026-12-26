@@ -7,11 +7,15 @@ use crate::ui::icons::{
 use dioxus::html::geometry::WheelDelta;
 use dioxus::prelude::*;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use yt_core::innertube::default_thumb;
 use yt_core::json::compact_number;
 use yt_core::{Item, SearchFilter, VideoItem};
+
+static SHORTS_DBL_SEQ: AtomicU64 = AtomicU64::new(1);
+const SHORTS_WINDOW_MAX: usize = 80;
+const SHORTS_KEEP_BEHIND: usize = 40;
 
 fn clear_flash_msg(mut action_msg: Signal<Option<String>>, mut action_msg_seq: Signal<u64>) {
     let seq = *action_msg_seq.peek() + 1;
@@ -35,8 +39,23 @@ fn set_flash_msg(
     });
 }
 
+fn trim_shorts_window(mut list: Signal<Vec<VideoItem>>, mut idx: Signal<usize>) {
+    let cur_idx = *idx.peek();
+    let len = list.peek().len();
+    if len > SHORTS_WINDOW_MAX && cur_idx > SHORTS_KEEP_BEHIND {
+        let drop_count = (len - SHORTS_WINDOW_MAX).min(cur_idx - SHORTS_KEEP_BEHIND);
+        if drop_count > 0 {
+            let mut l = list.write();
+            let actual_drop = drop_count.min(l.len()).min(cur_idx);
+            l.drain(0..actual_drop);
+            drop(l);
+            idx.set(cur_idx - actual_drop);
+        }
+    }
+}
+
 fn step_short_by(
-    list: Signal<Vec<VideoItem>>,
+    mut list: Signal<Vec<VideoItem>>,
     mut idx: Signal<usize>,
     action_msg: Signal<Option<String>>,
     action_msg_seq: Signal<u64>,
@@ -49,7 +68,17 @@ fn step_short_by(
     let cur = *idx.peek() as isize;
     let next = (cur + delta).clamp(0, len.saturating_sub(1) as isize) as usize;
     if next != *idx.peek() {
-        idx.set(next);
+        let mut final_idx = next;
+        if len > SHORTS_WINDOW_MAX && next > SHORTS_KEEP_BEHIND {
+            let drop_count = (len - SHORTS_WINDOW_MAX).min(next - SHORTS_KEEP_BEHIND);
+            if drop_count > 0 {
+                let mut l = list.write();
+                let actual_drop = drop_count.min(l.len()).min(next);
+                l.drain(0..actual_drop);
+                final_idx = next - actual_drop;
+            }
+        }
+        idx.set(final_idx);
         clear_flash_msg(action_msg, action_msg_seq);
     }
 }
@@ -232,12 +261,16 @@ pub fn ShortsPage(initial_id: Option<String>) -> Element {
         }
     });
 
+    let dbl_id = use_hook(|| SHORTS_DBL_SEQ.fetch_add(1, Ordering::Relaxed));
+
     {
         let alive_drop = Arc::clone(&alive);
         use_drop(move || {
             alive_drop.store(false, Ordering::SeqCst);
             player.loop_playback.set(false);
-            let _ = document::eval("window.__ytShortsDblClick = null;");
+            let _ = document::eval(&format!(
+                "if (window.__ytShortsDblClickToken === {dbl_id}) {{ if (typeof window.__ytShortsDblClickStop === 'function') {{ try {{ window.__ytShortsDblClickStop(); }} catch (_) {{}} window.__ytShortsDblClickStop = null; }} window.__ytShortsDblClick = null; }}"
+            ));
         });
     }
 
@@ -245,9 +278,33 @@ pub fn ShortsPage(initial_id: Option<String>) -> Element {
     let alive_dbl = Arc::clone(&alive);
     use_hook(move || {
         spawn(async move {
-            let mut eval = document::eval(
-                "window.__ytShortsDblClick = () => dioxus.send(true); await new Promise(() => {});",
-            );
+            if !alive_dbl.load(Ordering::SeqCst) {
+                return;
+            }
+            let mut eval = document::eval(&format!(
+                r#"if (typeof window.__ytShortsDblClickStop === 'function') {{
+                    try {{ window.__ytShortsDblClickStop(); }} catch (_) {{}}
+                }}
+                const token = {dbl_id};
+                window.__ytShortsDblClickToken = token;
+                window.__ytShortsDblClick = () => dioxus.send(true);
+                await new Promise((resolve) => {{
+                    let done = false;
+                    const stop = () => {{
+                        if (done) return;
+                        done = true;
+                        if (window.__ytShortsDblClickStop === stop) {{
+                            window.__ytShortsDblClickStop = null;
+                        }}
+                        if (window.__ytShortsDblClickToken === token) {{
+                            window.__ytShortsDblClick = null;
+                        }}
+                        try {{ dioxus.send(false); }} catch (_) {{}}
+                        resolve();
+                    }};
+                    window.__ytShortsDblClickStop = stop;
+                }});"#
+            ));
             while let Ok(true) = eval.recv::<bool>().await {
                 if !alive_dbl.load(Ordering::SeqCst) {
                     break;
@@ -484,23 +541,35 @@ pub fn ShortsPage(initial_id: Option<String>) -> Element {
                 if let Some(tok) = continuation.peek().clone() {
                     loading_more.set(true);
                     let yt = ctx_play.yt.clone();
+                    let alive_more = Arc::clone(&alive_pre);
                     spawn(async move {
                         if let Ok((more, next_tok)) = yt.shorts_feed(Some(&tok), None).await {
+                            if !alive_more.load(Ordering::SeqCst) {
+                                return;
+                            }
                             let mut l = list.write();
                             for v in more {
                                 if !l.iter().any(|x| x.id == v.id) {
                                     l.push(v);
                                 }
                             }
+                            drop(l);
+                            trim_shorts_window(list, idx);
                             continuation.set(next_tok);
                         }
-                        loading_more.set(false);
+                        if alive_more.load(Ordering::SeqCst) {
+                            loading_more.set(false);
+                        }
                     });
                 } else if let Some(stok) = shorts_search_cont.peek().clone() {
                     loading_more.set(true);
                     let yt = ctx_play.yt.clone();
+                    let alive_more = Arc::clone(&alive_pre);
                     spawn(async move {
                         if let Ok(page) = yt.search_continue(&stok).await {
+                            if !alive_more.load(Ordering::SeqCst) {
+                                return;
+                            }
                             let mut shorts_only = Vec::new();
                             let mut fallback_vids = Vec::new();
                             for it in page.items {
@@ -524,9 +593,13 @@ pub fn ShortsPage(initial_id: Option<String>) -> Element {
                                     l.push(v);
                                 }
                             }
+                            drop(l);
+                            trim_shorts_window(list, idx);
                             shorts_search_cont.set(page.continuation);
                         }
-                        loading_more.set(false);
+                        if alive_more.load(Ordering::SeqCst) {
+                            loading_more.set(false);
+                        }
                     });
                 }
             }

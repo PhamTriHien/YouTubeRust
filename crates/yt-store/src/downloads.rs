@@ -29,6 +29,7 @@ const FIRST_CHUNK_BYTES: u64 = 1 << 20;
 const RANGE_CHUNK_BYTES: u64 = 8 << 20;
 const MAX_STALLS: usize = 5;
 const FILE_WRITE_BUFFER_BYTES: usize = 256 * 1024;
+const SEGMENT_WRITE_BUFFER_BYTES: usize = 64 * 1024;
 const PROGRESS_UPDATE_BYTES: u64 = 256 * 1024;
 const PROGRESS_UPDATE_INTERVAL: Duration = Duration::from_millis(100);
 
@@ -2067,13 +2068,14 @@ impl DownloadManager {
             let cancel_flag = Arc::clone(cancel);
             set.spawn(async move {
                 let _permit = permit;
-                let bytes =
-                    fetch_bytes_with_retries(&client, &task.url, task.range, &cancel_flag).await?;
-                let len = bytes.len() as u64;
-                let tmp = hls_segment_tmp_path(&task.dest);
-                tokio::fs::write(&tmp, &bytes).await?;
-                tokio::fs::rename(&tmp, &task.dest).await?;
-                Ok(len)
+                download_segment_to_file_with_retries(
+                    &client,
+                    &task.url,
+                    task.range,
+                    &task.dest,
+                    &cancel_flag,
+                )
+                .await
             });
 
             while let Some(joined) = set.try_join_next() {
@@ -3595,12 +3597,14 @@ async fn fetch_text_with_retries(
     Err(last_err.unwrap_or_else(|| io_other(format!("failed to fetch {url}"))))
 }
 
-async fn fetch_bytes_with_retries(
+async fn download_segment_to_file_with_retries(
     http: &reqwest::Client,
     url: &str,
     range: Option<(u64, u64)>,
+    seg_path: &Path,
     cancel: &AtomicBool,
-) -> Result<Vec<u8>> {
+) -> Result<u64> {
+    let tmp_path = hls_segment_tmp_path(seg_path);
     let mut last_err: Option<StoreError> = None;
     for attempt in 0..=MAX_RETRIES {
         if cancel.load(Ordering::SeqCst) {
@@ -3613,39 +3617,89 @@ async fn fetch_bytes_with_retries(
         match req.send().await {
             Ok(resp) if resp.status().is_success() => {
                 let status = resp.status();
+                let slice_full_body = range.filter(|_| status == StatusCode::OK);
+                let file = tokio::fs::File::create(&tmp_path).await?;
+                let mut writer = BufWriter::with_capacity(SEGMENT_WRITE_BUFFER_BYTES, file);
                 let mut stream = resp.bytes_stream();
-                let mut buf = Vec::new();
-                let mut stream_err = None;
+                let mut seen: u64 = 0;
+                let mut written: u64 = 0;
+                let mut stream_err: Option<StoreError> = None;
+                let mut write_err: Option<std::io::Error> = None;
+                let mut cancelled = false;
+
                 while let Some(item) = stream.next().await {
                     if cancel.load(Ordering::SeqCst) {
-                        return Err(cancelled_err());
+                        cancelled = true;
+                        break;
                     }
                     match item {
-                        Ok(chunk) => buf.extend_from_slice(&chunk),
+                        Ok(chunk) => {
+                            if let Some((start, end)) = slice_full_body {
+                                let chunk_start = seen;
+                                let chunk_end = seen.saturating_add(chunk.len() as u64);
+                                seen = chunk_end;
+                                let target_end = end.saturating_add(1);
+                                if chunk_end > start && chunk_start < target_end {
+                                    let lo = start.saturating_sub(chunk_start) as usize;
+                                    let hi = (target_end.min(chunk_end) - chunk_start) as usize;
+                                    if let Err(err) = writer.write_all(&chunk[lo..hi]).await {
+                                        write_err = Some(err);
+                                        break;
+                                    }
+                                    written += (hi - lo) as u64;
+                                }
+                                if seen >= target_end {
+                                    break;
+                                }
+                            } else {
+                                if let Err(err) = writer.write_all(&chunk).await {
+                                    write_err = Some(err);
+                                    break;
+                                }
+                                written += chunk.len() as u64;
+                            }
+                        }
                         Err(err) => {
                             stream_err = Some(io_other(err.to_string()));
                             break;
                         }
                     }
                 }
+
+                if cancelled {
+                    drop(writer);
+                    let _ = tokio::fs::remove_file(&tmp_path).await;
+                    return Err(cancelled_err());
+                }
+                if let Some(err) = write_err {
+                    drop(writer);
+                    let _ = tokio::fs::remove_file(&tmp_path).await;
+                    return Err(err.into());
+                }
                 if let Some(err) = stream_err {
+                    drop(writer);
+                    let _ = tokio::fs::remove_file(&tmp_path).await;
                     last_err = Some(err);
-                } else if let Some((start, end)) = range
-                    && status == StatusCode::OK
+                } else if let Some((start, end)) = slice_full_body
+                    && start >= seen
                 {
-                    let s = usize::try_from(start).unwrap_or(usize::MAX);
-                    let e = usize::try_from(end).unwrap_or(usize::MAX);
-                    if s >= buf.len() {
-                        last_err = Some(io_other(format!(
-                            "byte range {start}-{end} past response length {}",
-                            buf.len()
-                        )));
-                    } else {
-                        let stop = e.saturating_add(1).min(buf.len());
-                        return Ok(buf[s..stop].to_vec());
-                    }
+                    drop(writer);
+                    let _ = tokio::fs::remove_file(&tmp_path).await;
+                    last_err = Some(io_other(format!(
+                        "byte range {start}-{end} past response length {seen}"
+                    )));
                 } else {
-                    return Ok(buf);
+                    let flush_res = writer.flush().await;
+                    drop(writer);
+                    if let Err(err) = flush_res {
+                        let _ = tokio::fs::remove_file(&tmp_path).await;
+                        return Err(err.into());
+                    }
+                    if let Err(err) = tokio::fs::rename(&tmp_path, seg_path).await {
+                        let _ = tokio::fs::remove_file(&tmp_path).await;
+                        return Err(err.into());
+                    }
+                    return Ok(written);
                 }
             }
             Ok(resp) => {
@@ -5477,9 +5531,11 @@ media.mp4
     }
 
     #[tokio::test]
-    async fn fetch_bytes_with_retries_sends_http_range_for_byterange_slice() {
+    async fn download_segment_to_file_with_retries_sends_http_range_for_byterange_slice() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+        let dir = TempDir::new("seg_stream_206");
+        let dest = dir.path().join("seg_00001.seg");
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let server = tokio::spawn(async move {
@@ -5507,10 +5563,81 @@ media.mp4
         let http = yt.stream_http_clients().default_client();
         let cancel = AtomicBool::new(false);
         let url = format!("http://{addr}/media.mp4");
-        let slice = fetch_bytes_with_retries(&http, &url, Some((10, 14)), &cancel)
-            .await
-            .unwrap();
-        assert_eq!(slice, b"ABCDE");
+        let written =
+            download_segment_to_file_with_retries(&http, &url, Some((10, 14)), &dest, &cancel)
+                .await
+                .unwrap();
+        assert_eq!(written, 5);
+        assert_eq!(std::fs::read(&dest).unwrap(), b"ABCDE");
+        assert!(!hls_segment_tmp_path(&dest).exists());
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn download_segment_to_file_with_retries_slices_200_ok_and_stops_on_403() {
+        use std::sync::atomic::AtomicUsize;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let dir = TempDir::new("seg_stream_200_403");
+        let dest_ok = dir.path().join("seg_ok.seg");
+        let dest_403 = dir.path().join("seg_403.seg");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let forbidden_hits = Arc::new(AtomicUsize::new(0));
+        let forbidden_hits_srv = Arc::clone(&forbidden_hits);
+
+        let server = tokio::spawn(async move {
+            let full = b"0123456789ABCDEFGHIJ";
+            for _ in 0..2 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 2048];
+                let n = sock.read(&mut buf).await.unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]);
+                if req.starts_with("GET /forbidden ") {
+                    forbidden_hits_srv.fetch_add(1, Ordering::SeqCst);
+                    let resp = "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    sock.write_all(resp.as_bytes()).await.unwrap();
+                } else {
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        full.len()
+                    );
+                    sock.write_all(resp.as_bytes()).await.unwrap();
+                    sock.write_all(full).await.unwrap();
+                }
+            }
+        });
+
+        let yt = YtClient::new(Default::default()).unwrap();
+        let http = yt.stream_http_clients().default_client();
+        let cancel = AtomicBool::new(false);
+
+        let written = download_segment_to_file_with_retries(
+            &http,
+            &format!("http://{addr}/full.mp4"),
+            Some((10, 14)),
+            &dest_ok,
+            &cancel,
+        )
+        .await
+        .unwrap();
+        assert_eq!(written, 5);
+        assert_eq!(std::fs::read(&dest_ok).unwrap(), b"ABCDE");
+        assert!(!hls_segment_tmp_path(&dest_ok).exists());
+
+        let err = download_segment_to_file_with_retries(
+            &http,
+            &format!("http://{addr}/forbidden"),
+            None,
+            &dest_403,
+            &cancel,
+        )
+        .await
+        .unwrap_err();
+        assert!(is_url_expired_error(&err));
+        assert_eq!(forbidden_hits.load(Ordering::SeqCst), 1);
+        assert!(!dest_403.exists());
+        assert!(!hls_segment_tmp_path(&dest_403).exists());
         server.await.unwrap();
     }
 

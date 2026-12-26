@@ -12,9 +12,9 @@ use url::Url;
 use yt_core::VideoItem;
 use yt_core::json::{compact_number, relative_from_ts, s};
 
-const MAX_BRANDING_CACHE: usize = 4_000;
-const MAX_SPONSOR_CACHE: usize = 256;
-const MAX_RYD_CACHE: usize = 256;
+const MAX_BRANDING_CACHE: usize = 1_000;
+const MAX_SPONSOR_CACHE: usize = 128;
+const MAX_RYD_CACHE: usize = 128;
 const SERVICE_CACHE_TTL: Duration = Duration::from_secs(15 * 60);
 const BRANDING_NONE_CACHE_TTL: Duration = Duration::from_secs(5 * 60);
 const DEARROW_CONCURRENCY: usize = 8;

@@ -43,20 +43,22 @@ pub(crate) fn scroll_main_to_top() {
     );
 }
 
+const MAX_NOTIF_ITEMS: usize = 60;
+
 pub(crate) fn stop_infinite_observer(sentinel_id: &str) {
     let id_json = serde_json::to_string(sentinel_id).unwrap_or_else(|_| "\"\"".into());
     let _ = document::eval(&format!(
-        "(() => {{ const k = '__ytInf_' + {id_json}; if (window[k]) {{ try {{ window[k](); }} catch (_) {{}} window[k] = null; }} }})();"
+        "(() => {{ const k = '__ytInf_' + {id_json}; if (typeof window[k] === 'function') {{ try {{ window[k](); }} catch (_) {{}} window[k] = null; }} }})();"
     ));
 }
 
 pub(crate) fn observe_infinite_sentinel(sentinel_id: &str) -> document::Eval {
     let id_json = serde_json::to_string(sentinel_id).unwrap_or_else(|_| "\"\"".into());
     document::eval(&format!(
-        r#"(() => {{
+        r#"await new Promise((resolve) => {{
             const id = {id_json};
             const key = '__ytInf_' + id;
-            if (window[key]) {{
+            if (typeof window[key] === 'function') {{
                 try {{ window[key](); }} catch (_) {{}}
                 window[key] = null;
             }}
@@ -67,26 +69,28 @@ pub(crate) fn observe_infinite_sentinel(sentinel_id: &str) -> document::Eval {
             let retries = 0;
             let rootEl = null;
             const cleanup = () => {{
-                done = true;
                 if (rafId) {{ cancelAnimationFrame(rafId); rafId = 0; }}
                 if (timerId) {{ clearTimeout(timerId); timerId = 0; }}
                 if (io) {{ try {{ io.disconnect(); }} catch (_) {{}} io = null; }}
-                if (rootEl) {{ rootEl.removeEventListener('scroll', check); }}
+                if (rootEl) {{ rootEl.removeEventListener('scroll', check); rootEl = null; }}
                 window.removeEventListener('resize', check);
-                if (window[key] === cleanup) window[key] = null;
+                if (window[key] === stop) window[key] = null;
             }};
-            const fire = () => {{
+            const finish = (hit) => {{
                 if (done) return;
+                done = true;
                 cleanup();
-                dioxus.send(true);
+                try {{ dioxus.send(hit); }} catch (_) {{}}
+                resolve();
             }};
+            const stop = () => finish(false);
+            const fire = () => finish(true);
             const check = () => {{
                 if (done) return;
                 const sentinel = document.getElementById(id);
                 const root = document.getElementById('yt-main-scroll');
                 if (!sentinel || !root) {{
-                    cleanup();
-                    dioxus.send(false);
+                    finish(false);
                     return;
                 }}
                 const sr = sentinel.getBoundingClientRect();
@@ -104,8 +108,7 @@ pub(crate) fn observe_infinite_sentinel(sentinel_id: &str) -> document::Eval {
                         retries += 1;
                         timerId = setTimeout(attach, 40);
                     }} else {{
-                        cleanup();
-                        dioxus.send(false);
+                        finish(false);
                     }}
                     return;
                 }}
@@ -126,9 +129,9 @@ pub(crate) fn observe_infinite_sentinel(sentinel_id: &str) -> document::Eval {
                 }}
                 rafId = requestAnimationFrame(check);
             }};
-            window[key] = cleanup;
+            window[key] = stop;
             attach();
-        }})();"#
+        }});"#
     ))
 }
 
@@ -312,6 +315,26 @@ pub fn TopBar() -> Element {
     let mut account_busy = use_signal(|| false);
     let mut account_error = use_signal(|| None::<String>);
     let mut prev_escape = use_signal(|| *nav.escape_tick.peek());
+
+    use_effect(move || {
+        if !show_notifs() {
+            let needs_reset = !notifs.peek().is_empty()
+                || notifs.peek().capacity() > 0
+                || notifs_cont.peek().is_some()
+                || *notifs_loading.peek()
+                || *notifs_loading_more.peek()
+                || notifs_error.peek().is_some();
+            if needs_reset {
+                let next_nseq = *notif_req_seq.peek() + 1;
+                notif_req_seq.set(next_nseq);
+                notifs.set(Vec::new());
+                notifs_cont.set(None);
+                notifs_loading.set(false);
+                notifs_loading_more.set(false);
+                notifs_error.set(None);
+            }
+        }
+    });
 
     use_effect(move || {
         let esc = *nav.escape_tick.read();
@@ -823,10 +846,12 @@ pub fn TopBar() -> Element {
                                     let yt = yt.clone();
                                     spawn(async move {
                                         match yt.notifications().await {
-                                            Ok((items, cont)) => {
+                                            Ok((mut items, cont)) => {
                                                 if *notif_req_seq.peek() == nseq {
+                                                    let hit_cap = items.len() >= MAX_NOTIF_ITEMS;
+                                                    items.truncate(MAX_NOTIF_ITEMS);
                                                     notifs.set(items);
-                                                    notifs_cont.set(cont);
+                                                    notifs_cont.set(if hit_cap { None } else { cont });
                                                     notifs_loading.set(false);
                                                 }
                                             }
@@ -1122,8 +1147,15 @@ pub fn TopBar() -> Element {
                                                     match yt.notifications_continue(&token).await {
                                                         Ok((more, next_cont)) => {
                                                             if *notif_req_seq.peek() == nseq {
-                                                                notifs.write().extend(more);
-                                                                notifs_cont.set(next_cont);
+                                                                let hit_cap = {
+                                                                    let mut list = notifs.write();
+                                                                    let remaining = MAX_NOTIF_ITEMS.saturating_sub(list.len());
+                                                                    if remaining > 0 {
+                                                                        list.extend(more.into_iter().take(remaining));
+                                                                    }
+                                                                    list.len() >= MAX_NOTIF_ITEMS
+                                                                };
+                                                                notifs_cont.set(if hit_cap { None } else { next_cont });
                                                             }
                                                         }
                                                         Err(e) => {

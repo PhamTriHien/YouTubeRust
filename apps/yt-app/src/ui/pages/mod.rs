@@ -80,6 +80,18 @@ pub fn RouteView() -> Element {
                     }}
                     window.__ytActiveNavIdx = {idx};
                     const target = window.__ytScrollHistory[{idx}] || 0;
+                    const shKeys = Object.keys(window.__ytScrollHistory);
+                    if (shKeys.length > 60) {{
+                        const activeIdx = window.__ytActiveNavIdx;
+                        const dist = (k) => {{
+                            const n = Number(k);
+                            return Number.isFinite(n) ? Math.abs(n - activeIdx) : Infinity;
+                        }};
+                        shKeys.sort((a, b) => dist(a) - dist(b));
+                        for (let i = 60; i < shKeys.length; i++) {{
+                            delete window.__ytScrollHistory[shKeys[i]];
+                        }}
+                    }}
                     if (!el || target <= 0) {{
                         window.__ytScrollRestoring = false;
                         if (el) el.scrollTop = 0;
@@ -178,6 +190,18 @@ pub fn RouteView() -> Element {
                     window.__ytScrollRestoring = false;
                     window.__ytActiveNavIdx = {idx};
                     window.__ytScrollHistory[{idx}] = 0;
+                    const shKeys = Object.keys(window.__ytScrollHistory);
+                    if (shKeys.length > 60) {{
+                        const activeIdx = window.__ytActiveNavIdx;
+                        const dist = (k) => {{
+                            const n = Number(k);
+                            return Number.isFinite(n) ? Math.abs(n - activeIdx) : Infinity;
+                        }};
+                        shKeys.sort((a, b) => dist(a) - dist(b));
+                        for (let i = 60; i < shKeys.length; i++) {{
+                            delete window.__ytScrollHistory[shKeys[i]];
+                        }}
+                    }}
                     if (el) el.scrollTop = 0;
                 }})();"#
             )
@@ -1008,8 +1032,10 @@ fn TopCommentComposer(
                                 if !next.iter().any(|c| c.id == created_id) {
                                     next.insert(0, created);
                                 }
+                                let hit_cap = next.len() >= MAX_COMMENTS;
+                                next.truncate(MAX_COMMENTS);
                                 comments.set(next);
-                                comments_cont.set(page.continuation);
+                                comments_cont.set(if hit_cap { None } else { page.continuation });
                             }
                         }
                     }
@@ -1181,8 +1207,15 @@ fn ReplyCommentComposer(
                                 if !next.iter().any(|r| r.id == rep_id) {
                                     next.push(rep);
                                 }
+                                if next.len() > MAX_REPLIES_PER_THREAD {
+                                    let excess = next.len() - MAX_REPLIES_PER_THREAD;
+                                    next.drain(0..excess);
+                                }
+                                let hit_cap = next.len() >= MAX_REPLIES_PER_THREAD;
                                 replies_map.write().insert(parent_cid.clone(), next);
-                                if !had_existing {
+                                if hit_cap {
+                                    replies_cont.write().remove(&parent_cid);
+                                } else if !had_existing {
                                     if let Some(nc) = rep_page.continuation {
                                         replies_cont.write().insert(parent_cid, nc);
                                     } else {
@@ -1311,6 +1344,9 @@ fn EditCommentComposer(
         }
     }
 }
+
+const MAX_COMMENTS: usize = 200;
+const MAX_REPLIES_PER_THREAD: usize = 100;
 
 #[component]
 pub(super) fn CommentsSection(
@@ -1448,8 +1484,11 @@ pub(super) fn CommentsSection(
             match yt.comments(&tok).await {
                 Ok(page) => {
                     if *load_seq.peek() == seq {
-                        comments.set(page.comments);
-                        comments_cont.set(page.continuation);
+                        let mut loaded = page.comments;
+                        let hit_cap = loaded.len() >= MAX_COMMENTS;
+                        loaded.truncate(MAX_COMMENTS);
+                        comments.set(loaded);
+                        comments_cont.set(if hit_cap { None } else { page.continuation });
                         if page.count_text.is_some() {
                             comments_count.set(page.count_text);
                         }
@@ -1485,18 +1524,24 @@ pub(super) fn CommentsSection(
                 match yt.comments(&tok).await {
                     Ok(page) => {
                         if *load_seq.peek() == seq {
-                            let mut existing = comments.write();
-                            let mut seen: HashSet<String> = existing
-                                .iter()
-                                .filter(|c| !c.id.is_empty())
-                                .map(|c| c.id.clone())
-                                .collect();
-                            for c in page.comments {
-                                if c.id.is_empty() || seen.insert(c.id.clone()) {
-                                    existing.push(c);
+                            let hit_cap = {
+                                let mut existing = comments.write();
+                                let mut seen: HashSet<String> = existing
+                                    .iter()
+                                    .filter(|c| !c.id.is_empty())
+                                    .map(|c| c.id.clone())
+                                    .collect();
+                                for c in page.comments {
+                                    if existing.len() >= MAX_COMMENTS {
+                                        break;
+                                    }
+                                    if c.id.is_empty() || seen.insert(c.id.clone()) {
+                                        existing.push(c);
+                                    }
                                 }
-                            }
-                            comments_cont.set(page.continuation);
+                                existing.len() >= MAX_COMMENTS
+                            };
+                            comments_cont.set(if hit_cap { None } else { page.continuation });
                             comments_loading.set(false);
                         }
                     }
@@ -1518,10 +1563,11 @@ pub(super) fn CommentsSection(
         let expanded = comments_expanded();
         let is_loading = comments_loading();
         let cont = comments_cont();
+        let item_count = comments.read().len();
         let next_ep = *inf_epoch.peek() + 1;
         inf_epoch.set(next_ep);
 
-        if !enabled || !expanded || is_loading {
+        if !enabled || !expanded || is_loading || item_count >= MAX_COMMENTS {
             crate::ui::shell::stop_infinite_observer(&sid_eff);
             return;
         }
@@ -1558,6 +1604,7 @@ pub(super) fn CommentsSection(
     let top_tok = sort_pair.read().0.clone();
     let new_tok = sort_pair.read().1.clone();
     let cur_comments = comments.read().clone();
+    let comments_len = cur_comments.len();
     let cur_replies = replies_map.read().clone();
     let cur_replies_cont = replies_cont.read().clone();
     let cur_replies_loading = replies_loading.read().clone();
@@ -1622,8 +1669,11 @@ pub(super) fn CommentsSection(
                                         match yt.comments(&tok).await {
                                             Ok(p) => {
                                                 if *load_seq.peek() == seq {
-                                                    comments.set(p.comments);
-                                                    comments_cont.set(p.continuation);
+                                                    let mut loaded = p.comments;
+                                                    let hit_cap = loaded.len() >= MAX_COMMENTS;
+                                                    loaded.truncate(MAX_COMMENTS);
+                                                    comments.set(loaded);
+                                                    comments_cont.set(if hit_cap { None } else { p.continuation });
                                                     if p.sort_top_token.is_some() || p.sort_new_token.is_some() {
                                                         sort_pair.set((p.sort_top_token, p.sort_new_token));
                                                     }
@@ -1675,8 +1725,11 @@ pub(super) fn CommentsSection(
                                         match yt.comments(&tok).await {
                                             Ok(p) => {
                                                 if *load_seq.peek() == seq {
-                                                    comments.set(p.comments);
-                                                    comments_cont.set(p.continuation);
+                                                    let mut loaded = p.comments;
+                                                    let hit_cap = loaded.len() >= MAX_COMMENTS;
+                                                    loaded.truncate(MAX_COMMENTS);
+                                                    comments.set(loaded);
+                                                    comments_cont.set(if hit_cap { None } else { p.continuation });
                                                     if p.sort_top_token.is_some() || p.sort_new_token.is_some() {
                                                         sort_pair.set((p.sort_top_token, p.sort_new_token));
                                                     }
@@ -1792,8 +1845,11 @@ pub(super) fn CommentsSection(
                                         match yt.comments(&tok).await {
                                             Ok(p) => {
                                                 if *load_seq.peek() == seq {
-                                                    comments.set(p.comments);
-                                                    comments_cont.set(p.continuation);
+                                                    let mut loaded = p.comments;
+                                                    let hit_cap = loaded.len() >= MAX_COMMENTS;
+                                                    loaded.truncate(MAX_COMMENTS);
+                                                    comments.set(loaded);
+                                                    comments_cont.set(if hit_cap { None } else { p.continuation });
                                                     if p.sort_top_token.is_some() || p.sort_new_token.is_some() {
                                                         sort_pair.set((p.sort_top_token, p.sort_new_token));
                                                     }
@@ -2156,8 +2212,11 @@ pub(super) fn CommentsSection(
                                                         match yt.comments(&tok).await {
                                                             Ok(rep) => {
                                                                 if *load_seq.peek() == seq {
-                                                                    replies_map.write().insert(cid_fetch.clone(), rep.comments);
-                                                                    if let Some(next_c) = rep.continuation {
+                                                                    let mut loaded = rep.comments;
+                                                                    let hit_cap = loaded.len() >= MAX_REPLIES_PER_THREAD;
+                                                                    loaded.truncate(MAX_REPLIES_PER_THREAD);
+                                                                    replies_map.write().insert(cid_fetch.clone(), loaded);
+                                                                    if !hit_cap && let Some(next_c) = rep.continuation {
                                                                         replies_cont.write().insert(cid_fetch.clone(), next_c);
                                                                     } else {
                                                                         replies_cont.write().remove(&cid_fetch);
@@ -2658,20 +2717,25 @@ pub(super) fn CommentsSection(
                                                                 match yt.comments(&tok).await {
                                                                     Ok(rep) => {
                                                                         if *load_seq.peek() == seq {
-                                                                            let mut map = replies_map.write();
-                                                                            let entry = map.entry(cid_fetch.clone()).or_default();
-                                                                            let mut seen: HashSet<String> = entry
-                                                                                .iter()
-                                                                                .filter(|c| !c.id.is_empty())
-                                                                                .map(|c| c.id.clone())
-                                                                                .collect();
-                                                                            for r in rep.comments {
-                                                                                if r.id.is_empty() || seen.insert(r.id.clone()) {
-                                                                                    entry.push(r);
+                                                                            let hit_cap = {
+                                                                                let mut map = replies_map.write();
+                                                                                let entry = map.entry(cid_fetch.clone()).or_default();
+                                                                                let mut seen: HashSet<String> = entry
+                                                                                    .iter()
+                                                                                    .filter(|c| !c.id.is_empty())
+                                                                                    .map(|c| c.id.clone())
+                                                                                    .collect();
+                                                                                for r in rep.comments {
+                                                                                    if entry.len() >= MAX_REPLIES_PER_THREAD {
+                                                                                        break;
+                                                                                    }
+                                                                                    if r.id.is_empty() || seen.insert(r.id.clone()) {
+                                                                                        entry.push(r);
+                                                                                    }
                                                                                 }
-                                                                            }
-                                                                            drop(map);
-                                                                            if let Some(next_c) = rep.continuation {
+                                                                                entry.len() >= MAX_REPLIES_PER_THREAD
+                                                                            };
+                                                                            if !hit_cap && let Some(next_c) = rep.continuation {
                                                                                 replies_cont.write().insert(cid_fetch.clone(), next_c);
                                                                             } else {
                                                                                 replies_cont.write().remove(&cid_fetch);
@@ -2703,7 +2767,7 @@ pub(super) fn CommentsSection(
             }
 
             if let Some(ctok) = comments_cont() {
-                if nav.settings.read().infinite_scroll && !comments_loading() {
+                if nav.settings.read().infinite_scroll && !comments_loading() && comments_len < MAX_COMMENTS {
                     div { id: "{sentinel_id}", class: "infinite-sentinel" }
                 }
                 div { class: "center-actions",
