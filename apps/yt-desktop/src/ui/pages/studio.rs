@@ -2336,7 +2336,9 @@ impl StudioPageState {
         let cats = self.categories.clone();
         let lang = env.lang().to_string();
 
-        let modal_resp = egui::Modal::new(Id::unique("studio_edit_video_modal"))
+        let modal_id = Id::unique("studio_edit_video_modal");
+        let modal_resp = egui::Modal::new(modal_id)
+            .area(egui::Modal::default_area(modal_id).order(egui::Order::Middle))
             .backdrop_color(palette.overlay_scrim)
             .frame(frame)
             .show(ctx, |ui| {

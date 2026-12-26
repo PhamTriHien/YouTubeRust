@@ -775,7 +775,9 @@ fn handle_stage_gestures(
         ctrl.controls_last_active = Instant::now();
         ctrl.controls_visible = true;
         if ctrl.show_settings {
-            ctrl.show_settings = false;
+            if !egui::Popup::is_any_open(ui.ctx()) {
+                ctrl.show_settings = false;
+            }
         } else {
             ctrl.pending_single_click = Some(Instant::now());
             ui.ctx().request_repaint_after(Duration::from_millis(190));
@@ -2181,7 +2183,7 @@ fn paint_settings_popover(
         .pivot(Align2::RIGHT_BOTTOM)
         .fixed_pos(pos2(anchor_right_x, anchor_bottom_y))
         .movable(false)
-        .order(Order::Foreground)
+        .order(Order::Middle)
         .show(ctx, |ui| {
             frame.show(ui, |ui| {
                 ui.set_width(pop_w - 24.0);
@@ -2415,26 +2417,11 @@ fn paint_settings_popover(
                 // Inline Submit SponsorBlock segment panel.
                 if !ctrl.offline_mode && queue.active.is_some() {
                     ui.separator();
-                    let sb_toggle_resp = ui
-                        .horizontal(|ui| {
-                            ui.label(
-                                RichText::new(tr(&lang, "Submit SponsorBlock segment"))
-                                    .size(12.5)
-                                    .color(Color32::WHITE),
-                            );
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                ui.label(
-                                    RichText::new(if ctrl.sb_submit_open { "−" } else { "+" })
-                                        .size(14.0)
-                                        .strong()
-                                        .color(Color32::from_white_alpha(200)),
-                                );
-                            });
-                        })
-                        .response
-                        .interact(Sense::click())
-                        .on_hover_cursor(CursorIcon::PointingHand);
-                    if sb_toggle_resp.clicked() {
+                    if expand_row(
+                        ui,
+                        tr(&lang, "Submit SponsorBlock segment"),
+                        ctrl.sb_submit_open,
+                    ) {
                         ctrl.sb_submit_open = !ctrl.sb_submit_open;
                     }
 
@@ -2547,26 +2534,107 @@ fn settings_row(ui: &mut Ui, label: &str, right: impl FnOnce(&mut Ui)) {
 }
 
 fn toggle_row(ui: &mut Ui, label: &str, value: bool, lang: &str, palette: Palette) -> bool {
-    let resp = ui
-        .horizontal(|ui| {
-            ui.label(
-                RichText::new(label)
-                    .size(12.5)
-                    .color(Color32::from_white_alpha(235)),
+    let row_w = ui.available_width().max(120.0);
+    let (rect, resp) = ui.allocate_exact_size(vec2(row_w, 28.0), Sense::click());
+    let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+    resp.widget_info(|| {
+        egui::WidgetInfo::selected(egui::Role::CheckBox, ui.is_enabled(), value, label)
+    });
+
+    if ui.is_rect_visible(rect) {
+        let painter = ui.painter();
+        if resp.hovered() || resp.has_focus() {
+            painter.rect_filled(
+                rect,
+                CornerRadius::same(6),
+                Color32::from_white_alpha(20),
             );
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let txt = tr(lang, if value { "On" } else { "Off" });
-                let col = if value {
-                    palette.accent_red
-                } else {
-                    Color32::from_white_alpha(150)
-                };
-                ui.label(RichText::new(txt).size(12.0).strong().color(col));
-            });
-        })
-        .response
-        .interact(Sense::click())
-        .on_hover_cursor(CursorIcon::PointingHand);
+        }
+
+        painter.text(
+            pos2(rect.min.x + 6.0, rect.center().y),
+            Align2::LEFT_CENTER,
+            label,
+            FontId::proportional(12.5),
+            Color32::from_white_alpha(235),
+        );
+
+        let switch_size = vec2(32.0, 18.0);
+        let switch_rect = Rect::from_min_size(
+            pos2(
+                rect.max.x - 6.0 - switch_size.x,
+                rect.center().y - switch_size.y * 0.5,
+            ),
+            switch_size,
+        );
+        let track_fill = if value {
+            palette.accent_red
+        } else {
+            Color32::from_white_alpha(52)
+        };
+        painter.rect_filled(
+            switch_rect,
+            CornerRadius::same((switch_size.y * 0.5) as u8),
+            track_fill,
+        );
+        let knob_r = switch_size.y * 0.5 - 2.5;
+        let knob_x = if value {
+            switch_rect.max.x - knob_r - 2.5
+        } else {
+            switch_rect.min.x + knob_r + 2.5
+        };
+        painter.circle_filled(pos2(knob_x, switch_rect.center().y), knob_r, Color32::WHITE);
+
+        let txt = tr(lang, if value { "On" } else { "Off" });
+        let col = if value {
+            palette.accent_red
+        } else {
+            Color32::from_white_alpha(165)
+        };
+        painter.text(
+            pos2(switch_rect.min.x - 8.0, rect.center().y),
+            Align2::RIGHT_CENTER,
+            txt,
+            FontId::proportional(11.5),
+            col,
+        );
+    }
+
+    resp.clicked()
+}
+
+fn expand_row(ui: &mut Ui, label: &str, expanded: bool) -> bool {
+    let row_w = ui.available_width().max(120.0);
+    let (rect, resp) = ui.allocate_exact_size(vec2(row_w, 28.0), Sense::click());
+    let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), label));
+
+    if ui.is_rect_visible(rect) {
+        let painter = ui.painter();
+        if resp.hovered() || resp.has_focus() {
+            painter.rect_filled(
+                rect,
+                CornerRadius::same(6),
+                Color32::from_white_alpha(20),
+            );
+        }
+
+        painter.text(
+            pos2(rect.min.x + 6.0, rect.center().y),
+            Align2::LEFT_CENTER,
+            label,
+            FontId::proportional(12.5),
+            Color32::WHITE,
+        );
+        painter.text(
+            pos2(rect.max.x - 6.0, rect.center().y),
+            Align2::RIGHT_CENTER,
+            if expanded { "−" } else { "+" },
+            FontId::proportional(14.0),
+            Color32::from_white_alpha(215),
+        );
+    }
+
     resp.clicked()
 }
 
@@ -2598,5 +2666,175 @@ fn truncate_text(s: &str, max_chars: usize) -> String {
     } else {
         let head: String = s.chars().take(max_chars - 1).collect();
         format!("{head}…")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::theme;
+
+    fn run_frame(ctx: &egui::Context, events: Vec<egui::Event>, mut f: impl FnMut(&egui::Context)) {
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(900.0, 640.0))),
+            events,
+            ..Default::default()
+        };
+        let out = ctx.run_pass(input, |c| f(c));
+        out.drop_without_applying_deltas();
+    }
+
+    fn click_at(ctx: &egui::Context, pos: Pos2, mut f: impl FnMut(&egui::Context)) {
+        run_frame(ctx, vec![egui::Event::PointerMoved(pos)], &mut f);
+        run_frame(
+            ctx,
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            &mut f,
+        );
+        run_frame(
+            ctx,
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            &mut f,
+        );
+    }
+
+    struct PopoverTestState {
+        loop_on: bool,
+        audio_only: bool,
+        stats_on: bool,
+        sb_open: bool,
+        quality: u32,
+        row_rects: [Rect; 4],
+        combo_rect: Rect,
+        opt_720_rect: Rect,
+    }
+
+    fn render_popover(ctx: &egui::Context, state: &mut PopoverTestState, pal: Palette) {
+        egui::Area::new(egui::Id::unique("yt_player_settings_popover_test"))
+            .pivot(Align2::RIGHT_BOTTOM)
+            .fixed_pos(pos2(860.0, 560.0))
+            .movable(false)
+            .order(Order::Middle)
+            .show(ctx, |ui| {
+                ui.set_width(284.0);
+                settings_row(ui, "Quality", |ui| {
+                    let cb = egui::ComboBox::from_id_salt("test_quality_cb")
+                        .width(136.0)
+                        .selected_text(format!("{}p", state.quality))
+                        .show_ui(ui, |ui| {
+                            let r720 = ui.selectable_label(state.quality == 720, "720p");
+                            state.opt_720_rect = r720.rect;
+                            if r720.clicked() {
+                                state.quality = 720;
+                            }
+                            if ui
+                                .selectable_label(state.quality == 1080, "1080p")
+                                .clicked()
+                            {
+                                state.quality = 1080;
+                            }
+                        });
+                    state.combo_rect = cb.response.rect;
+                });
+
+                let before = ui.cursor().min;
+                if toggle_row(ui, "Lặp lại video", state.loop_on, "vi", pal) {
+                    state.loop_on = !state.loop_on;
+                }
+                state.row_rects[0] = Rect::from_min_size(before, vec2(284.0, 28.0));
+
+                let before = ui.cursor().min;
+                if toggle_row(ui, "Chỉ phát âm thanh", state.audio_only, "vi", pal) {
+                    state.audio_only = !state.audio_only;
+                }
+                state.row_rects[1] = Rect::from_min_size(before, vec2(284.0, 28.0));
+
+                let before = ui.cursor().min;
+                if toggle_row(ui, "Thống kê chi tiết", state.stats_on, "vi", pal) {
+                    state.stats_on = !state.stats_on;
+                }
+                state.row_rects[2] = Rect::from_min_size(before, vec2(284.0, 28.0));
+
+                let before = ui.cursor().min;
+                if expand_row(ui, "Gửi phân đoạn SponsorBlock", state.sb_open) {
+                    state.sb_open = !state.sb_open;
+                }
+                state.row_rects[3] = Rect::from_min_size(before, vec2(284.0, 28.0));
+            });
+    }
+
+    #[test]
+    fn settings_popover_toggles_and_combobox_respond_across_full_row() {
+        let ctx = egui::Context::default();
+        let pal = theme::palette(false);
+
+        let mut state = PopoverTestState {
+            loop_on: false,
+            audio_only: false,
+            stats_on: false,
+            sb_open: false,
+            quality: 1080,
+            row_rects: [Rect::NOTHING; 4],
+            combo_rect: Rect::NOTHING,
+            opt_720_rect: Rect::NOTHING,
+        };
+
+        // Two layout passes to settle Area sizing pass before interaction.
+        run_frame(&ctx, vec![], |c| render_popover(c, &mut state, pal));
+        run_frame(&ctx, vec![], |c| render_popover(c, &mut state, pal));
+
+        // Click directly over left label text, right switch/status text, and center.
+        let left_loop = pos2(state.row_rects[0].min.x + 24.0, state.row_rects[0].center().y);
+        click_at(&ctx, left_loop, |c| render_popover(c, &mut state, pal));
+        assert!(state.loop_on, "clicking left label of Loop video must enable it");
+
+        let right_audio = pos2(state.row_rects[1].max.x - 16.0, state.row_rects[1].center().y);
+        click_at(&ctx, right_audio, |c| render_popover(c, &mut state, pal));
+        assert!(
+            state.audio_only,
+            "clicking right toggle of Audio only must enable it"
+        );
+
+        let left_stats = pos2(state.row_rects[2].min.x + 30.0, state.row_rects[2].center().y);
+        click_at(&ctx, left_stats, |c| render_popover(c, &mut state, pal));
+        assert!(
+            state.stats_on,
+            "clicking left label of Stats for nerds must enable it"
+        );
+
+        let right_sb = pos2(state.row_rects[3].max.x - 10.0, state.row_rects[3].center().y);
+        click_at(&ctx, right_sb, |c| render_popover(c, &mut state, pal));
+        assert!(
+            state.sb_open,
+            "clicking right + of SponsorBlock row must expand it"
+        );
+
+        // Open ComboBox inside Order::Middle popover and select 720p in Order::Foreground popup.
+        let cb_center = state.combo_rect.center();
+        click_at(&ctx, cb_center, |c| render_popover(c, &mut state, pal));
+        run_frame(&ctx, vec![], |c| render_popover(c, &mut state, pal));
+        assert!(
+            state.opt_720_rect.is_positive(),
+            "ComboBox popup must open above popover"
+        );
+        let opt_center = state.opt_720_rect.center();
+        click_at(&ctx, opt_center, |c| render_popover(c, &mut state, pal));
+        assert_eq!(state.quality, 720, "clicking ComboBox option must update quality");
     }
 }

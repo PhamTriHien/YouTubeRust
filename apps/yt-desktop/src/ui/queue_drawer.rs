@@ -140,7 +140,7 @@ impl QueueDrawerState {
         let list_h = (drawer_h - header_h - footer_h - 32.0).max(80.0);
 
         egui::Area::new(Id::unique("yt_queue_drawer"))
-            .order(Order::Foreground)
+            .order(Order::Middle)
             .movable(false)
             .fixed_pos(origin)
             .constrain(true)

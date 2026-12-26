@@ -1001,9 +1001,8 @@ impl WatchPageState {
         start_secs: Option<f64>,
         env: &mut UiEnv<'_>,
     ) {
-        env.queue.loop_playback = false;
-
         if self.current_video_id != video_id {
+            env.queue.loop_playback = false;
             self.reset_for_video(video_id);
         }
 
@@ -1018,6 +1017,7 @@ impl WatchPageState {
         let active_matches_vid = active_info.is_some_and(|(m, _, _, _)| m);
 
         if !active_matches_vid {
+            env.queue.loop_playback = false;
             self.last_applied_start = start_secs;
             self.last_nav_id = env.nav.current_nav_id();
 
@@ -1058,6 +1058,7 @@ impl WatchPageState {
             }
         } else if let Some((_, same_pl, was_short, is_offline)) = active_info {
             if was_short && !is_offline {
+                env.queue.loop_playback = false;
                 env.queue.ensure_active_in_watch_queue();
             }
 
@@ -2941,11 +2942,14 @@ impl WatchPageState {
                             .show(ui, |ui| {
                                 ui.set_width((row_avail_w - 4.0).max(80.0));
                                 ui.horizontal_top(|ui| {
-                                    ui.label(
-                                        RichText::new(&ts)
-                                            .size(11.5)
-                                            .monospace()
-                                            .color(palette.accent_blue),
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(&ts)
+                                                .size(11.5)
+                                                .monospace()
+                                                .color(palette.accent_blue),
+                                        )
+                                        .selectable(false),
                                     );
                                     ui.add(
                                         egui::Label::new(
@@ -2957,7 +2961,8 @@ impl WatchPageState {
                                                 },
                                             ),
                                         )
-                                        .wrap(),
+                                        .wrap()
+                                        .selectable(false),
                                     );
                                 });
                             })

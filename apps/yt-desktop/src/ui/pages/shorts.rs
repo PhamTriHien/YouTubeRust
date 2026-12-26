@@ -548,8 +548,9 @@ impl ShortsPageState {
             }
 
             self.start_initial_feed(valid_seed, env);
-        } else {
+        } else if self.last_nav_id != nav_id {
             self.last_nav_id = nav_id;
+            env.queue.loop_playback = !env.settings.shorts_autoadvance;
         }
     }
 
@@ -659,7 +660,6 @@ impl ShortsPageState {
     }
 
     fn sync_active_short_and_prefetch(&mut self, ctx: &egui::Context, env: &mut UiEnv<'_>) {
-        env.queue.loop_playback = !env.settings.shorts_autoadvance;
         env.queue.force_mini = false;
 
         let Some(cur_short) = self.list.get(self.cur_idx).cloned() else {
@@ -675,6 +675,7 @@ impl ShortsPageState {
             self.rating_busy = false;
             self.synced_vid = None;
             self.watch_wait_started = None;
+            env.queue.loop_playback = !env.settings.shorts_autoadvance;
             env.queue.open_short(cur_short);
         }
 

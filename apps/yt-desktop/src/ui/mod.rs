@@ -50,7 +50,7 @@ impl UiRoot {
 
         // Intercept Escape for transient UI popovers/modals before player fullscreen/PiP exit.
         let mut consumed_escape = false;
-        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) && !egui::Popup::is_any_open(&ctx) {
             if self.cards.dismiss_menus()
                 || self.shell.dismiss_popovers()
                 || self.pages.dismiss_popovers()

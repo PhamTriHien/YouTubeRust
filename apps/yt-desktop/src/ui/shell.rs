@@ -2700,12 +2700,15 @@ fn render_notification_row(
                                     if !item.is_read {
                                         title = title.strong();
                                     }
-                                    ui.add(egui::Label::new(title).wrap());
+                                    ui.add(egui::Label::new(title).wrap().selectable(false));
                                     if let Some(ts) = &item.sent_time {
-                                        ui.label(
-                                            RichText::new(ts)
-                                                .size(11.0)
-                                                .color(palette.text_secondary),
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(ts)
+                                                    .size(11.0)
+                                                    .color(palette.text_secondary),
+                                            )
+                                            .selectable(false),
                                         );
                                     }
                                 },

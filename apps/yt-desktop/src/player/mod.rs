@@ -1157,7 +1157,11 @@ impl PlayerController {
                 continue;
             };
 
-            if key == egui::Key::Escape && !modifiers.any() && !repeat {
+            if key == egui::Key::Escape
+                && !modifiers.any()
+                && !repeat
+                && !egui::Popup::is_any_open(ctx)
+            {
                 if self.show_shortcuts {
                     self.show_shortcuts = false;
                 } else if self.show_stats {
