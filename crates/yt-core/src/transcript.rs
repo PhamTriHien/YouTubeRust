@@ -121,19 +121,36 @@ fn parse_webvtt(body: &str) -> Vec<TranscriptCue> {
     let mut cues = Vec::new();
     let mut cur_times: Option<(u64, u64)> = None;
     let mut cur_lines: Vec<String> = Vec::new();
-    let mut last_line: Option<String> = None;
+    let mut prev_trailing_line: Option<String> = None;
+    let mut prev_end_ms: Option<u64> = None;
 
     let flush = |times: Option<(u64, u64)>,
                  lines: &mut Vec<String>,
+                 prev_trailing: &mut Option<String>,
+                 prev_end: &mut Option<u64>,
                  out: &mut Vec<TranscriptCue>| {
-        if let Some((start_ms, end_ms)) = times
-            && !lines.is_empty()
-        {
-            out.push(TranscriptCue {
-                start_ms,
-                end_ms: end_ms.max(start_ms),
-                text: lines.join(" "),
-            });
+        if let Some((start_ms, raw_end_ms)) = times {
+            let end_ms = raw_end_ms.max(start_ms);
+            let is_adjacent = prev_end.is_some_and(|pe| start_ms <= pe.saturating_add(500));
+            let mut dropped_leading = false;
+            if is_adjacent
+                && let Some(prev) = prev_trailing.as_deref()
+                && lines.first().map(String::as_str) == Some(prev)
+            {
+                lines.remove(0);
+                dropped_leading = true;
+            }
+            if !lines.is_empty() {
+                *prev_trailing = lines.last().cloned();
+                *prev_end = Some(end_ms);
+                out.push(TranscriptCue {
+                    start_ms,
+                    end_ms,
+                    text: lines.join("\n"),
+                });
+            } else if dropped_leading {
+                *prev_end = Some(prev_end.map_or(end_ms, |pe| pe.max(end_ms)));
+            }
         }
         lines.clear();
     };
@@ -141,11 +158,23 @@ fn parse_webvtt(body: &str) -> Vec<TranscriptCue> {
     for raw_line in body.lines() {
         let line = raw_line.trim_end_matches('\r');
         if line.trim().is_empty() {
-            flush(cur_times.take(), &mut cur_lines, &mut cues);
+            flush(
+                cur_times.take(),
+                &mut cur_lines,
+                &mut prev_trailing_line,
+                &mut prev_end_ms,
+                &mut cues,
+            );
             continue;
         }
         if let Some(times) = parse_vtt_timing_line(line) {
-            flush(cur_times.take(), &mut cur_lines, &mut cues);
+            flush(
+                cur_times.take(),
+                &mut cur_lines,
+                &mut prev_trailing_line,
+                &mut prev_end_ms,
+                &mut cues,
+            );
             cur_times = Some(times);
             continue;
         }
@@ -153,15 +182,19 @@ fn parse_webvtt(body: &str) -> Vec<TranscriptCue> {
             let stripped = strip_vtt_tags(line);
             let decoded = decode_html_entities(&stripped);
             let cleaned = normalize_whitespace(&decoded);
-            if cleaned.is_empty() || last_line.as_deref() == Some(cleaned.as_str()) {
-                continue;
+            if !cleaned.is_empty() {
+                cur_lines.push(cleaned);
             }
-            last_line = Some(cleaned.clone());
-            cur_lines.push(cleaned);
         }
     }
 
-    flush(cur_times.take(), &mut cur_lines, &mut cues);
+    flush(
+        cur_times.take(),
+        &mut cur_lines,
+        &mut prev_trailing_line,
+        &mut prev_end_ms,
+        &mut cues,
+    );
     cues
 }
 
@@ -412,6 +445,19 @@ fn normalize_whitespace(input: &str) -> String {
     input.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+fn escape_vtt_text(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
 fn format_timestamp(ms: u64, sep: char) -> String {
     let total_secs = ms / 1000;
     let millis = ms % 1000;
@@ -446,7 +492,7 @@ impl Transcript {
                 format_timestamp(cue.start_ms, '.'),
                 format_timestamp(end_ms, '.')
             );
-            let _ = writeln!(out, "{}\n", cue.text.trim());
+            let _ = writeln!(out, "{}\n", escape_vtt_text(cue.text.trim()));
         }
         out
     }
@@ -803,5 +849,77 @@ Second &lt;line&gt;
         assert_eq!(tr.cues[0].start_ms, 500);
         assert_eq!(tr.cues[0].end_ms, 1500);
         srv.await.unwrap();
+    }
+
+    #[test]
+    fn to_vtt_escapes_special_characters_and_arrows() {
+        let t = Transcript {
+            lang: "en".into(),
+            name: "English".into(),
+            cues: vec![
+                TranscriptCue {
+                    start_ms: 1000,
+                    end_ms: 3000,
+                    text: "<Music> Vec<u8> a < b && c > d".into(),
+                },
+                TranscriptCue {
+                    start_ms: 4000,
+                    end_ms: 6000,
+                    text: "a --> b".into(),
+                },
+            ],
+        };
+        let vtt = t.to_vtt();
+        assert!(vtt.contains("&lt;Music&gt; Vec&lt;u8&gt; a &lt; b &amp;&amp; c &gt; d"));
+        assert!(vtt.contains("a --&gt; b"));
+        assert!(!vtt.contains("a --> b"));
+
+        let roundtrip = parse_transcript(&vtt);
+        assert_eq!(roundtrip.len(), 2);
+        assert_eq!(roundtrip[0].text, "<Music> Vec<u8> a < b && c > d");
+        assert_eq!(roundtrip[1].text, "a --> b");
+    }
+
+    #[test]
+    fn parse_webvtt_preserves_repeated_distant_cues_and_multiline_while_deduping_rolling() {
+        let vtt = "\
+WEBVTT
+
+00:00:01.000 --> 00:00:03.000
+[Music]
+
+00:00:05.000 --> 00:00:07.000
+- Hello there.
+- General Kenobi!
+
+00:00:10.000 --> 00:00:12.000
+[Music]
+
+00:00:15.000 --> 00:00:17.000
+[Music]
+
+00:00:20.000 --> 00:00:23.000
+Rolling line one
+
+00:00:22.000 --> 00:00:25.000
+Rolling line one
+Rolling line two
+
+00:00:25.000 --> 00:00:25.100
+Rolling line two
+
+00:00:25.100 --> 00:00:28.000
+Rolling line two
+Rolling line three
+";
+        let cues = parse_transcript(vtt);
+        assert_eq!(cues.len(), 7);
+        assert_eq!(cues[0].text, "[Music]");
+        assert_eq!(cues[1].text, "- Hello there.\n- General Kenobi!");
+        assert_eq!(cues[2].text, "[Music]");
+        assert_eq!(cues[3].text, "[Music]");
+        assert_eq!(cues[4].text, "Rolling line one");
+        assert_eq!(cues[5].text, "Rolling line two");
+        assert_eq!(cues[6].text, "Rolling line three");
     }
 }

@@ -520,7 +520,7 @@ impl Store {
         }
         let conn = open_checked(&db_path)?;
         conn.execute_batch(&format!(
-            "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA temp_store=MEMORY; PRAGMA busy_timeout=5000; {TABLES}"
+            "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA temp_store=MEMORY; PRAGMA busy_timeout=5000; PRAGMA journal_size_limit=1048576; {TABLES}"
         ))?;
         let user_version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         if user_version < 1 {
@@ -571,6 +571,7 @@ impl Store {
                 PRAGMA user_version = 2;",
             )?;
         }
+        let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
         let accounts_vault = load_accounts_vault_conn(&conn);
 
         let settings_path = data_dir.join("settings.json");
@@ -655,6 +656,11 @@ impl Store {
         ) {
             tracing::warn!(error = %err, "failed to clear cached kv entries");
         }
+    }
+
+    pub fn checkpoint_wal(&self) {
+        let conn = self.db.lock();
+        let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
     }
 
     pub fn settings_snapshot(&self) -> Arc<Settings> {
@@ -3097,5 +3103,28 @@ pub(crate) mod tests {
         assert_eq!(loaded_b.len(), 1);
         assert!(loaded_b.contains("UC_OTHER"));
         assert!(store.sub_manager_whitelist_load("acc_unknown").is_empty());
+    }
+
+    #[test]
+    fn open_sets_wal_size_limit_and_checkpoint_wal_truncates() {
+        let dir = TempDir::new("wal_checkpoint");
+        let store = Store::open(dir.path().to_path_buf()).unwrap();
+        let limit: i64 = store
+            .db
+            .lock()
+            .query_row("PRAGMA journal_size_limit", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(limit, 1_048_576);
+
+        let big_val = "x".repeat(64 * 1024);
+        store.kv_set("wal_test_blob", &big_val);
+        let wal_path = dir.path().join("app.db-wal");
+        let before_len = std::fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0);
+        assert!(before_len > 0, "expected non-empty WAL after write");
+
+        store.checkpoint_wal();
+        let after_len = std::fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0);
+        assert_eq!(after_len, 0, "expected WAL to be truncated to 0 bytes");
+        assert_eq!(store.kv_get("wal_test_blob").as_deref(), Some(big_val.as_str()));
     }
 }

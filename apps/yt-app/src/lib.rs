@@ -411,6 +411,8 @@ pub fn App() -> Element {
     let initial_is_light = initial_settings.theme == "light";
 
     let history = use_signal(|| vec![Route::Home]);
+    let history_ids = use_signal(|| vec![1u64]);
+    let next_nav_id = use_signal(|| 2u64);
     let index = use_signal(|| 0usize);
     let settings = use_signal(|| initial_settings);
     let sidebar_collapsed = use_signal(|| false);
@@ -424,6 +426,8 @@ pub fn App() -> Element {
     let nav_retrigger_tick = use_signal(|| 0u64);
     let nav = NavState {
         history,
+        history_ids,
+        next_nav_id,
         index,
         settings,
         sidebar_collapsed,
@@ -757,6 +761,7 @@ pub fn App() -> Element {
                             st.window_y = Some(p.y);
                         }
                     });
+                    store_tray.checkpoint_wal();
                     std::process::exit(0);
                 }
                 _ => {}
@@ -780,7 +785,6 @@ pub fn App() -> Element {
 
         let store_win = ctx.store.clone();
         let rt_win = ctx.rt.clone();
-        type WinPersistSnap = (bool, Option<(u32, u32)>, Option<(i32, i32)>);
         let win_persist_pending: Arc<std::sync::Mutex<Option<WinPersistSnap>>> =
             Arc::new(std::sync::Mutex::new(None));
         let win_persist_gen = Arc::new(std::sync::atomic::AtomicU64::new(0));
@@ -792,19 +796,18 @@ pub fn App() -> Element {
             };
             #[cfg(target_os = "windows")]
             match event {
-                WindowEvent::Focused(focused) => {
+                WindowEvent::Focused(_) => {
                     let win = dioxus_desktop::window();
-                    let low = !*focused || win.is_minimized() || !win.is_visible();
+                    let low = win.is_minimized() || !win.is_visible();
                     set_webview_memory_level(low);
                 }
                 WindowEvent::Resized(size) => {
                     let win = dioxus_desktop::window();
-                    if size.width == 0 || size.height == 0 || win.is_minimized() || !win.is_visible()
-                    {
-                        set_webview_memory_level(true);
-                    } else if win.is_focused() {
-                        set_webview_memory_level(false);
-                    }
+                    let low = size.width == 0
+                        || size.height == 0
+                        || win.is_minimized()
+                        || !win.is_visible();
+                    set_webview_memory_level(low);
                 }
                 WindowEvent::CloseRequested if nav.settings.peek().minimize_to_tray => {
                     set_webview_memory_level(true);
@@ -815,32 +818,24 @@ pub fn App() -> Element {
             if !is_close && !matches!(event, WindowEvent::Resized(_) | WindowEvent::Moved(_)) {
                 return;
             }
-            if *player.is_fullscreen.peek() || *player.pip_window.peek() {
-                return;
-            }
-            let win = dioxus_desktop::window();
-            let maximized = win.is_maximized();
-            let factor = win.scale_factor().max(1.0);
-            let log = win.inner_size().to_logical::<f64>(factor);
-            let pos = win.outer_position().ok();
-            let dims = if !maximized && log.width >= 640.0 && log.height >= 480.0 {
-                Some((log.width.round() as u32, log.height.round() as u32))
-            } else {
-                None
-            };
-            let xy = if !maximized {
-                pos.map(|p| (p.x, p.y))
-            } else {
-                None
-            };
             if is_close {
                 win_persist_gen.fetch_add(1, Ordering::SeqCst);
                 if let Ok(mut pending) = win_persist_pending.lock() {
                     *pending = None;
                 }
-                persist_window_geometry(&store_win, maximized, dims, xy);
+                if !*player.is_fullscreen.peek() && !*player.pip_window.peek() {
+                    let (maximized, dims, xy) = capture_window_geometry();
+                    persist_window_geometry(&store_win, maximized, dims, xy);
+                }
+                if !nav.settings.peek().minimize_to_tray {
+                    store_win.checkpoint_wal();
+                }
                 return;
             }
+            if *player.is_fullscreen.peek() || *player.pip_window.peek() {
+                return;
+            }
+            let (maximized, dims, xy) = capture_window_geometry();
             if let Ok(mut pending) = win_persist_pending.lock() {
                 *pending = Some((maximized, dims, xy));
             }
@@ -879,7 +874,7 @@ pub fn App() -> Element {
                         set_webview_memory_level(true);
                     } else {
                         let win = dioxus_desktop::window();
-                        if win.is_visible() && !win.is_minimized() && win.is_focused() {
+                        if win.is_visible() && !win.is_minimized() {
                             set_webview_memory_level(false);
                         }
                     }
@@ -934,6 +929,29 @@ pub fn App() -> Element {
     rsx! {
         AppShell { native_glass }
     }
+}
+
+#[cfg(feature = "desktop")]
+type WinPersistSnap = (bool, Option<(u32, u32)>, Option<(i32, i32)>);
+
+#[cfg(feature = "desktop")]
+fn capture_window_geometry() -> WinPersistSnap {
+    let win = dioxus_desktop::window();
+    let maximized = win.is_maximized();
+    let factor = win.scale_factor().max(1.0);
+    let log = win.inner_size().to_logical::<f64>(factor);
+    let pos = win.outer_position().ok();
+    let dims = if !maximized && log.width >= 640.0 && log.height >= 480.0 {
+        Some((log.width.round() as u32, log.height.round() as u32))
+    } else {
+        None
+    };
+    let xy = if !maximized {
+        pos.map(|p| (p.x, p.y))
+    } else {
+        None
+    };
+    (maximized, dims, xy)
 }
 
 #[cfg(feature = "desktop")]

@@ -1062,6 +1062,7 @@ pub fn SubscriptionsManager() -> Element {
                             let uid = undone.id.clone();
                             let uname = undone.name.clone();
                             let yt = ctx.yt.clone();
+                            let alive_u = Arc::clone(&alive);
                             rsx! {
                                 div { key: "undo-{uid}", class: "sub-mgr-undo-chip",
                                     span { "{uname}" }
@@ -1072,8 +1073,16 @@ pub fn SubscriptionsManager() -> Element {
                                             let uid = uid.clone();
                                             let undone = undone.clone();
                                             let yt = yt.clone();
+                                            let auth_gen = yt.auth_generation();
+                                            let alive_u = Arc::clone(&alive_u);
                                             spawn(async move {
-                                                match yt.set_subscribed(&uid, true).await {
+                                                let res = yt.set_subscribed(&uid, true).await;
+                                                if !alive_u.load(Ordering::Acquire)
+                                                    || yt.auth_generation() != auth_gen
+                                                {
+                                                    return;
+                                                }
+                                                match res {
                                                     Ok(()) => {
                                                         auth.set_channel_subscribed(undone, true);
                                                         recent_unsubscribed.write().retain(|x| x.id != uid);

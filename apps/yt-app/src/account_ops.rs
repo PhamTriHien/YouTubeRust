@@ -59,7 +59,6 @@ fn apply_active_swap(
         target.and_then(|a| a.studio_oauth.clone()),
     );
     ctx.store.clear_caches();
-    ctx.proxy.clear_remote_entries();
     auth.unseen_notifs.set(0);
     auth.sync_status.set(None);
     auth.clear_cloud_data();

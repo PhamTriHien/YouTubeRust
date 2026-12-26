@@ -1118,7 +1118,21 @@ impl YtClient {
     }
 
     async fn fetch_web_account_info(&self) -> Result<AccountInfo> {
-        let r = self.call_web_authed("account/account_menu", json!({})).await?;
+        self.fetch_web_account_info_at(INNERTUBE_BASE).await
+    }
+
+    async fn fetch_web_account_info_at(&self, api_base: &str) -> Result<AccountInfo> {
+        let r = self
+            .call_web_authed_with_client_at(
+                api_base,
+                "account/account_menu",
+                json!({}),
+                "WEB",
+                "1",
+                WEB_CLIENT_VERSION,
+                crate::config::BROWSER_UA,
+            )
+            .await?;
         let header = find(&r, "activeAccountHeaderRenderer")
             .or_else(|| find(&r, "accountItemRenderer"))
             .or_else(|| find(&r, "accountItem"))
@@ -1174,6 +1188,16 @@ impl YtClient {
         page_id: Option<String>,
         session_index: u32,
     ) -> Result<AccountInfo> {
+        self.switch_channel_at(page_id, session_index, INNERTUBE_BASE)
+            .await
+    }
+
+    async fn switch_channel_at(
+        &self,
+        page_id: Option<String>,
+        session_index: u32,
+        api_base: &str,
+    ) -> Result<AccountInfo> {
         if !self.has_web_auth() {
             return Err(YtError::AuthRequired(
                 "web sign-in required to switch channels".into(),
@@ -1183,6 +1207,7 @@ impl YtClient {
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
         let prev = self.auth_session();
+        let prev_expired_notice = self.inner.session_expired_notice.load(Ordering::Acquire);
         let session_index_changed = prev
             .web
             .as_ref()
@@ -1217,10 +1242,13 @@ impl YtClient {
                 }
             }
         }
-        let acc = match self.fetch_web_account_info().await {
+        let acc = match self.fetch_web_account_info_at(api_base).await {
             Ok(a) => a,
             Err(e) => {
                 *self.inner.auth.write() = prev;
+                self.inner
+                    .session_expired_notice
+                    .store(prev_expired_notice, Ordering::Release);
                 return Err(e);
             }
         };
@@ -1328,6 +1356,10 @@ impl YtClient {
     }
 
     pub async fn verify_web_session(&self) -> Result<bool> {
+        self.verify_web_session_at(INNERTUBE_BASE).await
+    }
+
+    async fn verify_web_session_at(&self, api_base: &str) -> Result<bool> {
         let auth_gen = {
             let auth = self.inner.auth.read();
             let auth_gen = self.auth_generation();
@@ -1340,7 +1372,7 @@ impl YtClient {
             }
             auth_gen
         };
-        match self.fetch_web_account_info().await {
+        match self.fetch_web_account_info_at(api_base).await {
             Ok(acc) => {
                 {
                     let mut auth = self.inner.auth.write();
@@ -1406,6 +1438,29 @@ impl YtClient {
     pub(crate) async fn call_web_authed_with_client(
         &self,
         endpoint: &str,
+        body: Value,
+        client_name: &str,
+        client_id: &str,
+        client_version: &str,
+        user_agent: &str,
+    ) -> Result<Value> {
+        self.call_web_authed_with_client_at(
+            INNERTUBE_BASE,
+            endpoint,
+            body,
+            client_name,
+            client_id,
+            client_version,
+            user_agent,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn call_web_authed_with_client_at(
+        &self,
+        api_base: &str,
+        endpoint: &str,
         mut body: Value,
         client_name: &str,
         client_id: &str,
@@ -1448,7 +1503,7 @@ impl YtClient {
         body["context"] = ctx;
 
         let clean_ep = endpoint.trim_start_matches('/');
-        let url = format!("{INNERTUBE_BASE}/{clean_ep}?prettyPrint=false");
+        let url = format!("{api_base}/{clean_ep}?prettyPrint=false");
         let can_retry = crate::innertube::is_idempotent_innertube_endpoint(clean_ep);
         let mut retried = false;
         loop {
@@ -1501,17 +1556,42 @@ impl YtClient {
                         "YouTube web session rejected credentials"
                     );
                     self.expire_web_session_if_gen(auth_gen).await;
-                } else if self.auth_generation() == auth_gen && self.has_web_auth() {
+                    return Err(YtError::AuthFailed(format!(
+                        "YouTube refused the browser session (HTTP {status}). Connect it again."
+                    )));
+                }
+                if self.auth_generation() == auth_gen && self.has_web_auth() {
                     tracing::warn!(
                         status,
                         endpoint = clean_ep,
                         "YouTube web session returned HTTP 403; verifying session"
                     );
-                    let _ = Box::pin(self.verify_web_session()).await;
+                    match Box::pin(self.verify_web_session_at(api_base)).await {
+                        Ok(false) => {
+                            return Err(YtError::AuthFailed(
+                                "YouTube refused the browser session (HTTP 403). Connect it again."
+                                    .into(),
+                            ));
+                        }
+                        Ok(true) | Err(_) => {
+                            return Err(YtError::HttpStatus {
+                                status,
+                                url,
+                                body: text_body.chars().take(300).collect(),
+                            });
+                        }
+                    }
                 }
-                return Err(YtError::AuthFailed(format!(
-                    "YouTube refused the browser session (HTTP {status}). Connect it again."
-                )));
+                if !self.has_web_auth() {
+                    return Err(YtError::AuthFailed(
+                        "YouTube refused the browser session (HTTP 403). Connect it again.".into(),
+                    ));
+                }
+                return Err(YtError::HttpStatus {
+                    status,
+                    url,
+                    body: text_body.chars().take(300).collect(),
+                });
             }
             if status >= 400 {
                 if can_retry
@@ -1530,15 +1610,47 @@ impl YtClient {
             }
             let parsed: Value = serde_json::from_str(&text_body)?;
             if let Some(code) = json_auth_error_code(&parsed) {
-                tracing::warn!(
-                    code,
-                    endpoint = clean_ep,
-                    "YouTube web API returned JSON auth error"
-                );
-                self.expire_web_session_if_gen(auth_gen).await;
-                return Err(YtError::AuthFailed(format!(
-                    "YouTube refused the browser session (code {code}). Connect it again."
-                )));
+                if code == 401 || clean_ep == "account/account_menu" {
+                    tracing::warn!(
+                        code,
+                        endpoint = clean_ep,
+                        "YouTube web API returned JSON auth error"
+                    );
+                    self.expire_web_session_if_gen(auth_gen).await;
+                    return Err(YtError::AuthFailed(format!(
+                        "YouTube refused the browser session (code {code}). Connect it again."
+                    )));
+                }
+                let api_err = || {
+                    let msg = parsed
+                        .pointer("/error/message")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("YouTube denied permission for this request (code 403)");
+                    YtError::Api(msg.to_string())
+                };
+                if self.auth_generation() == auth_gen && self.has_web_auth() {
+                    tracing::warn!(
+                        code,
+                        endpoint = clean_ep,
+                        "YouTube web API returned JSON 403; verifying session"
+                    );
+                    match Box::pin(self.verify_web_session_at(api_base)).await {
+                        Ok(false) => {
+                            return Err(YtError::AuthFailed(format!(
+                                "YouTube refused the browser session (code {code}). Connect it again."
+                            )));
+                        }
+                        Ok(true) | Err(_) => return Err(api_err()),
+                    }
+                }
+                if !self.has_web_auth() {
+                    return Err(YtError::AuthFailed(format!(
+                        "YouTube refused the browser session (code {code}). Connect it again."
+                    )));
+                }
+                return Err(api_err());
             }
             if response_indicates_logged_out(&parsed) {
                 tracing::warn!(
@@ -6191,5 +6303,155 @@ youtube.com\tFALSE\t/\tTRUE\t1800000000\tSID\tsid_val
         assert!(client.take_session_expired_notice());
         assert!(!client.take_session_expired_notice());
         assert!(!client.expire_web_session_if_gen(gen_before).await);
+    }
+
+    #[tokio::test]
+    async fn web_auth_403_verifies_session_before_expiring() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let make_client = || {
+            let c = YtClient::new(Default::default()).unwrap();
+            c.load_auth_session(AuthSession {
+                web: Some(WebCookieSession {
+                    cookies: BTreeMap::from([
+                        ("SAPISID".into(), "s".into()),
+                        ("SID".into(), "d".into()),
+                    ]),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            });
+            c
+        };
+        let valid_account = r#"{"actions":[{"openPopupAction":{"popup":{"multiPageMenuRenderer":{"header":{"activeAccountHeaderRenderer":{"accountName":{"simpleText":"Alice"}}}}}}}]}"#;
+        let json_403 = r#"{"error":{"code":403,"message":"The caller does not have permission","status":"PERMISSION_DENIED"}}"#;
+        let json_401 = r#"{"error":{"code":401,"message":"Unauthenticated"}}"#;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let responses = vec![
+            (403u16, "Forbidden".to_string()),
+            (200u16, valid_account.to_string()),
+            (403u16, "Forbidden".to_string()),
+            (503u16, "Service Unavailable".to_string()),
+            (503u16, "Service Unavailable".to_string()),
+            (403u16, "Forbidden".to_string()),
+            (401u16, "Unauthorized".to_string()),
+            (200u16, json_403.to_string()),
+            (200u16, valid_account.to_string()),
+            (200u16, json_403.to_string()),
+            (401u16, "Unauthorized".to_string()),
+            (200u16, json_401.to_string()),
+        ];
+        let server = tokio::spawn(async move {
+            for (status, body) in responses {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                let resp = format!(
+                    "HTTP/1.1 {status} OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                sock.write_all(resp.as_bytes()).await.unwrap();
+            }
+        });
+
+        let api_base = format!("http://{addr}");
+        async fn call_ep(c: &YtClient, base: &str, ep: &str) -> Result<Value> {
+            c.call_web_authed_with_client_at(
+                base,
+                ep,
+                json!({}),
+                "WEB",
+                "1",
+                WEB_CLIENT_VERSION,
+                crate::config::BROWSER_UA,
+            )
+            .await
+        }
+
+        let c1 = make_client();
+        let err1 = call_ep(&c1, &api_base, "like/like").await.unwrap_err();
+        assert!(matches!(err1, YtError::HttpStatus { status: 403, .. }));
+        assert!(c1.has_web_auth());
+        assert!(!c1.take_session_expired_notice());
+
+        let c2 = make_client();
+        let err2 = call_ep(&c2, &api_base, "like/like").await.unwrap_err();
+        assert!(matches!(err2, YtError::HttpStatus { status: 403, .. }));
+        assert!(c2.has_web_auth());
+        assert!(!c2.take_session_expired_notice());
+
+        let c3 = make_client();
+        let err3 = call_ep(&c3, &api_base, "like/like").await.unwrap_err();
+        assert!(matches!(err3, YtError::AuthFailed(_)));
+        assert!(!c3.has_web_auth());
+        assert!(c3.take_session_expired_notice());
+
+        let c4 = make_client();
+        let err4 = call_ep(&c4, &api_base, "like/like").await.unwrap_err();
+        assert!(matches!(err4, YtError::Api(ref m) if m == "The caller does not have permission"));
+        assert!(c4.has_web_auth());
+        assert!(!c4.take_session_expired_notice());
+
+        let c5 = make_client();
+        let err5 = call_ep(&c5, &api_base, "like/like").await.unwrap_err();
+        assert!(matches!(err5, YtError::AuthFailed(_)));
+        assert!(!c5.has_web_auth());
+        assert!(c5.take_session_expired_notice());
+
+        let c6 = make_client();
+        let err6 = call_ep(&c6, &api_base, "like/like").await.unwrap_err();
+        assert!(matches!(err6, YtError::AuthFailed(_)));
+        assert!(!c6.has_web_auth());
+        assert!(c6.take_session_expired_notice());
+
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn switch_channel_rollback_restores_session_expired_notice() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = sock.read(&mut buf).await;
+            sock.write_all(
+                b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        });
+
+        let client = YtClient::new(Default::default()).unwrap();
+        let initial = AuthSession {
+            web: Some(WebCookieSession {
+                cookies: BTreeMap::from([
+                    ("SAPISID".into(), "s".into()),
+                    ("SID".into(), "d".into()),
+                ]),
+                channel_syncid: Some("orig_page".into()),
+                session_index: 0,
+                ..Default::default()
+            }),
+            active_page_id: Some("orig_page".into()),
+            ..Default::default()
+        };
+        client.load_auth_session(initial.clone());
+        assert!(!client.take_session_expired_notice());
+
+        let err = client
+            .switch_channel_at(Some("stale_page".into()), 0, &format!("http://{addr}"))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, YtError::AuthFailed(_)));
+        assert_eq!(client.auth_session(), initial);
+        assert!(!client.take_session_expired_notice());
+        server.await.unwrap();
     }
 }

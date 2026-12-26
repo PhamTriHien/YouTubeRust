@@ -700,34 +700,99 @@ impl YtClient {
             Err(first_err) => {
                 if is_format_specific_probe_error(&first_err) && info.audio.len() > 1 {
                     let first_mime = info.audio[0].mime.clone();
-                    let mut candidates: Vec<usize> = Vec::with_capacity(2);
-                    if let Some(diff_mime_idx) = info
+                    let first_codec = audio_codec_family(&info.audio[0].codecs);
+                    let mut candidates: Vec<usize> = Vec::with_capacity(3);
+                    let push_candidate = |list: &mut Vec<usize>, idx: usize| {
+                        if list.len() < 3
+                            && idx > 0
+                            && idx < info.audio.len()
+                            && !list.contains(&idx)
+                            && info.audio[idx].url != first_url
+                            && !list.iter().any(|&c| info.audio[c].url == info.audio[idx].url)
+                        {
+                            list.push(idx);
+                        }
+                    };
+
+                    if let Some(diff_idx) = info
                         .audio
                         .iter()
                         .enumerate()
                         .skip(1)
                         .find(|(_, f)| f.mime != first_mime && f.url != first_url)
+                        .or_else(|| {
+                            info.audio.iter().enumerate().skip(1).find(|(_, f)| {
+                                let fam = audio_codec_family(&f.codecs);
+                                (!fam.is_empty() || !first_codec.is_empty())
+                                    && fam != first_codec
+                                    && f.url != first_url
+                            })
+                        })
                         .map(|(i, _)| i)
                     {
-                        candidates.push(diff_mime_idx);
+                        push_candidate(&mut candidates, diff_idx);
                     }
-                    let last_idx = info.audio.len() - 1;
-                    if !candidates.contains(&last_idx) && info.audio[last_idx].url != first_url {
-                        candidates.push(last_idx);
+
+                    if let Some(mid_idx) = info
+                        .audio
+                        .iter()
+                        .enumerate()
+                        .skip(1)
+                        .filter(|(i, f)| {
+                            !candidates.contains(i)
+                                && f.url != first_url
+                                && !candidates.iter().any(|&c| info.audio[c].url == f.url)
+                                && f.bitrate > 0
+                                && f.bitrate <= 160_000
+                        })
+                        .min_by_key(|(_, f)| {
+                            let fam = audio_codec_family(&f.codecs);
+                            let standard_rank = u8::from(!matches!(fam.as_str(), "aac" | "opus" | ""));
+                            (standard_rank, f.bitrate.abs_diff(128_000))
+                        })
+                        .map(|(i, _)| i)
+                    {
+                        push_candidate(&mut candidates, mid_idx);
                     }
+
+                    push_candidate(&mut candidates, info.audio.len() - 1);
+
+                    let mut failed_urls: Vec<String> = vec![first_url];
+                    let mut failed_families: Vec<(String, String, u64)> =
+                        vec![(first_mime, first_codec, info.audio[0].bitrate)];
                     for idx in candidates {
                         let url = info.audio[idx].url.clone();
                         if self.probe_stream_url(&url, ua).await.is_ok() {
                             let ok_mime = info.audio[idx].mime.clone();
+                            let ok_codec = audio_codec_family(&info.audio[idx].codecs);
                             let ok_bitrate = info.audio[idx].bitrate;
-                            if ok_mime != first_mime {
-                                info.audio
-                                    .retain(|f| f.mime == ok_mime && f.bitrate <= ok_bitrate);
-                            } else {
-                                info.audio.drain(..idx);
-                            }
+                            info.audio.retain(|f| {
+                                if failed_urls.iter().any(|u| u == &f.url) {
+                                    return false;
+                                }
+                                let f_codec = audio_codec_family(&f.codecs);
+                                for (fm, fc, f_br) in &failed_families {
+                                    if f.mime == *fm && f_codec == *fc {
+                                        if *fm != ok_mime || *fc != ok_codec {
+                                            return false;
+                                        }
+                                        if (ok_bitrate > 0 && f.bitrate > ok_bitrate)
+                                            || (ok_bitrate == 0 && *f_br > 0 && f.bitrate >= *f_br)
+                                        {
+                                            return false;
+                                        }
+                                    }
+                                }
+                                true
+                            });
                             return Ok(());
                         }
+                        failed_urls.push(url);
+                        failed_families.push((
+                            info.audio[idx].mime.clone(),
+                            audio_codec_family(&info.audio[idx].codecs),
+                            info.audio[idx].bitrate,
+                        ));
                     }
                 }
                 Err(first_err)
@@ -744,17 +809,45 @@ impl YtClient {
                     let mut recovered = false;
                     if is_format_specific_probe_error(&first_err) && info.video.len() > 1 {
                         let first_height = info.video[0].height;
-                        let mut candidates: Vec<usize> = Vec::with_capacity(3);
-                        let push_candidate =
-                            |list: &mut Vec<usize>, idx: usize| {
-                                if idx > 0
-                                    && idx < info.video.len()
-                                    && !list.contains(&idx)
-                                    && info.video[idx].url != first_url
-                                {
-                                    list.push(idx);
+                        let first_codec = video_codec_family(&info.video[0].codecs);
+                        let first_mime = info.video[0].mime.clone();
+                        let mut candidates: Vec<usize> = Vec::with_capacity(5);
+                        let push_candidate = |list: &mut Vec<usize>, idx: usize| {
+                            if idx > 0
+                                && idx < info.video.len()
+                                && !list.contains(&idx)
+                                && info.video[idx].url != first_url
+                                && !list.iter().any(|&c| info.video[c].url == info.video[idx].url)
+                            {
+                                list.push(idx);
+                            }
+                        };
+
+                        if first_height > 0 {
+                            let mut seen_same_height_codecs: Vec<(String, String)> =
+                                vec![(first_codec.clone(), first_mime.clone())];
+                            for (idx, f) in info.video.iter().enumerate().skip(1) {
+                                if seen_same_height_codecs.len() >= 3 {
+                                    break;
                                 }
-                            };
+                                if f.height != first_height || f.url == first_url {
+                                    continue;
+                                }
+                                let fam = video_codec_family(&f.codecs);
+                                let key = (fam, f.mime.clone());
+                                let is_distinct = if !key.0.is_empty() || !first_codec.is_empty() {
+                                    !seen_same_height_codecs.iter().any(|(c, _)| c == &key.0)
+                                } else {
+                                    !seen_same_height_codecs.iter().any(|(_, m)| m == &key.1)
+                                };
+                                if is_distinct {
+                                    seen_same_height_codecs.push(key);
+                                    push_candidate(&mut candidates, idx);
+                                }
+                            }
+                        }
+
+                        let mut has_lower_height = false;
                         if first_height > 1080
                             && let Some(idx) = info
                                 .video
@@ -765,6 +858,24 @@ impl YtClient {
                                 .map(|(i, _)| i)
                         {
                             push_candidate(&mut candidates, idx);
+                            has_lower_height = true;
+                            let h1080 = info.video[idx].height;
+                            let c1080 = video_codec_family(&info.video[idx].codecs);
+                            if !first_codec.is_empty()
+                                && c1080 == first_codec
+                                && let Some(alt_idx) = info
+                                    .video
+                                    .iter()
+                                    .enumerate()
+                                    .skip(1)
+                                    .find(|(_, f)| {
+                                        f.height == h1080
+                                            && video_codec_family(&f.codecs) != first_codec
+                                    })
+                                    .map(|(i, _)| i)
+                            {
+                                push_candidate(&mut candidates, alt_idx);
+                            }
                         }
                         if first_height > 720
                             && let Some(idx) = info
@@ -776,8 +887,9 @@ impl YtClient {
                                 .map(|(i, _)| i)
                         {
                             push_candidate(&mut candidates, idx);
+                            has_lower_height = true;
                         }
-                        if candidates.is_empty()
+                        if !has_lower_height
                             && first_height > 0
                             && let Some(idx) = info
                                 .video
@@ -790,19 +902,53 @@ impl YtClient {
                             push_candidate(&mut candidates, idx);
                         }
                         push_candidate(&mut candidates, info.video.len() - 1);
-                        candidates.sort_unstable();
 
+                        let mut failed_probes: Vec<(String, u32, String, String)> = vec![(
+                            first_url,
+                            first_height,
+                            first_codec,
+                            first_mime,
+                        )];
                         for idx in candidates {
                             let url = info.video[idx].url.clone();
                             if self.probe_stream_url(&url, ua).await.is_ok() {
                                 let ok_height = info.video[idx].height;
-                                info.video.drain(..idx);
-                                if ok_height > 0 {
-                                    info.video.retain(|f| f.height <= ok_height);
-                                }
+                                let ok_codec = video_codec_family(&info.video[idx].codecs);
+                                let ok_mime = info.video[idx].mime.clone();
+                                info.video.retain(|f| {
+                                    if failed_probes.iter().any(|(u, _, _, _)| u == &f.url) {
+                                        return false;
+                                    }
+                                    if ok_height > 0 && f.height > ok_height {
+                                        return false;
+                                    }
+                                    let f_codec = video_codec_family(&f.codecs);
+                                    for (_, fh, fc, fm) in &failed_probes {
+                                        if *fh == ok_height {
+                                            if !fc.is_empty() && *fc != ok_codec {
+                                                if f_codec == *fc {
+                                                    return false;
+                                                }
+                                            } else if fc.is_empty()
+                                                && !fm.is_empty()
+                                                && *fm != ok_mime
+                                                && f.mime == *fm
+                                            {
+                                                return false;
+                                            }
+                                        }
+                                    }
+                                    true
+                                });
                                 recovered = true;
                                 break;
                             }
+                            failed_probes.push((
+                                url,
+                                info.video[idx].height,
+                                video_codec_family(&info.video[idx].codecs),
+                                info.video[idx].mime.clone(),
+                            ));
                         }
                     }
                     if recovered { None } else { Some(first_err) }
@@ -1537,6 +1683,52 @@ fn is_format_specific_probe_error(err: &YtError) -> bool {
     )
 }
 
+fn video_codec_family(codecs: &str) -> String {
+    let c = codecs.trim().to_ascii_lowercase();
+    if c.contains("av01") {
+        "av1".to_string()
+    } else if c.contains("vp9") || c.contains("vp09") {
+        "vp9".to_string()
+    } else if c.contains("hvc1")
+        || c.contains("hev1")
+        || c.contains("dvh1")
+        || c.contains("dvhe")
+    {
+        "hevc".to_string()
+    } else if c.contains("avc1") || c.contains("avc3") {
+        "h264".to_string()
+    } else {
+        c.split(',')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .split('.')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_string()
+    }
+}
+
+fn audio_codec_family(codecs: &str) -> String {
+    let c = codecs.trim().to_ascii_lowercase();
+    if c.contains("opus") {
+        "opus".to_string()
+    } else if c.contains("mp4a") {
+        "aac".to_string()
+    } else {
+        c.split(',')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .split('.')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_string()
+    }
+}
+
 const LIVE_STREAM_OFFLINE_PREFIX: &str = "LIVE_STREAM_OFFLINE:";
 
 fn is_live_stream_offline_error(err: &YtError) -> bool {
@@ -1596,11 +1788,14 @@ fn classify_stream_reason(raw: &str) -> Option<(u8, String)> {
             "This live stream or premiere has not started yet".to_string(),
         ));
     }
-    if trimmed.len() >= LIVE_STREAM_OFFLINE_PREFIX.len()
-        && trimmed[..LIVE_STREAM_OFFLINE_PREFIX.len()]
-            .eq_ignore_ascii_case(LIVE_STREAM_OFFLINE_PREFIX)
+    if trimmed
+        .get(..LIVE_STREAM_OFFLINE_PREFIX.len())
+        .is_some_and(|p| p.eq_ignore_ascii_case(LIVE_STREAM_OFFLINE_PREFIX))
     {
-        let clean = trimmed[LIVE_STREAM_OFFLINE_PREFIX.len()..].trim();
+        let clean = trimmed
+            .get(LIVE_STREAM_OFFLINE_PREFIX.len()..)
+            .unwrap_or("")
+            .trim();
         return if clean.is_empty() {
             Some((
                 2,
@@ -2122,13 +2317,38 @@ fn canonical_lang_code(raw: &str) -> String {
         return String::new();
     }
     const ALIASES: &[(&str, &[&str])] = &[
-        ("en", &["en", "eng", "english"]),
+        (
+            "en",
+            &[
+                "en",
+                "eng",
+                "english",
+                "tiếng anh",
+                "tieng anh",
+                "bahasa inggris",
+                "bahasa inggeris",
+            ],
+        ),
         ("vi", &["vi", "vie", "vietnamese", "tiếng việt", "tieng viet"]),
-        ("ja", &["ja", "jpn", "japanese", "日本語"]),
-        ("de", &["de", "deu", "ger", "german", "deutsch"]),
-        ("fr", &["fr", "fra", "fre", "french", "français", "francais"]),
-        ("es", &["es", "spa", "spanish", "español", "espanol"]),
-        ("ko", &["ko", "kor", "korean", "한국어"]),
+        ("ja", &["ja", "jpn", "japanese", "日本語", "tiếng nhật", "tieng nhat"]),
+        ("de", &["de", "deu", "ger", "german", "deutsch", "tiếng đức", "tieng duc"]),
+        (
+            "fr",
+            &["fr", "fra", "fre", "french", "français", "francais", "tiếng pháp", "tieng phap"],
+        ),
+        (
+            "es",
+            &[
+                "es",
+                "spa",
+                "spanish",
+                "español",
+                "espanol",
+                "tiếng tây ban nha",
+                "tieng tay ban nha",
+            ],
+        ),
+        ("ko", &["ko", "kor", "korean", "한국어", "tiếng hàn", "tieng han"]),
         (
             "zh",
             &[
@@ -2141,7 +2361,25 @@ fn canonical_lang_code(raw: &str) -> String {
                 "國語",
                 "简体中文",
                 "繁體中文",
+                "tiếng trung",
+                "tieng trung",
             ],
+        ),
+        ("ru", &["ru", "rus", "russian", "русский", "tiếng nga", "tieng nga"]),
+        (
+            "id",
+            &[
+                "id",
+                "ind",
+                "indonesian",
+                "bahasa indonesia",
+                "tiếng indonesia",
+                "tieng indonesia",
+            ],
+        ),
+        (
+            "ms",
+            &["ms", "msa", "may", "malay", "bahasa melayu", "tiếng mã lai", "tieng ma lai"],
         ),
     ];
     for &(code, names) in ALIASES {
@@ -2153,6 +2391,17 @@ fn canonical_lang_code(raw: &str) -> String {
         }) {
             return code.to_string();
         }
+    }
+    if norm.starts_with("tiếng ")
+        || norm.starts_with("tieng ")
+        || norm.starts_with("bahasa ")
+    {
+        return norm
+            .split('(')
+            .next()
+            .unwrap_or(&norm)
+            .trim()
+            .to_string();
     }
     norm.split(['-', '_', ' ', '('])
         .next()
@@ -2255,32 +2504,48 @@ pub fn pick_formats<'a>(
 
     let audio = {
         let mut cands: Vec<&StreamFormat> = info.audio.iter().collect();
-        if let Some(lang) = prefs.audio_lang.as_deref() {
-            let l: Vec<&StreamFormat> = cands
+        let filter_by_lang = |list: &[&'a StreamFormat], pref: &str| -> Vec<&'a StreamFormat> {
+            let trimmed = pref.trim();
+            if trimmed.is_empty() {
+                return Vec::new();
+            }
+            let exact: Vec<&'a StreamFormat> = list
                 .iter()
                 .copied()
                 .filter(|a| {
                     a.audio_language
                         .as_deref()
-                        .is_some_and(|al| audio_lang_matches(al, lang))
+                        .is_some_and(|al| al.trim().eq_ignore_ascii_case(trimmed))
                 })
                 .collect();
-            if !l.is_empty() {
-                cands = l;
+            if !exact.is_empty() {
+                return exact;
             }
-        } else if !prefs.original_audio
-            && !prefs.ui_language.is_empty()
-            && cands.iter().any(|a| {
-                a.audio_language
-                    .as_deref()
-                    .is_some_and(|l| audio_lang_matches(l, &prefs.ui_language))
-            })
-        {
-            cands.retain(|a| {
-                a.audio_language
-                    .as_deref()
-                    .is_some_and(|l| audio_lang_matches(l, &prefs.ui_language))
-            });
+            list.iter()
+                .copied()
+                .filter(|a| {
+                    a.audio_language
+                        .as_deref()
+                        .is_some_and(|al| audio_lang_matches(al, trimmed))
+                })
+                .collect()
+        };
+        if let Some(lang) = prefs.audio_lang.as_deref() {
+            let matched = filter_by_lang(&cands, lang);
+            if !matched.is_empty() {
+                cands = matched;
+            }
+        } else if !prefs.original_audio && !prefs.ui_language.is_empty() {
+            let matched = filter_by_lang(&cands, &prefs.ui_language);
+            if !matched.is_empty() {
+                cands = matched;
+            } else {
+                let d: Vec<&StreamFormat> =
+                    cands.iter().copied().filter(|a| a.audio_default).collect();
+                if !d.is_empty() {
+                    cands = d;
+                }
+            }
         } else {
             let d: Vec<&StreamFormat> = cands.iter().copied().filter(|a| a.audio_default).collect();
             if !d.is_empty() {
@@ -3301,6 +3566,265 @@ v60.m3u8
         assert_eq!(heights, vec![720, 360]);
         assert_eq!(info.audio.len(), 1);
         assert_eq!(info.audio[0].mime, "audio/mp4");
+        server.await.unwrap();
+    }
+
+    #[test]
+    fn classify_stream_reason_handles_multibyte_utf8_without_panicking() {
+        let vi = "Nội dung này không có sẵn";
+        let ja = "この動画は再生できません";
+        let premiere = "LIVE_STREAM_OFFLINE:Premieres in 2 hours";
+
+        assert_eq!(classify_stream_reason(vi), Some((3, vi.to_string())));
+        assert_eq!(classify_stream_reason(ja), Some((3, ja.to_string())));
+        assert_eq!(
+            classify_stream_reason(premiere),
+            Some((3, "Premieres in 2 hours".to_string()))
+        );
+
+        assert_eq!(
+            select_user_stream_error(&[YtError::Playability {
+                client: "WEB",
+                reason: vi.into(),
+            }]),
+            vi
+        );
+        assert_eq!(
+            select_user_stream_error(&[YtError::Playability {
+                client: "WEB",
+                reason: ja.into(),
+            }]),
+            ja
+        );
+        assert_eq!(
+            select_user_stream_error(&[YtError::Playability {
+                client: "WEB",
+                reason: premiere.into(),
+            }]),
+            "Premieres in 2 hours"
+        );
+    }
+
+    #[test]
+    fn vietnamese_and_malay_multiword_languages_do_not_collide() {
+        assert!(!audio_lang_matches("Tiếng Nhật", "Tiếng Anh"));
+        assert!(!audio_lang_matches("Tiếng Thái", "Tiếng Ả Rập"));
+        assert!(!audio_lang_matches("Bahasa Indonesia", "Bahasa Melayu"));
+        assert!(!audio_lang_matches("Bahasa Jawa", "Bahasa Sunda"));
+        assert!(audio_lang_matches("Tiếng Nhật", "ja"));
+        assert!(audio_lang_matches("Tiếng Anh (gốc)", "en"));
+        assert!(audio_lang_matches("Tiếng Tây Ban Nha", "es"));
+        assert!(audio_lang_matches("Tiếng Nga", "ru"));
+        assert!(audio_lang_matches("Bahasa Indonesia", "id"));
+        assert!(audio_lang_matches("Bahasa Melayu", "ms"));
+
+        let mk_audio = |lang: &str, bitrate: u64, default: bool| StreamFormat {
+            itag: bitrate as u32,
+            url: format!("https://example.com/{lang}"),
+            mime: "audio/webm".into(),
+            codecs: "opus".into(),
+            bitrate,
+            audio_language: Some(lang.into()),
+            audio_default: default,
+            is_audio: true,
+            ..Default::default()
+        };
+        let info = StreamInfo {
+            audio: vec![
+                mk_audio("Tiếng Anh (gốc)", 160_000, true),
+                mk_audio("Tiếng Nhật", 128_000, false),
+                mk_audio("Tiếng Trung (Giản thể)", 160_000, false),
+                mk_audio("Tiếng Trung (Phồn thể)", 128_000, false),
+            ],
+            ..Default::default()
+        };
+
+        let (_, picked_ja) = pick_formats(
+            &info,
+            &FormatPreferences {
+                audio_lang: Some("Tiếng Nhật".into()),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            picked_ja.and_then(|a| a.audio_language.as_deref()),
+            Some("Tiếng Nhật")
+        );
+
+        let (_, picked_exact) = pick_formats(
+            &info,
+            &FormatPreferences {
+                audio_lang: Some("tiếng trung (phồn thể)".into()),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            picked_exact.and_then(|a| a.audio_language.as_deref()),
+            Some("Tiếng Trung (Phồn thể)")
+        );
+    }
+
+    #[tokio::test]
+    async fn probe_stream_info_tries_same_height_codec_before_dropping_resolution() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            for _ in 0..3 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 1024];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let resp = if req.contains("GET /v1080_av1 ") {
+                    "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                } else {
+                    "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-0/10\r\nContent-Length: 1\r\nConnection: close\r\n\r\na"
+                };
+                sock.write_all(resp.as_bytes()).await.unwrap();
+            }
+        });
+
+        let client = YtClient::new(Default::default()).unwrap();
+        let mut info = StreamInfo {
+            video: vec![
+                StreamFormat {
+                    height: 1080,
+                    mime: "video/mp4".into(),
+                    codecs: "av01.0.08M.08".into(),
+                    url: format!("http://{addr}/v1080_av1"),
+                    ..Default::default()
+                },
+                StreamFormat {
+                    height: 1080,
+                    mime: "video/mp4".into(),
+                    codecs: "avc1.640028".into(),
+                    url: format!("http://{addr}/v1080_h264"),
+                    ..Default::default()
+                },
+                StreamFormat {
+                    height: 720,
+                    mime: "video/mp4".into(),
+                    codecs: "av01.0.05M.08".into(),
+                    url: format!("http://{addr}/v720_av1"),
+                    ..Default::default()
+                },
+                StreamFormat {
+                    height: 720,
+                    mime: "video/mp4".into(),
+                    codecs: "avc1.4d401f".into(),
+                    url: format!("http://{addr}/v720_h264"),
+                    ..Default::default()
+                },
+            ],
+            audio: vec![StreamFormat {
+                mime: "audio/mp4".into(),
+                codecs: "mp4a.40.2".into(),
+                bitrate: 128_000,
+                is_audio: true,
+                url: format!("http://{addr}/a128"),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+
+        client.probe_stream_info(&mut info, ANDROID_UA).await.unwrap();
+        let urls: Vec<&str> = info.video.iter().map(|v| v.url.as_str()).collect();
+        assert_eq!(
+            urls,
+            vec![
+                format!("http://{addr}/v1080_h264"),
+                format!("http://{addr}/v720_h264"),
+            ]
+        );
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn probe_audio_formats_preserves_intermediate_bitrates_and_languages() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            for _ in 0..3 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 1024];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let resp = if req.contains("GET /a256_ec3 ") || req.contains("GET /a160_opus ") {
+                    "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                } else {
+                    "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-0/10\r\nContent-Length: 1\r\nConnection: close\r\n\r\na"
+                };
+                sock.write_all(resp.as_bytes()).await.unwrap();
+            }
+        });
+
+        let client = YtClient::new(Default::default()).unwrap();
+        let mut info = StreamInfo {
+            audio: vec![
+                StreamFormat {
+                    mime: "audio/mp4".into(),
+                    codecs: "ec-3".into(),
+                    bitrate: 256_000,
+                    audio_language: Some("English".into()),
+                    is_audio: true,
+                    url: format!("http://{addr}/a256_ec3"),
+                    ..Default::default()
+                },
+                StreamFormat {
+                    mime: "audio/webm".into(),
+                    codecs: "opus".into(),
+                    bitrate: 160_000,
+                    audio_language: Some("English".into()),
+                    is_audio: true,
+                    url: format!("http://{addr}/a160_opus"),
+                    ..Default::default()
+                },
+                StreamFormat {
+                    mime: "audio/mp4".into(),
+                    codecs: "mp4a.40.2".into(),
+                    bitrate: 128_000,
+                    audio_language: Some("English".into()),
+                    is_audio: true,
+                    url: format!("http://{addr}/a128_en"),
+                    ..Default::default()
+                },
+                StreamFormat {
+                    mime: "audio/mp4".into(),
+                    codecs: "mp4a.40.2".into(),
+                    bitrate: 128_000,
+                    audio_language: Some("Tiếng Việt".into()),
+                    is_audio: true,
+                    url: format!("http://{addr}/a128_vi"),
+                    ..Default::default()
+                },
+                StreamFormat {
+                    mime: "audio/mp4".into(),
+                    codecs: "mp4a.40.5".into(),
+                    bitrate: 48_000,
+                    audio_language: Some("English".into()),
+                    is_audio: true,
+                    url: format!("http://{addr}/a48_en"),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+
+        client.probe_audio_formats(&mut info, ANDROID_UA).await.unwrap();
+        let remaining: Vec<(&str, u64)> = info
+            .audio
+            .iter()
+            .map(|a| (a.audio_language.as_deref().unwrap_or(""), a.bitrate))
+            .collect();
+        assert_eq!(
+            remaining,
+            vec![("English", 128_000), ("Tiếng Việt", 128_000), ("English", 48_000)]
+        );
         server.await.unwrap();
     }
 }

@@ -80,7 +80,7 @@ struct Registry {
     next_id: u64,
     touch_seq: AtomicU64,
     long_lived: HashMap<u64, StreamEntry>,
-    long_lived_seq: HashMap<u64, u64>,
+    long_lived_seq: HashMap<u64, AtomicU64>,
     hls_by_url: HashMap<Arc<str>, u64>,
     hls_manifest_cache: HashMap<u64, (String, String, Instant)>,
     local_file_by_key: HashMap<(PathBuf, String), u64>,
@@ -133,7 +133,7 @@ impl Registry {
         let mut oldest: Vec<(u64, u64)> = self
             .long_lived_seq
             .iter()
-            .map(|(&id, &seq)| (id, seq))
+            .map(|(&id, seq)| (id, seq.load(Ordering::Relaxed)))
             .collect();
         oldest.sort_unstable_by_key(|&(_, seq)| seq);
         let remove_count = oldest.len() / 2;
@@ -207,7 +207,11 @@ impl Registry {
                     {
                         *existing_ua = ua;
                     }
-                    self.long_lived_seq.insert(existing_id, seq);
+                    if let Some(last_used) = self.long_lived_seq.get(&existing_id) {
+                        last_used.store(seq, Ordering::Relaxed);
+                    } else {
+                        self.long_lived_seq.insert(existing_id, AtomicU64::new(seq));
+                    }
                     return existing_id;
                 }
                 self.evict_long_lived_remote_if_needed();
@@ -220,7 +224,7 @@ impl Registry {
                         ua,
                     },
                 );
-                self.long_lived_seq.insert(id, seq);
+                self.long_lived_seq.insert(id, AtomicU64::new(seq));
                 self.hls_by_url.insert(url, id);
                 id
             }
@@ -257,7 +261,7 @@ impl Registry {
                 self.next_id += 1;
                 let id = self.next_id;
                 self.long_lived.insert(id, other);
-                self.long_lived_seq.insert(id, seq);
+                self.long_lived_seq.insert(id, AtomicU64::new(seq));
                 id
             }
         }
@@ -265,6 +269,9 @@ impl Registry {
 
     fn get(&self, id: u64) -> Option<StreamEntry> {
         if let Some(entry) = self.long_lived.get(&id) {
+            if let Some(last_used) = self.long_lived_seq.get(&id) {
+                last_used.store(self.next_touch(), Ordering::Relaxed);
+            }
             return Some(entry.clone());
         }
         self.pass.get(&id).map(|entry| {
@@ -737,6 +744,27 @@ impl StreamProxy {
                 .unwrap_or(0)
         };
 
+        let requested_audio = audio_name.map(str::trim).filter(|s| !s.is_empty());
+        let matching_audio_groups: Option<HashSet<String>> = requested_audio.map(|want| {
+            medias
+                .iter()
+                .copied()
+                .filter(|m| {
+                    hls_attr(m, "TYPE").as_deref() == Some("AUDIO")
+                        && audio_media_matches_name(m, want)
+                })
+                .filter_map(|m| hls_attr(m, "GROUP-ID"))
+                .collect()
+        });
+        let matches_requested_audio = |l: &str| -> bool {
+            match &matching_audio_groups {
+                Some(groups) => hls_attr(l, "AUDIO")
+                    .as_ref()
+                    .is_some_and(|g| groups.contains(g)),
+                None => true,
+            }
+        };
+
         let fits: Vec<(&str, &str)> = variants
             .iter()
             .copied()
@@ -746,29 +774,81 @@ impl StreamProxy {
             variants
                 .iter()
                 .copied()
-                .min_by_key(|(l, _)| (!is_playable(l), class(l), bw(l)))
+                .min_by_key(|(l, _)| (
+                    !is_playable(l),
+                    !matches_requested_audio(l),
+                    class(l),
+                    bw(l),
+                ))
                 .into_iter()
                 .collect()
         } else {
-            let any_playable = fits.iter().any(|(l, _)| is_playable(l));
-            let mut best_by_height: BTreeMap<u32, (&str, &str)> = BTreeMap::new();
-            for &(l, u) in &fits {
-                if any_playable && !is_playable(l) {
-                    continue;
+            let playable: Vec<(&str, &str)> = if fits.iter().any(|(l, _)| is_playable(l)) {
+                fits.iter().copied().filter(|(l, _)| is_playable(l)).collect()
+            } else {
+                fits.clone()
+            };
+            let codec_filtered: Vec<(&str, &str)> = if pref == "h264" {
+                let h264_only: Vec<(&str, &str)> = playable
+                    .iter()
+                    .copied()
+                    .filter(|(l, _)| codec_kind(l) == "h264")
+                    .collect();
+                if h264_only.is_empty() {
+                    playable
+                } else {
+                    h264_only
                 }
+            } else {
+                playable
+            };
+            let candidates: Vec<(&str, &str)> = if matching_audio_groups.is_some() {
+                let audio_matched: Vec<(&str, &str)> = codec_filtered
+                    .iter()
+                    .copied()
+                    .filter(|(l, _)| matches_requested_audio(l))
+                    .collect();
+                if audio_matched.is_empty() {
+                    codec_filtered
+                } else {
+                    audio_matched
+                }
+            } else {
+                codec_filtered
+            };
+
+            let explicit_codec = !pref.is_empty();
+            let base_rank = |l: &str| {
+                let (primary, secondary) = if explicit_codec {
+                    (codec_rank(l), fps(l))
+                } else {
+                    (fps(l), codec_rank(l))
+                };
+                (is_playable(l), is_sdr(l), primary, secondary, bw(l))
+            };
+            let top_height = candidates.iter().map(|(l, _)| class(l)).max().unwrap_or(0);
+            let top_codec = candidates
+                .iter()
+                .copied()
+                .filter(|(l, _)| class(l) == top_height)
+                .max_by_key(|(l, _)| base_rank(l))
+                .map(|(l, _)| codec_kind(l));
+            let rung_rank = |l: &str| {
+                let same_family = top_codec.is_some_and(|tc| codec_kind(l) == tc);
+                let (primary, secondary) = if explicit_codec {
+                    (codec_rank(l), fps(l))
+                } else {
+                    (fps(l), codec_rank(l))
+                };
+                (is_playable(l), is_sdr(l), same_family, primary, secondary, bw(l))
+            };
+
+            let mut best_by_height: BTreeMap<u32, (&str, &str)> = BTreeMap::new();
+            for &(l, u) in &candidates {
                 let h = class(l);
-                let rank = (is_playable(l), is_sdr(l), fps(l), codec_rank(l), bw(l));
                 let replace = match best_by_height.get(&h) {
                     None => true,
-                    Some(&(cur_l, _)) => {
-                        rank > (
-                            is_playable(cur_l),
-                            is_sdr(cur_l),
-                            fps(cur_l),
-                            codec_rank(cur_l),
-                            bw(cur_l),
-                        )
-                    }
+                    Some(&(cur_l, _)) => rung_rank(l) > rung_rank(cur_l),
                 };
                 if replace {
                     best_by_height.insert(h, (l, u));
@@ -978,6 +1058,17 @@ impl StreamProxy {
         }
         out
     }
+}
+
+fn audio_media_matches_name(m: &str, want: &str) -> bool {
+    let name = yt_core::hls_media_name(m)
+        .or_else(|| hls_attr(m, "NAME"))
+        .unwrap_or_default();
+    name == want
+        || hls_attr(m, "LANGUAGE")
+            .as_deref()
+            .is_some_and(|lang| yt_core::streams::audio_lang_matches(lang, want))
+        || yt_core::streams::audio_lang_matches(&name, want)
 }
 
 fn pick_audio_media_line<'a>(medias: &[&'a str], audio_name: Option<&str>) -> Option<&'a str> {
@@ -1893,18 +1984,21 @@ fn caption_cookie_for_url(proxy: &StreamProxy, url: &str) -> Option<String> {
     }
 }
 
-fn normalize_caption_to_vtt(raw_bytes: &[u8]) -> Vec<u8> {
+fn caption_cues_to_vtt(raw_bytes: &[u8]) -> Option<Vec<u8>> {
     let raw = String::from_utf8_lossy(raw_bytes);
+    if raw.trim().is_empty() {
+        return None;
+    }
     let cues = yt_core::transcript::parse_transcript(&raw);
     if cues.is_empty() {
-        return raw_bytes.to_vec();
+        return None;
     }
     let transcript = yt_core::types::Transcript {
         lang: String::new(),
         name: String::new(),
         cues,
     };
-    transcript.to_vtt().into_bytes()
+    Some(transcript.to_vtt().into_bytes())
 }
 
 async fn serve_caption<W: AsyncWriteExt + Unpin>(
@@ -1915,7 +2009,10 @@ async fn serve_caption<W: AsyncWriteExt + Unpin>(
     keep_alive: bool,
 ) -> std::io::Result<bool> {
     let cookie = caption_cookie_for_url(proxy, url);
-    let (_, body_bytes) = match fetch_bytes_with_retries_and_cookie(
+    let mut primary_body: Option<Bytes> = None;
+    let mut primary_err: Option<Option<StatusCode>> = None;
+
+    match fetch_bytes_with_retries_and_cookie(
         proxy,
         url,
         stream_user_agent(url),
@@ -1923,23 +2020,83 @@ async fn serve_caption<W: AsyncWriteExt + Unpin>(
     )
     .await
     {
-        Ok(res) => res,
-        Err(status) => return send_upstream_error(writer, status, false).await,
-    };
+        Ok((_, body_bytes)) => {
+            if let Some(vtt) = caption_cues_to_vtt(&body_bytes) {
+                return send_bytes(
+                    writer,
+                    200,
+                    "OK",
+                    "text/vtt; charset=utf-8",
+                    None,
+                    &vtt,
+                    head_only,
+                    keep_alive,
+                )
+                .await;
+            }
+            primary_body = Some(body_bytes);
+        }
+        Err(status) => {
+            primary_err = Some(status);
+        }
+    }
 
-    let normalized = normalize_caption_to_vtt(&body_bytes);
+    let primary_fmt = Url::parse(url).ok().and_then(|u| {
+        u.query_pairs()
+            .find(|(k, _)| k == "fmt")
+            .map(|(_, v)| v.into_owned())
+    });
 
-    send_bytes(
-        writer,
-        200,
-        "OK",
-        "text/vtt; charset=utf-8",
-        None,
-        &normalized,
-        head_only,
-        keep_alive,
-    )
-    .await
+    for fmt in ["json3", "srv3"] {
+        if primary_fmt
+            .as_deref()
+            .is_some_and(|f| f.eq_ignore_ascii_case(fmt))
+        {
+            continue;
+        }
+        let fallback_url = yt_core::transcript::build_timedtext_url(url, fmt, None);
+        if fallback_url == url {
+            continue;
+        }
+        let fb_cookie = caption_cookie_for_url(proxy, &fallback_url);
+        if let Ok((_, fb_bytes)) = fetch_bytes_with_retries_and_cookie(
+            proxy,
+            &fallback_url,
+            stream_user_agent(&fallback_url),
+            fb_cookie.as_deref(),
+        )
+        .await
+            && let Some(vtt) = caption_cues_to_vtt(&fb_bytes)
+        {
+            return send_bytes(
+                writer,
+                200,
+                "OK",
+                "text/vtt; charset=utf-8",
+                None,
+                &vtt,
+                head_only,
+                keep_alive,
+            )
+            .await;
+        }
+    }
+
+    if let Some(body_bytes) = primary_body {
+        return send_bytes(
+            writer,
+            200,
+            "OK",
+            "text/vtt; charset=utf-8",
+            None,
+            &body_bytes,
+            head_only,
+            keep_alive,
+        )
+        .await;
+    }
+
+    send_upstream_error(writer, primary_err.flatten(), false).await
 }
 
 async fn serve_pass<W: AsyncWriteExt + Unpin>(
@@ -2731,23 +2888,20 @@ video/2160_vp9.m3u8
             .lines()
             .filter(|l| l.starts_with("#EXT-X-STREAM-INF"))
             .collect();
-        assert_eq!(stream_inf_lines.len(), 2);
+        assert_eq!(stream_inf_lines.len(), 1);
         assert!(stream_inf_lines[0].contains("BANDWIDTH=3500000"));
         assert!(stream_inf_lines[0].contains("vp09.00.40.08"));
-        assert!(stream_inf_lines[1].contains("BANDWIDTH=500000"));
-        assert!(stream_inf_lines[1].contains("640x360"));
 
         let audio_lines: Vec<&str> = rewritten
             .lines()
             .filter(|l| l.starts_with("#EXT-X-MEDIA") && l.contains("TYPE=AUDIO"))
             .collect();
-        assert_eq!(audio_lines.len(), 2);
+        assert_eq!(audio_lines.len(), 1);
         assert!(audio_lines[0].contains("GROUP-ID=\"a_high\""));
         assert!(audio_lines[0].contains("NAME=\"Spanish\""));
         assert!(audio_lines[0].contains(&format!("{}/h/", proxy.base_url())));
         assert!(audio_lines[0].contains("?max=0"));
-        assert!(audio_lines[1].contains("GROUP-ID=\"a_low\""));
-        assert!(audio_lines[1].contains("DEFAULT=YES"));
+        assert!(audio_lines[0].contains("DEFAULT=YES"));
 
         let sub_lines: Vec<&str> = rewritten
             .lines()
@@ -2761,11 +2915,9 @@ video/2160_vp9.m3u8
             .lines()
             .filter(|l| !l.starts_with('#'))
             .collect();
-        assert_eq!(media_urls.len(), 2);
+        assert_eq!(media_urls.len(), 1);
         assert!(media_urls[0].starts_with(&format!("{}/h/", proxy.base_url())));
         assert!(media_urls[0].ends_with("?max=0"));
-        assert!(media_urls[1].starts_with(&format!("{}/h/", proxy.base_url())));
-        assert!(media_urls[1].ends_with("?max=0"));
 
         let var_id: u64 = media_urls[0]
             .strip_prefix(&format!("{}/h/", proxy.base_url()))
@@ -3274,7 +3426,21 @@ v30.m3u8
 #EXT-X-STREAM-INF:BANDWIDTH=2900000,CODECS=\"avc1.64002a\",RESOLUTION=1920x1080,FRAME-RATE=59.94,AUDIO=\"ag\"
 v60.m3u8
 ";
-        let rewritten = proxy.rewrite_master(
+        let rewritten_auto = proxy.rewrite_master(
+            master,
+            1080,
+            Some("Spanish"),
+            "",
+            Some(&base),
+            stream_user_agent(base.as_str()),
+        );
+        let stream_inf_auto = rewritten_auto
+            .lines()
+            .find(|l| l.starts_with("#EXT-X-STREAM-INF"))
+            .unwrap();
+        assert!(stream_inf_auto.contains("FRAME-RATE=59.94"), "{stream_inf_auto}");
+
+        let rewritten_vp9 = proxy.rewrite_master(
             master,
             1080,
             Some("Spanish"),
@@ -3282,11 +3448,11 @@ v60.m3u8
             Some(&base),
             stream_user_agent(base.as_str()),
         );
-        let stream_inf = rewritten
+        let stream_inf_vp9 = rewritten_vp9
             .lines()
             .find(|l| l.starts_with("#EXT-X-STREAM-INF"))
             .unwrap();
-        assert!(stream_inf.contains("FRAME-RATE=59.94"), "{stream_inf}");
+        assert!(stream_inf_vp9.contains("vp09.00.40.08"), "{stream_inf_vp9}");
 
         let rewritten_by_code = proxy.rewrite_master(
             master,
@@ -3884,6 +4050,144 @@ https://cdn.example.com/seg/103.ts
         assert!(!reg.hls_by_url.contains_key(&first_hls_url));
         assert!(reg.get(newest_id).is_some());
         assert!(reg.long_lived_seq.len() <= MAX_LONG_LIVED_REMOTE);
+    }
+
+    #[test]
+    fn long_lived_lru_refresh_protects_active_stream_and_caption_entries() {
+        let mut reg = Registry::new();
+        let active_stream_id = reg.insert(StreamEntry::Stream {
+            url: "https://rr1.googlevideo.com/videoplayback?id=active".into(),
+            len: Some(1024),
+            mime: "video/mp4".into(),
+            ua: "ua",
+        });
+        let active_caption_id = reg.insert(StreamEntry::Caption {
+            url: "https://www.youtube.com/api/timedtext?v=active".into(),
+        });
+        let stale_stream_id = reg.insert(StreamEntry::Stream {
+            url: "https://rr1.googlevideo.com/videoplayback?id=stale".into(),
+            len: Some(1024),
+            mime: "video/mp4".into(),
+            ua: "ua",
+        });
+        for i in 3..MAX_LONG_LIVED_REMOTE {
+            reg.insert(StreamEntry::Caption {
+                url: format!("https://www.youtube.com/api/timedtext?v={i}"),
+            });
+        }
+        assert!(reg.get(active_stream_id).is_some());
+        assert!(reg.get(active_caption_id).is_some());
+
+        let _trigger = reg.insert(StreamEntry::Caption {
+            url: "https://www.youtube.com/api/timedtext?v=trigger".into(),
+        });
+
+        assert!(reg.get(active_stream_id).is_some());
+        assert!(reg.get(active_caption_id).is_some());
+        assert!(reg.get(stale_stream_id).is_none());
+    }
+
+    #[tokio::test]
+    async fn rewrite_master_h264_fallback_beats_60fps_vp9_and_drops_higher_non_h264_rungs() {
+        let proxy = StreamProxy::start(reqwest::Client::new(), b"")
+            .await
+            .unwrap();
+        let base = Url::parse("https://manifest.googlevideo.com/master.m3u8").unwrap();
+        let master = "\
+#EXTM3U
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"ag\",NAME=\"English\",LANGUAGE=\"en\",DEFAULT=YES,URI=\"a_en.m3u8\"
+#EXT-X-STREAM-INF:BANDWIDTH=12000000,CODECS=\"vp09.00.50.08\",RESOLUTION=3840x2160,FRAME-RATE=60,AUDIO=\"ag\"
+v2160_vp9.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=7000000,CODECS=\"av01.0.12M.08\",RESOLUTION=2560x1440,FRAME-RATE=60,AUDIO=\"ag\"
+v1440_av1.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=4000000,CODECS=\"vp09.00.41.08\",RESOLUTION=1920x1080,FRAME-RATE=60,AUDIO=\"ag\"
+v1080_60_vp9.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=2600000,CODECS=\"avc1.640028\",RESOLUTION=1920x1080,FRAME-RATE=30,AUDIO=\"ag\"
+v1080_30_h264.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=2000000,CODECS=\"vp09.00.31.08\",RESOLUTION=1280x720,FRAME-RATE=60,AUDIO=\"ag\"
+v720_60_vp9.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=1400000,CODECS=\"avc1.4d401f\",RESOLUTION=1280x720,FRAME-RATE=30,AUDIO=\"ag\"
+v720_30_h264.m3u8
+";
+
+        let rewritten = proxy.rewrite_master(
+            master,
+            0,
+            None,
+            "h264",
+            Some(&base),
+            stream_user_agent(base.as_str()),
+        );
+        let rungs: Vec<&str> = rewritten
+            .lines()
+            .filter(|l| l.starts_with("#EXT-X-STREAM-INF"))
+            .collect();
+        assert_eq!(rungs.len(), 2, "got rungs: {rungs:?}");
+        assert!(rungs[0].contains("1920x1080") && rungs[0].contains("avc1.640028"));
+        assert!(rungs[1].contains("1280x720") && rungs[1].contains("avc1.4d401f"));
+
+        let vp9_only_master = "\
+#EXTM3U
+#EXT-X-STREAM-INF:BANDWIDTH=4000000,CODECS=\"vp09.00.41.08\",RESOLUTION=1920x1080,FRAME-RATE=60
+v1080_60_vp9.m3u8
+";
+        let fallback = proxy.rewrite_master(
+            vp9_only_master,
+            0,
+            None,
+            "h264",
+            Some(&base),
+            stream_user_agent(base.as_str()),
+        );
+        assert!(fallback.contains("vp09.00.41.08"));
+    }
+
+    #[tokio::test]
+    async fn rewrite_master_keeps_consistent_codec_family_and_audio_language_across_abr_rungs() {
+        let proxy = StreamProxy::start(reqwest::Client::new(), b"")
+            .await
+            .unwrap();
+        let base = Url::parse("https://manifest.googlevideo.com/master.m3u8").unwrap();
+        let master = "\
+#EXTM3U
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"a_multi\",NAME=\"English\",LANGUAGE=\"en\",DEFAULT=YES,URI=\"a_en.m3u8\"
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"a_multi\",NAME=\"Spanish\",LANGUAGE=\"es\",DEFAULT=NO,URI=\"a_es.m3u8\"
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"a_en_only\",NAME=\"English\",LANGUAGE=\"en\",DEFAULT=YES,URI=\"a_low_en.m3u8\"
+#EXT-X-STREAM-INF:BANDWIDTH=3200000,CODECS=\"avc1.64002a\",RESOLUTION=1920x1080,FRAME-RATE=60,AUDIO=\"a_multi\"
+v1080_h264.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=3100000,CODECS=\"vp09.00.40.08\",RESOLUTION=1920x1080,FRAME-RATE=30,AUDIO=\"a_multi\"
+v1080_vp9.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=1800000,CODECS=\"vp09.00.31.08\",RESOLUTION=1280x720,FRAME-RATE=30,AUDIO=\"a_multi\"
+v720_vp9.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=1500000,CODECS=\"avc1.4d401f\",RESOLUTION=1280x720,FRAME-RATE=30,AUDIO=\"a_multi\"
+v720_h264.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=500000,CODECS=\"avc1.4d401e\",RESOLUTION=640x360,FRAME-RATE=30,AUDIO=\"a_en_only\"
+v360_en_only.m3u8
+";
+
+        let rewritten = proxy.rewrite_master(
+            master,
+            1080,
+            Some("Spanish"),
+            "",
+            Some(&base),
+            stream_user_agent(base.as_str()),
+        );
+        let rungs: Vec<&str> = rewritten
+            .lines()
+            .filter(|l| l.starts_with("#EXT-X-STREAM-INF"))
+            .collect();
+        assert_eq!(rungs.len(), 2, "got rungs: {rungs:?}");
+        assert!(rungs[0].contains("1920x1080") && rungs[0].contains("avc1.64002a"));
+        assert!(rungs[1].contains("1280x720") && rungs[1].contains("avc1.4d401f"));
+        assert!(!rewritten.contains("a_en_only"));
+
+        let audio_lines: Vec<&str> = rewritten
+            .lines()
+            .filter(|l| l.starts_with("#EXT-X-MEDIA") && l.contains("TYPE=AUDIO"))
+            .collect();
+        assert_eq!(audio_lines.len(), 1);
+        assert!(audio_lines[0].contains("NAME=\"Spanish\""));
     }
 
     #[tokio::test]
@@ -4561,6 +4865,92 @@ v144.m3u8
         assert_eq!(resp_raw.status(), StatusCode::OK);
         let raw_body = resp_raw.text().await.unwrap();
         assert_eq!(raw_body, "WEBVTT\n\nNOTE empty caption track\n");
+
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn serve_caption_falls_back_from_empty_vtt_to_json3_and_srv3() {
+        let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_port = upstream.local_addr().unwrap().port();
+
+        let server_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = upstream.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    continue;
+                }
+                let req_text = String::from_utf8_lossy(&buf[..n]);
+                let path = req_text
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("/")
+                    .to_string();
+                let (status, content_type, body) = if path.starts_with("/tt_json3?") {
+                    if path.contains("sig=keep1") && path.contains("fmt=vtt") {
+                        ("200 OK", "text/vtt", String::new())
+                    } else if path.contains("sig=keep1") && path.contains("fmt=json3") {
+                        (
+                            "200 OK",
+                            "application/json",
+                            r#"{"events":[{"tStartMs":2000,"dDurationMs":1500,"segs":[{"utf8":"Fallback json3"}]}]}"#.to_string(),
+                        )
+                    } else {
+                        ("404 Not Found", "text/plain", String::new())
+                    }
+                } else if path.starts_with("/tt_srv3?") {
+                    if path.contains("sig=keep2") && (path.contains("fmt=vtt") || path.contains("fmt=json3")) {
+                        ("200 OK", "text/plain", "   \n".to_string())
+                    } else if path.contains("sig=keep2") && path.contains("fmt=srv3") {
+                        (
+                            "200 OK",
+                            "application/xml",
+                            r#"<timedtext><body><p t="500" d="1000">Fallback srv3</p></body></timedtext>"#.to_string(),
+                        )
+                    } else {
+                        ("404 Not Found", "text/plain", String::new())
+                    }
+                } else {
+                    ("404 Not Found", "text/plain", String::new())
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.flush().await;
+            }
+        });
+
+        let proxy = StreamProxy::start(reqwest::Client::new(), b"")
+            .await
+            .unwrap();
+        let http = reqwest::Client::new();
+
+        let json3_fb = proxy.register_caption(&format!(
+            "http://127.0.0.1:{upstream_port}/tt_json3?v=abc&sig=keep1&fmt=vtt"
+        ));
+        let resp = http.get(&json3_fb).send().await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let vtt = resp.text().await.unwrap();
+        assert!(vtt.starts_with("WEBVTT"), "{vtt}");
+        assert!(vtt.contains("00:00:02.000 --> 00:00:03.500"), "{vtt}");
+        assert!(vtt.contains("Fallback json3"), "{vtt}");
+
+        let srv3_fb = proxy.register_caption(&format!(
+            "http://127.0.0.1:{upstream_port}/tt_srv3?v=xyz&sig=keep2&fmt=vtt"
+        ));
+        let resp2 = http.get(&srv3_fb).send().await.unwrap();
+        assert_eq!(resp2.status(), StatusCode::OK);
+        let vtt2 = resp2.text().await.unwrap();
+        assert!(vtt2.starts_with("WEBVTT"), "{vtt2}");
+        assert!(vtt2.contains("00:00:00.500 --> 00:00:01.500"), "{vtt2}");
+        assert!(vtt2.contains("Fallback srv3"), "{vtt2}");
 
         server_task.abort();
     }

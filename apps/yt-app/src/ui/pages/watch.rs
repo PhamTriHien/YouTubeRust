@@ -30,6 +30,76 @@ fn related_dedup_key(it: &Item) -> Option<String> {
 
 const MAX_RELATED_ITEMS: usize = 120;
 
+const CHAT_SCROLL_BIND_JS: &str = r#"(() => {
+    window.__ytBindChatScroll = (el) => {
+        if (!el || el.__ytChatScrollBound) return;
+        el.__ytChatScrollBound = true;
+        el.__ytLastScrollTop = el.scrollTop;
+        el.__ytTouchY = null;
+        el.addEventListener('wheel', (e) => {
+            if (e.deltaY < 0) window.__ytChatUserScrolledUp = true;
+        }, { passive: true });
+        el.addEventListener('touchstart', (e) => {
+            el.__ytTouchY = e.touches && e.touches[0] ? e.touches[0].clientY : null;
+        }, { passive: true });
+        el.addEventListener('touchmove', (e) => {
+            const y = e.touches && e.touches[0] ? e.touches[0].clientY : null;
+            if (y !== null && el.__ytTouchY !== null) {
+                if (y > el.__ytTouchY + 2) {
+                    window.__ytChatUserScrolledUp = true;
+                } else if (y < el.__ytTouchY) {
+                    el.__ytTouchY = y;
+                }
+            }
+        }, { passive: true });
+        el.addEventListener('pointerdown', (e) => {
+            const r = el.getBoundingClientRect();
+            if (el.clientWidth > 0 && (e.clientX - r.left) >= el.clientWidth) {
+                window.__ytChatUserScrolledUp = true;
+            }
+        }, { passive: true });
+        el.addEventListener('scroll', () => {
+            const dist = el.scrollHeight - el.scrollTop - el.clientHeight;
+            if (el.scrollTop < (el.__ytLastScrollTop || 0) - 1 && dist > 10) {
+                window.__ytChatUserScrolledUp = true;
+            } else if (dist <= 60) {
+                window.__ytChatUserScrolledUp = false;
+                el.__ytLastScrollHeight = el.scrollHeight;
+            }
+            el.__ytLastScrollTop = el.scrollTop;
+        }, { passive: true });
+    };
+    const el = document.querySelector('.chat-messages');
+    if (el) window.__ytBindChatScroll(el);
+})();"#;
+
+const CHAT_SCROLL_RESET_JS: &str = r#"(() => {
+    window.__ytChatUserScrolledUp = false;
+    const el = document.querySelector('.chat-messages');
+    if (el) {
+        el.__ytLastScrollHeight = undefined;
+        el.__ytLastScrollTop = 0;
+    }
+})();"#;
+
+const CHAT_AUTO_SCROLL_JS: &str = r#"(() => {
+    const el = document.querySelector('.chat-messages');
+    if (!el) return;
+    if (typeof window.__ytBindChatScroll === 'function') window.__ytBindChatScroll(el);
+    const beforeH = el.__ytLastScrollHeight;
+    requestAnimationFrame(() => {
+        const cur = document.querySelector('.chat-messages');
+        if (!cur || window.__ytChatUserScrolledUp) return;
+        const dist = cur.scrollHeight - cur.scrollTop - cur.clientHeight;
+        const addedH = beforeH === undefined ? 0 : Math.max(0, cur.scrollHeight - beforeH);
+        if (beforeH === undefined || dist - addedH <= 90) {
+            cur.scrollTop = cur.scrollHeight;
+            cur.__ytLastScrollTop = cur.scrollTop;
+        }
+        cur.__ytLastScrollHeight = cur.scrollHeight;
+    });
+})();"#;
+
 fn push_unique_related(dst: &mut Vec<Item>, incoming: impl IntoIterator<Item = Item>) {
     if dst.len() >= MAX_RELATED_ITEMS {
         return;
@@ -394,7 +464,7 @@ fn TranscriptSidebarPanel(
                 select {
                     class: "select-ctrl",
                     style: "flex: 1; min-width: 6.875rem;",
-                    value: "{transcript_track_idx()}",
+                    value: "{cur_idx}",
                     onchange: move |e| {
                         if let Ok(idx) = e.value().parse::<usize>() {
                             transcript_track_idx.set(idx);
@@ -403,7 +473,7 @@ fn TranscriptSidebarPanel(
                     for (i, tr) in captions.iter().enumerate() {
                         option {
                             value: "{i}",
-                            selected: i == transcript_track_idx(),
+                            selected: i == cur_idx,
                             "{tr.name}"
                         }
                     }
@@ -1222,6 +1292,7 @@ pub fn WatchPage(
         let seq_reset = chat_scroll_eval_seq.peek().wrapping_add(1);
         chat_scroll_eval_seq.set(seq_reset);
         chat_at_bottom.set(true);
+        let _ = document::eval(CHAT_SCROLL_RESET_JS);
 
         let initial_tok = if all_mode { all_tok } else { top_tok };
         let mut tok = initial_tok.clone();
@@ -1273,6 +1344,7 @@ pub fn WatchPage(
                         let seq_bump = chat_scroll_eval_seq.peek().wrapping_add(1);
                         chat_scroll_eval_seq.set(seq_bump);
                         chat_at_bottom.set(true);
+                        let _ = document::eval(CHAT_SCROLL_RESET_JS);
                     }
                     if seeked || cur_ms > 500 {
                         Some(cur_ms)
@@ -1330,11 +1402,7 @@ pub fn WatchPage(
                             }
                         }
                         if added && *chat_at_bottom.peek() {
-                            let seq_bump = chat_scroll_eval_seq.peek().wrapping_add(1);
-                            chat_scroll_eval_seq.set(seq_bump);
-                            let _ = document::eval(
-                                "requestAnimationFrame(() => { const el = document.querySelector('.chat-messages'); if (el) el.scrollTop = el.scrollHeight; });",
-                            );
+                            let _ = document::eval(CHAT_AUTO_SCROLL_JS);
                         }
                         let Some(next_tok) = batch.next else {
                             chat_ended.set(true);
@@ -2768,6 +2836,9 @@ pub fn WatchPage(
                     }
                     div {
                         class: "chat-messages",
+                        onmounted: move |_| {
+                            let _ = document::eval(CHAT_SCROLL_BIND_JS);
+                        },
                         onscroll: move |_| {
                             let seq = chat_scroll_eval_seq.peek().wrapping_add(1);
                             chat_scroll_eval_seq.set(seq);
@@ -2777,7 +2848,7 @@ pub fn WatchPage(
                                     return;
                                 }
                                 let mut eval = document::eval(
-                                    "const el = document.querySelector('.chat-messages'); dioxus.send(el ? (el.scrollHeight - el.scrollTop - el.clientHeight <= 60) : true);",
+                                    "const el = document.querySelector('.chat-messages'); const atBottom = el ? (el.scrollHeight - el.scrollTop - el.clientHeight <= 60) : true; if (atBottom) { window.__ytChatUserScrolledUp = false; if (el) el.__ytLastScrollHeight = el.scrollHeight; } dioxus.send(atBottom);",
                                 );
                                 if let Ok(at_bottom) = eval.recv::<bool>().await
                                     && *chat_scroll_eval_seq.peek() == seq
@@ -2905,7 +2976,7 @@ pub fn WatchPage(
                                     chat_scroll_eval_seq.set(seq);
                                     chat_at_bottom.set(true);
                                     let _ = document::eval(
-                                        "const el = document.querySelector('.chat-messages'); if (el) el.scrollTop = el.scrollHeight;",
+                                        "(() => { window.__ytChatUserScrolledUp = false; const el = document.querySelector('.chat-messages'); if (el) { el.scrollTop = el.scrollHeight; el.__ytLastScrollTop = el.scrollTop; el.__ytLastScrollHeight = el.scrollHeight; } })();",
                                     );
                                 },
                                 {tr(&ui_lang, "Jump to latest")}

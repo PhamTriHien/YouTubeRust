@@ -8,7 +8,7 @@ use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Weak};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncWriteExt, BufWriter};
 use tokio::sync::{Semaphore, watch};
@@ -2051,17 +2051,24 @@ impl DownloadManager {
         http: &reqwest::Client,
         cancel: &Arc<AtomicBool>,
     ) -> Result<()> {
+        async fn abort_and_drain<T: 'static>(set: &mut JoinSet<T>) {
+            set.abort_all();
+            while set.join_next().await.is_some() {}
+        }
+
         let seg_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_SEGMENTS));
         let mut set: JoinSet<Result<u64>> = JoinSet::new();
 
         for task in tasks {
-            let permit = seg_sem
-                .clone()
-                .acquire_owned()
-                .await
-                .map_err(|e| io_other(format!("segment semaphore closed: {e}")))?;
+            let permit = match seg_sem.clone().acquire_owned().await {
+                Ok(p) => p,
+                Err(e) => {
+                    abort_and_drain(&mut set).await;
+                    return Err(io_other(format!("segment semaphore closed: {e}")));
+                }
+            };
             if cancel.load(Ordering::SeqCst) {
-                set.abort_all();
+                abort_and_drain(&mut set).await;
                 return Err(cancelled_err());
             }
             let client = http.clone();
@@ -2080,24 +2087,40 @@ impl DownloadManager {
 
             while let Some(joined) = set.try_join_next() {
                 if cancel.load(Ordering::SeqCst) {
-                    set.abort_all();
+                    abort_and_drain(&mut set).await;
                     return Err(cancelled_err());
                 }
-                let len = joined
-                    .map_err(|e| io_other(format!("segment task failed: {e}")))?
-                    .inspect_err(|_| set.abort_all())?;
+                let len = match joined {
+                    Ok(Ok(len)) => len,
+                    Ok(Err(err)) => {
+                        abort_and_drain(&mut set).await;
+                        return Err(err);
+                    }
+                    Err(e) => {
+                        abort_and_drain(&mut set).await;
+                        return Err(io_other(format!("segment task failed: {e}")));
+                    }
+                };
                 self.record_segment_progress(id, cancel, len, total_segments);
             }
         }
 
         while let Some(joined) = set.join_next().await {
             if cancel.load(Ordering::SeqCst) {
-                set.abort_all();
+                abort_and_drain(&mut set).await;
                 return Err(cancelled_err());
             }
-            let len = joined
-                .map_err(|e| io_other(format!("segment task failed: {e}")))?
-                .inspect_err(|_| set.abort_all())?;
+            let len = match joined {
+                Ok(Ok(len)) => len,
+                Ok(Err(err)) => {
+                    abort_and_drain(&mut set).await;
+                    return Err(err);
+                }
+                Err(e) => {
+                    abort_and_drain(&mut set).await;
+                    return Err(io_other(format!("segment task failed: {e}")));
+                }
+            };
             self.record_segment_progress(id, cancel, len, total_segments);
         }
 
@@ -2631,13 +2654,23 @@ fn direct_audio_quality_label(fmt: &StreamFormat, is_muxed_fallback: bool) -> St
     }
 }
 
-fn hls_segment_tmp_path(dest: &Path) -> PathBuf {
+static HLS_SEG_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn next_hls_segment_tmp_path(dest: &Path) -> PathBuf {
+    let seq = HLS_SEG_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let mut name = dest
         .file_name()
         .map(|n| n.to_os_string())
         .unwrap_or_default();
-    name.push(".tmp");
+    name.push(format!(".tmp.{seq}"));
     dest.with_file_name(name)
+}
+
+fn is_hls_segment_tmp_name(name: &str) -> bool {
+    name.ends_with(".tmp")
+        || name.rsplit_once(".tmp.").is_some_and(|(_, suffix)| {
+            !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit())
+        })
 }
 
 async fn cleanup_stale_hls_tmp_files(part_dir: &Path) {
@@ -2646,7 +2679,7 @@ async fn cleanup_stale_hls_tmp_files(part_dir: &Path) {
     };
     while let Ok(Some(entry)) = rd.next_entry().await {
         let name = entry.file_name();
-        if name.to_string_lossy().ends_with(".tmp") {
+        if is_hls_segment_tmp_name(&name.to_string_lossy()) {
             let _ = tokio::fs::remove_file(entry.path()).await;
         }
     }
@@ -3597,6 +3630,47 @@ async fn fetch_text_with_retries(
     Err(last_err.unwrap_or_else(|| io_other(format!("failed to fetch {url}"))))
 }
 
+struct TmpFileGuard {
+    path: PathBuf,
+    armed: bool,
+}
+
+impl TmpFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path, armed: true }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for TmpFileGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+async fn rename_with_retries(from: &Path, to: &Path) -> std::io::Result<()> {
+    const MAX_RENAME_ATTEMPTS: usize = 4;
+    const RENAME_RETRY_DELAY: Duration = Duration::from_millis(30);
+    let mut last_err = None;
+    for attempt in 0..MAX_RENAME_ATTEMPTS {
+        match tokio::fs::rename(from, to).await {
+            Ok(()) => return Ok(()),
+            Err(err) => {
+                last_err = Some(err);
+                if attempt + 1 < MAX_RENAME_ATTEMPTS {
+                    tokio::time::sleep(RENAME_RETRY_DELAY).await;
+                }
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| std::io::Error::other("rename failed")))
+}
+
 async fn download_segment_to_file_with_retries(
     http: &reqwest::Client,
     url: &str,
@@ -3604,7 +3678,6 @@ async fn download_segment_to_file_with_retries(
     seg_path: &Path,
     cancel: &AtomicBool,
 ) -> Result<u64> {
-    let tmp_path = hls_segment_tmp_path(seg_path);
     let mut last_err: Option<StoreError> = None;
     for attempt in 0..=MAX_RETRIES {
         if cancel.load(Ordering::SeqCst) {
@@ -3615,9 +3688,14 @@ async fn download_segment_to_file_with_retries(
             req = req.header(RANGE, format!("bytes={start}-{end}"));
         }
         match req.send().await {
+            Ok(resp) if resp.status() == StatusCode::NO_CONTENT => {
+                last_err = Some(io_other(format!("HTTP 204 No Content for {url}")));
+            }
             Ok(resp) if resp.status().is_success() => {
                 let status = resp.status();
                 let slice_full_body = range.filter(|_| status == StatusCode::OK);
+                let tmp_path = next_hls_segment_tmp_path(seg_path);
+                let mut tmp_guard = TmpFileGuard::new(tmp_path.clone());
                 let file = tokio::fs::File::create(&tmp_path).await?;
                 let mut writer = BufWriter::with_capacity(SEGMENT_WRITE_BUFFER_BYTES, file);
                 let mut stream = resp.bytes_stream();
@@ -3669,36 +3747,50 @@ async fn download_segment_to_file_with_retries(
                 if cancelled {
                     drop(writer);
                     let _ = tokio::fs::remove_file(&tmp_path).await;
+                    tmp_guard.disarm();
                     return Err(cancelled_err());
                 }
                 if let Some(err) = write_err {
                     drop(writer);
                     let _ = tokio::fs::remove_file(&tmp_path).await;
+                    tmp_guard.disarm();
                     return Err(err.into());
                 }
                 if let Some(err) = stream_err {
                     drop(writer);
                     let _ = tokio::fs::remove_file(&tmp_path).await;
+                    tmp_guard.disarm();
                     last_err = Some(err);
                 } else if let Some((start, end)) = slice_full_body
-                    && start >= seen
+                    && (seen <= end
+                        || written != end.saturating_sub(start).saturating_add(1))
                 {
                     drop(writer);
                     let _ = tokio::fs::remove_file(&tmp_path).await;
+                    tmp_guard.disarm();
                     last_err = Some(io_other(format!(
-                        "byte range {start}-{end} past response length {seen}"
+                        "truncated byte range {start}-{end}: expected {} bytes, got {written} (response length {seen})",
+                        end.saturating_sub(start).saturating_add(1)
                     )));
+                } else if written == 0 {
+                    drop(writer);
+                    let _ = tokio::fs::remove_file(&tmp_path).await;
+                    tmp_guard.disarm();
+                    last_err = Some(io_other(format!("empty segment body (0 bytes) for {url}")));
                 } else {
                     let flush_res = writer.flush().await;
                     drop(writer);
                     if let Err(err) = flush_res {
                         let _ = tokio::fs::remove_file(&tmp_path).await;
+                        tmp_guard.disarm();
                         return Err(err.into());
                     }
-                    if let Err(err) = tokio::fs::rename(&tmp_path, seg_path).await {
+                    if let Err(err) = rename_with_retries(&tmp_path, seg_path).await {
                         let _ = tokio::fs::remove_file(&tmp_path).await;
+                        tmp_guard.disarm();
                         return Err(err.into());
                     }
+                    tmp_guard.disarm();
                     return Ok(written);
                 }
             }
@@ -5569,8 +5661,16 @@ media.mp4
                 .unwrap();
         assert_eq!(written, 5);
         assert_eq!(std::fs::read(&dest).unwrap(), b"ABCDE");
-        assert!(!hls_segment_tmp_path(&dest).exists());
+        assert!(!has_any_hls_tmp_files(dir.path()));
         server.await.unwrap();
+    }
+
+    fn has_any_hls_tmp_files(dir: &Path) -> bool {
+        std::fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .any(|e| is_hls_segment_tmp_name(&e.file_name().to_string_lossy()))
     }
 
     #[tokio::test]
@@ -5623,7 +5723,7 @@ media.mp4
         .unwrap();
         assert_eq!(written, 5);
         assert_eq!(std::fs::read(&dest_ok).unwrap(), b"ABCDE");
-        assert!(!hls_segment_tmp_path(&dest_ok).exists());
+        assert!(!has_any_hls_tmp_files(dir.path()));
 
         let err = download_segment_to_file_with_retries(
             &http,
@@ -5637,7 +5737,133 @@ media.mp4
         assert!(is_url_expired_error(&err));
         assert_eq!(forbidden_hits.load(Ordering::SeqCst), 1);
         assert!(!dest_403.exists());
-        assert!(!hls_segment_tmp_path(&dest_403).exists());
+        assert!(!has_any_hls_tmp_files(dir.path()));
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn download_segment_to_file_with_retries_rejects_truncated_200_ok_range_and_retries() {
+        use std::sync::atomic::AtomicUsize;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let dir = TempDir::new("seg_stream_trunc_200");
+        let dest = dir.path().join("seg_trunc.seg");
+        let dest_srv = dest.clone();
+        let dir_srv = dir.path().to_path_buf();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = Arc::clone(&hits);
+
+        let server = tokio::spawn(async move {
+            let truncated = b"0123456789AB";
+            let full = b"0123456789ABCDEFGHIJ";
+            for attempt in 0..2 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 2048];
+                let _ = sock.read(&mut buf).await.unwrap();
+                hits_srv.fetch_add(1, Ordering::SeqCst);
+                if attempt == 0 {
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        truncated.len()
+                    );
+                    sock.write_all(resp.as_bytes()).await.unwrap();
+                    sock.write_all(truncated).await.unwrap();
+                } else {
+                    assert!(!dest_srv.exists(), "truncated attempt must not create dest");
+                    assert!(!has_any_hls_tmp_files(&dir_srv), "truncated attempt must remove tmp");
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        full.len()
+                    );
+                    sock.write_all(resp.as_bytes()).await.unwrap();
+                    sock.write_all(full).await.unwrap();
+                }
+            }
+        });
+
+        let yt = YtClient::new(Default::default()).unwrap();
+        let http = yt.stream_http_clients().default_client();
+        let cancel = AtomicBool::new(false);
+        let written = download_segment_to_file_with_retries(
+            &http,
+            &format!("http://{addr}/media.mp4"),
+            Some((10, 14)),
+            &dest,
+            &cancel,
+        )
+        .await
+        .unwrap();
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+        assert_eq!(written, 5);
+        assert_eq!(std::fs::read(&dest).unwrap(), b"ABCDE");
+        assert!(!has_any_hls_tmp_files(dir.path()));
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn download_segment_to_file_with_retries_rejects_204_and_empty_body() {
+        use std::sync::atomic::AtomicUsize;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let dir = TempDir::new("seg_stream_204_empty");
+        let dest = dir.path().join("seg_empty.seg");
+        let dest_srv = dest.clone();
+        let dir_srv = dir.path().to_path_buf();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = Arc::clone(&hits);
+
+        let server = tokio::spawn(async move {
+            for attempt in 0..3 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 2048];
+                let _ = sock.read(&mut buf).await.unwrap();
+                hits_srv.fetch_add(1, Ordering::SeqCst);
+                if attempt > 0 {
+                    assert!(!dest_srv.exists(), "empty/204 attempt must not create dest");
+                    assert!(!has_any_hls_tmp_files(&dir_srv), "empty/204 attempt must clean tmp");
+                }
+                match attempt {
+                    0 => {
+                        let resp = "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n";
+                        sock.write_all(resp.as_bytes()).await.unwrap();
+                    }
+                    1 => {
+                        let resp = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                        sock.write_all(resp.as_bytes()).await.unwrap();
+                    }
+                    _ => {
+                        let body = b"VALID";
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        sock.write_all(resp.as_bytes()).await.unwrap();
+                        sock.write_all(body).await.unwrap();
+                    }
+                }
+            }
+        });
+
+        let yt = YtClient::new(Default::default()).unwrap();
+        let http = yt.stream_http_clients().default_client();
+        let cancel = AtomicBool::new(false);
+        let written = download_segment_to_file_with_retries(
+            &http,
+            &format!("http://{addr}/seg.ts"),
+            None,
+            &dest,
+            &cancel,
+        )
+        .await
+        .unwrap();
+        assert_eq!(hits.load(Ordering::SeqCst), 3);
+        assert_eq!(written, 5);
+        assert_eq!(std::fs::read(&dest).unwrap(), b"VALID");
+        assert!(!has_any_hls_tmp_files(dir.path()));
         server.await.unwrap();
     }
 

@@ -1381,6 +1381,7 @@ fn build_playback_script(
                     const onReloadMeta = () => {{
                         stallReloadMetaHandler = null;
                         softReloadPending = false;
+                        clearStallWatchdog();
                         if (cleanedUp) return;
                         if (isFinite(targetT) && targetT > 0) {{
                             try {{ video.currentTime = targetT; }} catch (_) {{}}
@@ -1410,6 +1411,10 @@ fn build_playback_script(
                     armStallWatchdog(true);
                 }} else {{
                     softReloadPending = false;
+                    if (stallReloadMetaHandler) {{
+                        video.removeEventListener('loadedmetadata', stallReloadMetaHandler);
+                        stallReloadMetaHandler = null;
+                    }}
                     setBuffering(false);
                     dioxus.send({{ seq, type: 'error', message: 'Stream stalled', stalled: true }});
                 }}
@@ -1651,13 +1656,17 @@ fn build_playback_script(
             sendState(true, false);
         }};
         const onPause = () => {{
+            if (softReloadPending && video.dataset.ytUserPaused !== '1' && video.dataset.ytFocusPaused !== '1') {{
+                return;
+            }}
             if (pausedVideoForAudioBuf && video.dataset.ytUserPaused !== '1' && video.dataset.ytFocusPaused !== '1') {{
                 return;
             }}
+            softReloadPending = false;
             pausedVideoForAudioBuf = false;
             pausedAudioForVideoBuf = false;
             stableSince = 0;
-            if (!softReloadPending) clearStallWatchdog();
+            clearStallWatchdog();
             if (audioEl && window.__ytAndroidBg && !video.ended && video.dataset.ytUserPaused !== '1' && video.dataset.ytFocusPaused !== '1') {{
                 safePlay(video, 2);
                 return;
@@ -1789,6 +1798,10 @@ fn build_playback_script(
         }};
         const onError = () => {{
             softReloadPending = false;
+            if (stallReloadMetaHandler) {{
+                video.removeEventListener('loadedmetadata', stallReloadMetaHandler);
+                stallReloadMetaHandler = null;
+            }}
             pausedVideoForAudioBuf = false;
             pausedAudioForVideoBuf = false;
             clearStallWatchdog();
@@ -3732,7 +3745,6 @@ pub fn PersistentPlayer() -> Element {
                 let Some((is_ready, active_has_err, is_live_now)) = online_state else {
                     continue;
                 };
-                proxy_net.clear_remote_entries();
                 if !is_ready {
                     continue;
                 }
@@ -3748,6 +3760,7 @@ pub fn PersistentPlayer() -> Element {
                     }
                     pending_net_refresh.set(false);
                     last_net_reload_at.set(Some(Instant::now()));
+                    proxy_net.clear_remote_entries();
                     let resume_t = *player.current_time.peek();
                     if !is_live_now && resume_t > 1.0 {
                         player.initial_seek.set(Some(resume_t));
@@ -5074,6 +5087,28 @@ pub fn PersistentPlayer() -> Element {
                                         player.initial_seek.set(Some(resume_t));
                                     }
                                     proxy.clear_remote_entries();
+                                    let mut caps = build_caption_entries(&proxy, &cur_stream);
+                                    let active_tlang = translate_lang.peek().clone();
+                                    if !active_tlang.is_empty() {
+                                        caps = rebuild_caption_urls(&proxy, &caps, &active_tlang);
+                                    }
+                                    let cur_cap_opt = *selected_caption.peek();
+                                    if let Some(cur_cap) = cur_cap_opt
+                                        && cur_cap >= caps.len()
+                                    {
+                                        let st_s = (*nav.settings.peek()).clone();
+                                        let next_cap = pick_preferred_caption(
+                                            &caps,
+                                            &st_s.captions_lang,
+                                            &st_s.ui_language,
+                                            &st_s.language,
+                                        );
+                                        selected_caption.set(next_cap);
+                                        last_caption.set(next_cap);
+                                    }
+                                    caption_urls.set(caps);
+                                    storyboard_sheets.set(Vec::new());
+                                    storyboard_registered.set(false);
                                     let next_fb = *fallback_gen.peek() + 1;
                                     fallback_gen.set(next_fb);
                                     loaded_key.set((epoch, tick, next_fb));

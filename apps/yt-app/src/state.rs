@@ -117,7 +117,10 @@ fn insert_feed_snapshot_at(
     language: String,
     now: std::time::Instant,
 ) {
-    snap.items.truncate(FEED_SNAPSHOT_MAX_ITEMS);
+    if snap.items.len() > FEED_SNAPSHOT_MAX_ITEMS {
+        snap.items.truncate(FEED_SNAPSHOT_MAX_ITEMS);
+        snap.continuation = None;
+    }
     let entry = FeedSnapshotEntry {
         snap,
         region,
@@ -139,15 +142,24 @@ fn insert_feed_snapshot_at(
 
 fn push_nav_history(
     hist: &mut Vec<Route>,
+    ids: &mut Vec<u64>,
+    next_id: &mut u64,
     cur_idx: usize,
     route: Route,
     max_len: usize,
 ) -> usize {
-    hist.truncate(cur_idx.saturating_add(1));
+    let keep = cur_idx.saturating_add(1);
+    hist.truncate(keep);
+    ids.truncate(keep);
+    let id = *next_id;
+    *next_id = next_id.saturating_add(1).max(1);
     hist.push(route);
+    ids.push(id);
     if hist.len() > max_len {
         let excess = hist.len() - max_len;
         hist.drain(..excess);
+        let id_excess = excess.min(ids.len());
+        ids.drain(..id_excess);
     }
     hist.len().saturating_sub(1)
 }
@@ -212,7 +224,6 @@ impl AppContext {
     pub fn refresh_network_on_change(&self, system_proxy_override: Option<Option<String>>) {
         self.reset_network_state(system_proxy_override);
         self.clear_feed_snapshots();
-        self.proxy.clear_remote_entries();
         self.network_gen.send_modify(|v| *v = v.wrapping_add(1));
     }
 
@@ -245,6 +256,8 @@ impl AppContext {
 #[derive(Clone, Copy)]
 pub struct NavState {
     pub history: Signal<Vec<Route>>,
+    pub history_ids: Signal<Vec<u64>>,
+    pub next_nav_id: Signal<u64>,
     pub index: Signal<usize>,
     pub settings: Signal<Settings>,
     pub sidebar_collapsed: Signal<bool>,
@@ -307,6 +320,11 @@ impl NavState {
         hist.get(idx).cloned().unwrap_or(Route::Home)
     }
 
+    pub fn current_nav_id(&self) -> u64 {
+        let idx = *self.index.read();
+        *self.history_ids.read().get(idx).unwrap_or(&0)
+    }
+
     pub fn can_back(&self) -> bool {
         *self.index.read() > 0
     }
@@ -326,9 +344,20 @@ impl NavState {
             return;
         }
         let idx = *self.index.read();
+        let mut next_id = *self.next_nav_id.peek();
         let mut hist = self.history.write();
-        let next_idx = push_nav_history(&mut hist, idx, route, NAV_HISTORY_MAX);
+        let mut ids = self.history_ids.write();
+        let next_idx = push_nav_history(
+            &mut hist,
+            &mut ids,
+            &mut next_id,
+            idx,
+            route,
+            NAV_HISTORY_MAX,
+        );
+        drop(ids);
         drop(hist);
+        self.next_nav_id.set(next_id);
         self.index.set(next_idx);
     }
 
@@ -1932,7 +1961,7 @@ mod tests {
                     })
                 })
                 .collect(),
-            continuation: None,
+            continuation: Some(format!("cont-{item_count}")),
             updated_at: base + std::time::Duration::from_secs(offset_secs),
         };
 
@@ -1956,23 +1985,93 @@ mod tests {
         }
         assert!(!map.contains_key("expired"));
         assert_eq!(map.len(), FEED_SNAPSHOT_MAX_ENTRIES);
-        assert!(map.values().all(|e| e.snap.items.len() == FEED_SNAPSHOT_MAX_ITEMS));
+        assert!(map.values().all(|e| e.snap.items.len() == FEED_SNAPSHOT_MAX_ITEMS && e.snap.continuation.is_none()));
         assert!(!map.contains_key("k0"));
         assert!(!map.contains_key("k1"));
         assert!(map.contains_key("k7"));
+
+        insert_feed_snapshot_at(
+            &mut map,
+            "exact".into(),
+            make_snap(FEED_SNAPSHOT_MAX_ITEMS, 409),
+            "US".into(),
+            "en".into(),
+            now,
+        );
+        assert_eq!(
+            map.get("exact").and_then(|e| e.snap.continuation.as_deref()),
+            Some("cont-120")
+        );
     }
 
     #[test]
     fn nav_history_caps_entries_and_tracks_index() {
         let mut hist = vec![Route::Home];
+        let mut ids = vec![1u64];
+        let mut next_id = 2u64;
         let mut idx = 0usize;
         for i in 0..70 {
-            idx = push_nav_history(&mut hist, idx, Route::watch(format!("vid{i}"), None), NAV_HISTORY_MAX);
+            idx = push_nav_history(
+                &mut hist,
+                &mut ids,
+                &mut next_id,
+                idx,
+                Route::watch(format!("vid{i}"), None),
+                NAV_HISTORY_MAX,
+            );
         }
         assert_eq!(hist.len(), NAV_HISTORY_MAX);
+        assert_eq!(ids.len(), NAV_HISTORY_MAX);
         assert_eq!(idx, NAV_HISTORY_MAX - 1);
         assert_eq!(hist[idx], Route::watch("vid69", None));
         assert_eq!(hist[0], Route::watch("vid20", None));
+        assert_eq!(ids[idx], 71);
+        assert_eq!(ids[0], 22);
+    }
+
+    #[test]
+    fn nav_history_ids_stay_unique_past_cap_and_preserve_on_back() {
+        let mut hist = vec![Route::Home];
+        let mut ids = vec![1u64];
+        let mut next_id = 2u64;
+        let mut idx = 0usize;
+        let mut seen = std::collections::HashSet::from([ids[0]]);
+        let mut pushed_ids = Vec::with_capacity(55);
+        for i in 0..55 {
+            idx = push_nav_history(
+                &mut hist,
+                &mut ids,
+                &mut next_id,
+                idx,
+                Route::watch(format!("v{i}"), None),
+                NAV_HISTORY_MAX,
+            );
+            let cur_id = ids[idx];
+            assert!(seen.insert(cur_id));
+            pushed_ids.push(cur_id);
+        }
+        assert_eq!(hist.len(), NAV_HISTORY_MAX);
+        assert_eq!(ids.len(), NAV_HISTORY_MAX);
+        assert_eq!(idx, NAV_HISTORY_MAX - 1);
+        assert_eq!(ids[idx], pushed_ids[54]);
+        assert_eq!(ids[idx - 1], pushed_ids[53]);
+        assert_eq!(ids[idx - 10], pushed_ids[44]);
+        assert_eq!(ids[0], pushed_ids[5]);
+
+        let back_idx = idx - 5;
+        let kept_back_id = ids[back_idx];
+        let branch_idx = push_nav_history(
+            &mut hist,
+            &mut ids,
+            &mut next_id,
+            back_idx,
+            Route::watch("branch", None),
+            NAV_HISTORY_MAX,
+        );
+        assert_eq!(branch_idx, back_idx + 1);
+        assert_eq!(ids[back_idx], kept_back_id);
+        assert!(seen.insert(ids[branch_idx]));
+        assert_eq!(hist.len(), ids.len());
     }
 
     #[test]

@@ -1391,7 +1391,6 @@ pub fn TopBar() -> Element {
                                                                     ctx_sw.yt.clear_page_cache();
                                                                     ctx_sw.store.clear_caches();
                                                                     ctx_sw.clear_feed_snapshots();
-                                                                    ctx_sw.proxy.clear_remote_entries();
                                                                     auth.unseen_notifs.set(0);
                                                                     auth.clear_cloud_data();
                                                                     auth.refresh_from_client(&ctx_sw.yt, &ctx_sw.store);
@@ -1693,7 +1692,6 @@ pub fn TopBar() -> Element {
                                                 let _ = ctx_out.yt.sign_out().await;
                                                 ctx_out.yt.clear_stream_cache();
                                                 ctx_out.store.clear_caches();
-                                                ctx_out.proxy.clear_remote_entries();
                                                 auth.active_uploads.set(ctx_out.uploads.active_count());
                                                 auth.sync_status.set(None);
                                                 auth.clear_cloud_data();

@@ -123,7 +123,6 @@ fn apply_synced_state(
             active.and_then(|a| a.studio_oauth.clone()),
         );
         ctx.store.clear_caches();
-        ctx.proxy.clear_remote_entries();
         auth.unseen_notifs.set(0);
         auth.sync_status.set(None);
         auth.apply_vault(vault, &ctx.yt);

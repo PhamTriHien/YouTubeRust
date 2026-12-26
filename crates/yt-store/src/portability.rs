@@ -48,6 +48,7 @@ pub fn import_settings_bytes(store: &Store, raw: &[u8]) -> Result<()> {
 
     let parsed = settings_from_value(settings_val);
     store.update_settings(|s| {
+        let prev_updated_at = s.settings_updated_at;
         let hardware_acceleration = s.hardware_acceleration;
         let window_width = s.window_width;
         let window_height = s.window_height;
@@ -56,6 +57,7 @@ pub fn import_settings_bytes(store: &Store, raw: &[u8]) -> Result<()> {
         let window_maximized = s.window_maximized;
         let minimize_to_tray = s.minimize_to_tray;
         *s = parsed;
+        s.settings_updated_at = prev_updated_at;
         s.hardware_acceleration = hardware_acceleration;
         s.window_width = window_width;
         s.window_height = window_height;
@@ -201,5 +203,39 @@ mod tests {
         assert_eq!(snap.window_y, Some(40));
         assert!(snap.window_maximized);
         assert!(snap.minimize_to_tray);
+    }
+
+    #[test]
+    fn import_advances_settings_updated_at_monotonically_for_older_backup() {
+        let dir = TempDir::new("port_updated_at");
+        let store = Store::open(dir.path().to_path_buf()).unwrap();
+        store
+            .update_settings(|s| {
+                s.language = "de".into();
+            })
+            .unwrap();
+        let before_ts = store.settings_snapshot().settings_updated_at;
+        assert!(before_ts > 1_000);
+
+        let older_changed = json!({
+            "youtuberust": 3,
+            "settings": {
+                "language": "es",
+                "settings_updated_at": 100
+            }
+        });
+        import_settings_bytes(&store, &serde_json::to_vec(&older_changed).unwrap()).unwrap();
+        let after_changed = store.settings_snapshot();
+        assert_eq!(after_changed.language, "es");
+        assert!(after_changed.settings_updated_at > before_ts);
+
+        let mut exported: Value =
+            serde_json::from_str(&export_settings_json(&store).unwrap()).unwrap();
+        exported["settings"]["settings_updated_at"] = json!(50);
+        import_settings_bytes(&store, &serde_json::to_vec(&exported).unwrap()).unwrap();
+        assert_eq!(
+            store.settings_snapshot().settings_updated_at,
+            after_changed.settings_updated_at
+        );
     }
 }

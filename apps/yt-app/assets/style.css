@@ -942,15 +942,7 @@ html:has(.app-shell.native-glass) body {
     flex-direction: column;
     gap: 0.6429rem;
     cursor: pointer;
-    content-visibility: auto;
-    contain: layout style;
-    contain-intrinsic-size: auto 18rem;
-}
-
-.video-card.has-open-menu {
-    content-visibility: visible !important;
-    contain: style !important;
-    z-index: 20;
+    contain: style;
 }
 
 .thumb-wrap {
@@ -3098,9 +3090,7 @@ html:has(.app-shell.native-glass) body {
     flex-direction: column;
     gap: 0.4286rem;
     cursor: pointer;
-    content-visibility: auto;
-    contain: layout style;
-    contain-intrinsic-size: auto 18rem;
+    contain: style;
 }
 
 .short-thumb-wrap {

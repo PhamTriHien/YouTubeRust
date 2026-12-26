@@ -25,39 +25,36 @@ use yt_core::{Comment, ResolvedUrl, SearchFilter};
 #[component]
 pub fn RouteView() -> Element {
     let nav = use_context::<NavState>();
-    let nav_idx = *nav.index.read();
+    let nav_id = nav.current_nav_id();
     let current = nav.current();
 
-    let mut prev_nav_idx = use_signal(|| *nav.index.peek());
-    let mut prev_hist_len = use_signal(|| nav.history.peek().len());
-    let mut prev_hist = use_signal(|| nav.history.peek().clone());
+    let mut prev_nav_id = use_signal(|| {
+        let idx = *nav.index.peek();
+        *nav.history_ids.peek().get(idx).unwrap_or(&0)
+    });
+    let mut prev_ids = use_signal(|| nav.history_ids.peek().clone());
     let mut scroll_init = use_signal(|| false);
 
     use_effect(move || {
         let idx = *nav.index.read();
-        let cur_hist = nav.history.read().clone();
-        let hist_len = cur_hist.len();
-        let cur_route = cur_hist.get(idx).cloned().unwrap_or(Route::Home);
-        let p_idx = *prev_nav_idx.peek();
-        let p_len = *prev_hist_len.peek();
-        let p_route_at_idx = prev_hist.peek().get(idx).cloned();
+        let cur_ids = nav.history_ids.read().clone();
+        let nav_id = cur_ids.get(idx).copied().unwrap_or(0);
+        let p_nav_id = *prev_nav_id.peek();
         let is_init = !*scroll_init.peek();
 
-        if !is_init && idx == p_idx {
-            if p_route_at_idx.as_ref() != Some(&cur_route) {
-                prev_hist.set(cur_hist);
+        if !is_init && nav_id == p_nav_id {
+            if *prev_ids.peek() != cur_ids {
+                prev_ids.set(cur_ids);
             }
             return;
         }
 
-        let is_back_or_fwd = !is_init
-            && p_route_at_idx.as_ref() == Some(&cur_route)
-            && (idx < p_idx || (idx > p_idx && hist_len == p_len));
+        let is_back_or_fwd = !is_init && prev_ids.peek().contains(&nav_id);
+        let keep_ids_json = serde_json::to_string(&cur_ids).unwrap_or_else(|_| "[]".into());
 
         scroll_init.set(true);
-        prev_nav_idx.set(idx);
-        prev_hist_len.set(hist_len);
-        prev_hist.set(cur_hist);
+        prev_nav_id.set(nav_id);
+        prev_ids.set(cur_ids);
 
         let script = if is_back_or_fwd {
             format!(
@@ -70,26 +67,20 @@ pub fn RouteView() -> Element {
                     if (el && !window.__ytScrollTrackInit) {{
                         window.__ytScrollTrackInit = true;
                         el.addEventListener('scroll', () => {{
-                            if (!window.__ytScrollRestoring && typeof window.__ytActiveNavIdx === 'number') {{
+                            if (!window.__ytScrollRestoring && typeof window.__ytActiveNavId === 'number') {{
                                 const cur = el.querySelector('.route-view');
-                                if (cur && cur.id === 'yt-route-' + window.__ytActiveNavIdx) {{
-                                    window.__ytScrollHistory[window.__ytActiveNavIdx] = el.scrollTop;
+                                if (cur && cur.id === 'yt-route-' + window.__ytActiveNavId) {{
+                                    window.__ytScrollHistory[window.__ytActiveNavId] = el.scrollTop;
                                 }}
                             }}
                         }}, {{ passive: true }});
                     }}
-                    window.__ytActiveNavIdx = {idx};
-                    const target = window.__ytScrollHistory[{idx}] || 0;
-                    const shKeys = Object.keys(window.__ytScrollHistory);
-                    if (shKeys.length > 60) {{
-                        const activeIdx = window.__ytActiveNavIdx;
-                        const dist = (k) => {{
-                            const n = Number(k);
-                            return Number.isFinite(n) ? Math.abs(n - activeIdx) : Infinity;
-                        }};
-                        shKeys.sort((a, b) => dist(a) - dist(b));
-                        for (let i = 60; i < shKeys.length; i++) {{
-                            delete window.__ytScrollHistory[shKeys[i]];
+                    window.__ytActiveNavId = {nav_id};
+                    const target = window.__ytScrollHistory[{nav_id}] || 0;
+                    const keepIds = new Set({keep_ids_json});
+                    for (const k of Object.keys(window.__ytScrollHistory)) {{
+                        if (!keepIds.has(Number(k))) {{
+                            delete window.__ytScrollHistory[k];
                         }}
                     }}
                     if (!el || target <= 0) {{
@@ -119,7 +110,7 @@ pub fn RouteView() -> Element {
                         if (window.__ytCancelScrollRestore === cleanup) {{
                             window.__ytCancelScrollRestore = null;
                         }}
-                        if (window.__ytActiveNavIdx === {idx}) {{
+                        if (window.__ytActiveNavId === {nav_id}) {{
                             window.__ytScrollRestoring = false;
                         }}
                     }}
@@ -129,7 +120,7 @@ pub fn RouteView() -> Element {
                     }}
                     const apply = () => {{
                         if (done) return;
-                        if (window.__ytActiveNavIdx !== {idx}) {{
+                        if (window.__ytActiveNavId !== {nav_id}) {{
                             cleanup();
                             return;
                         }}
@@ -139,7 +130,7 @@ pub fn RouteView() -> Element {
                             return;
                         }}
                         const routeEl = sc.querySelector('.route-view');
-                        const routeReady = routeEl && routeEl.id === 'yt-route-{idx}';
+                        const routeReady = routeEl && routeEl.id === 'yt-route-{nav_id}';
                         if (routeReady) {{
                             sc.scrollTop = target;
                             if (sc.scrollHeight >= target + sc.clientHeight && Math.abs(sc.scrollTop - target) <= 2) {{
@@ -179,27 +170,21 @@ pub fn RouteView() -> Element {
                     if (el && !window.__ytScrollTrackInit) {{
                         window.__ytScrollTrackInit = true;
                         el.addEventListener('scroll', () => {{
-                            if (!window.__ytScrollRestoring && typeof window.__ytActiveNavIdx === 'number') {{
+                            if (!window.__ytScrollRestoring && typeof window.__ytActiveNavId === 'number') {{
                                 const cur = el.querySelector('.route-view');
-                                if (cur && cur.id === 'yt-route-' + window.__ytActiveNavIdx) {{
-                                    window.__ytScrollHistory[window.__ytActiveNavIdx] = el.scrollTop;
+                                if (cur && cur.id === 'yt-route-' + window.__ytActiveNavId) {{
+                                    window.__ytScrollHistory[window.__ytActiveNavId] = el.scrollTop;
                                 }}
                             }}
                         }}, {{ passive: true }});
                     }}
                     window.__ytScrollRestoring = false;
-                    window.__ytActiveNavIdx = {idx};
-                    window.__ytScrollHistory[{idx}] = 0;
-                    const shKeys = Object.keys(window.__ytScrollHistory);
-                    if (shKeys.length > 60) {{
-                        const activeIdx = window.__ytActiveNavIdx;
-                        const dist = (k) => {{
-                            const n = Number(k);
-                            return Number.isFinite(n) ? Math.abs(n - activeIdx) : Infinity;
-                        }};
-                        shKeys.sort((a, b) => dist(a) - dist(b));
-                        for (let i = 60; i < shKeys.length; i++) {{
-                            delete window.__ytScrollHistory[shKeys[i]];
+                    window.__ytActiveNavId = {nav_id};
+                    window.__ytScrollHistory[{nav_id}] = 0;
+                    const keepIds = new Set({keep_ids_json});
+                    for (const k of Object.keys(window.__ytScrollHistory)) {{
+                        if (!keepIds.has(Number(k))) {{
+                            delete window.__ytScrollHistory[k];
                         }}
                     }}
                     if (el) el.scrollTop = 0;
@@ -266,7 +251,7 @@ pub fn RouteView() -> Element {
     rsx! {
         for (k, el) in std::iter::once((page_key, page_el)) {
             div {
-                id: "yt-route-{nav_idx}",
+                id: "yt-route-{nav_id}",
                 key: "{k}",
                 class: "{page_class}",
                 {el}
