@@ -295,6 +295,14 @@ pub struct StreamProxy {
     registry: RwLock<Registry>,
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+pub struct HlsRewriteOptions {
+    pub pin_single: bool,
+    pub allow_hevc: bool,
+    pub strict_codec: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
 impl StreamProxy {
     pub async fn start(
         http: reqwest::Client,
@@ -486,6 +494,30 @@ impl StreamProxy {
         ua: &'static str,
         manifest: Option<(String, String)>,
     ) -> String {
+        self.register_hls_with_full_options(
+            url,
+            max_height,
+            audio,
+            codec_pref,
+            audio_only,
+            ua,
+            manifest,
+            HlsRewriteOptions::default(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn register_hls_with_full_options(
+        &self,
+        url: &str,
+        max_height: u32,
+        audio: Option<&str>,
+        codec_pref: &str,
+        audio_only: bool,
+        ua: &'static str,
+        manifest: Option<(String, String)>,
+        opts: HlsRewriteOptions,
+    ) -> String {
         let id = {
             let mut reg = self.registry.write();
             let id = reg.insert(StreamEntry::Hls {
@@ -508,6 +540,15 @@ impl StreamProxy {
             }
             if audio_only {
                 qp.append_pair("audio_only", "1");
+            }
+            if opts.pin_single {
+                qp.append_pair("pin", "1");
+            }
+            if opts.allow_hevc {
+                qp.append_pair("hevc", "1");
+            }
+            if opts.strict_codec {
+                qp.append_pair("strict_codec", "1");
             }
         }
         local.into()
@@ -641,11 +682,20 @@ impl StreamProxy {
         base_url: Option<&Url>,
         ua: &'static str,
     ) -> String {
-        self.rewrite_master_with_mode(text, max_height, audio_name, codec_pref, false, base_url, ua)
+        self.rewrite_master_with_options(
+            text,
+            max_height,
+            audio_name,
+            codec_pref,
+            false,
+            base_url,
+            ua,
+            HlsRewriteOptions::default(),
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn rewrite_master_with_mode(
+    fn rewrite_master_with_options(
         &self,
         text: &str,
         max_height: u32,
@@ -654,6 +704,7 @@ impl StreamProxy {
         audio_only: bool,
         base_url: Option<&Url>,
         ua: &'static str,
+        opts: HlsRewriteOptions,
     ) -> String {
         let lines: Vec<&str> = text
             .lines()
@@ -713,7 +764,8 @@ impl StreamProxy {
         };
         let is_playable = |l: &str| -> bool {
             let kind = codec_kind(l);
-            matches!(kind, "av1" | "vp9" | "h264") || (pref == "hevc" && kind == "hevc")
+            matches!(kind, "av1" | "vp9" | "h264")
+                || ((opts.allow_hevc || pref == "hevc") && kind == "hevc")
         };
         let codec_rank = |l: &str| -> u32 {
             let kind = codec_kind(l);
@@ -789,29 +841,43 @@ impl StreamProxy {
                 fits.clone()
             };
             let codec_filtered: Vec<(&str, &str)> = if pref == "h264" {
+                let playable_top = playable.iter().map(|(l, _)| class(l)).max().unwrap_or(0);
                 let h264_only: Vec<(&str, &str)> = playable
                     .iter()
                     .copied()
                     .filter(|(l, _)| codec_kind(l) == "h264")
                     .collect();
-                if h264_only.is_empty() {
-                    playable
-                } else {
+                let h264_top = h264_only.iter().map(|(l, _)| class(l)).max().unwrap_or(0);
+                if !h264_only.is_empty()
+                    && (opts.strict_codec || max_height == 0 || h264_top >= playable_top)
+                {
                     h264_only
+                } else {
+                    playable
                 }
             } else {
                 playable
             };
             let candidates: Vec<(&str, &str)> = if matching_audio_groups.is_some() {
+                let codec_top = codec_filtered
+                    .iter()
+                    .map(|(l, _)| class(l))
+                    .max()
+                    .unwrap_or(0);
                 let audio_matched: Vec<(&str, &str)> = codec_filtered
                     .iter()
                     .copied()
                     .filter(|(l, _)| matches_requested_audio(l))
                     .collect();
-                if audio_matched.is_empty() {
-                    codec_filtered
-                } else {
+                let audio_top = audio_matched
+                    .iter()
+                    .map(|(l, _)| class(l))
+                    .max()
+                    .unwrap_or(0);
+                if !audio_matched.is_empty() && audio_top >= codec_top {
                     audio_matched
+                } else {
+                    codec_filtered
                 }
             } else {
                 codec_filtered
@@ -854,7 +920,15 @@ impl StreamProxy {
                     best_by_height.insert(h, (l, u));
                 }
             }
-            best_by_height.into_values().rev().collect()
+            if opts.pin_single {
+                best_by_height
+                    .into_values()
+                    .next_back()
+                    .into_iter()
+                    .collect()
+            } else {
+                best_by_height.into_values().rev().collect()
+            }
         };
 
         if chosen.is_empty() {
@@ -1561,6 +1635,7 @@ async fn serve_connection(stream: TcpStream, proxy: Arc<StreamProxy>) -> std::io
             let mut audio: Option<String> = None;
             let mut codec_pref = String::new();
             let mut audio_only = false;
+            let mut opts = HlsRewriteOptions::default();
             for (k, v) in url::form_urlencoded::parse(query.as_bytes()) {
                 match k.as_ref() {
                     "max" => {
@@ -1571,6 +1646,9 @@ async fn serve_connection(stream: TcpStream, proxy: Arc<StreamProxy>) -> std::io
                     "audio" if !v.is_empty() => audio = Some(v.into_owned()),
                     "codec" => codec_pref = v.into_owned(),
                     "audio_only" => audio_only = matches!(v.as_ref(), "1" | "true"),
+                    "pin" => opts.pin_single = matches!(v.as_ref(), "1" | "true"),
+                    "hevc" => opts.allow_hevc = matches!(v.as_ref(), "1" | "true"),
+                    "strict_codec" => opts.strict_codec = matches!(v.as_ref(), "1" | "true"),
                     _ => {}
                 }
             }
@@ -1584,6 +1662,7 @@ async fn serve_connection(stream: TcpStream, proxy: Arc<StreamProxy>) -> std::io
                 audio.as_deref(),
                 &codec_pref,
                 audio_only,
+                opts,
                 head_only,
                 keep_alive,
             )
@@ -1887,6 +1966,7 @@ async fn serve_playlist<W: AsyncWriteExt + Unpin>(
     audio: Option<&str>,
     codec_pref: &str,
     audio_only: bool,
+    opts: HlsRewriteOptions,
     head_only: bool,
     keep_alive: bool,
 ) -> std::io::Result<bool> {
@@ -1936,7 +2016,7 @@ async fn serve_playlist<W: AsyncWriteExt + Unpin>(
                 }
                 proxy.rewrite_playlist(&audio_text, 0, Some(&audio_resolved), ua)
             } else {
-                proxy.rewrite_master_with_mode(
+                proxy.rewrite_master_with_options(
                     &text,
                     max_height,
                     audio,
@@ -1944,10 +2024,11 @@ async fn serve_playlist<W: AsyncWriteExt + Unpin>(
                     true,
                     Some(&resolved_url),
                     ua,
+                    opts,
                 )
             }
         } else {
-            proxy.rewrite_master_with_mode(
+            proxy.rewrite_master_with_options(
                 &text,
                 max_height,
                 audio,
@@ -1955,6 +2036,7 @@ async fn serve_playlist<W: AsyncWriteExt + Unpin>(
                 false,
                 Some(&resolved_url),
                 ua,
+                opts,
             )
         }
     } else {
@@ -5079,5 +5161,137 @@ v144.m3u8
         );
 
         server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn rewrite_master_pin_single_and_hevc_and_h264_and_audio_group_rules() {
+        let proxy = StreamProxy::start(reqwest::Client::new(), b"")
+            .await
+            .unwrap();
+        let base = Url::parse("https://manifest.googlevideo.com/master.m3u8").unwrap();
+        let master = "\
+#EXTM3U
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"a_high\",NAME=\"English\",LANGUAGE=\"en\",DEFAULT=YES,URI=\"audio/en.m3u8\"
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"a_low\",NAME=\"Spanish\",LANGUAGE=\"es\",DEFAULT=NO,URI=\"audio/es.m3u8\"
+#EXT-X-STREAM-INF:BANDWIDTH=18000000,CODECS=\"hvc1.1.6.L153.B0,mp4a.40.2\",RESOLUTION=3840x2160,AUDIO=\"a_high\"
+v2160_hevc.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=12000000,CODECS=\"vp09.00.50.08,mp4a.40.2\",RESOLUTION=3840x2160,AUDIO=\"a_high\"
+v2160_vp9.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=6000000,CODECS=\"vp09.00.41.08,mp4a.40.2\",RESOLUTION=1920x1080,AUDIO=\"a_high\"
+v1080_vp9.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=4500000,CODECS=\"avc1.640028,mp4a.40.2\",RESOLUTION=1920x1080,AUDIO=\"a_high\"
+v1080_h264.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=500000,CODECS=\"avc1.4d401e,mp4a.40.2\",RESOLUTION=640x360,AUDIO=\"a_low\"
+v360_es.m3u8
+";
+
+        let pinned = proxy.rewrite_master_with_options(
+            master,
+            2160,
+            None,
+            "vp9",
+            false,
+            Some(&base),
+            stream_user_agent(base.as_str()),
+            HlsRewriteOptions {
+                pin_single: true,
+                allow_hevc: true,
+                strict_codec: false,
+            },
+        );
+        let pinned_rungs: Vec<&str> = pinned
+            .lines()
+            .filter(|l| l.starts_with("#EXT-X-STREAM-INF"))
+            .collect();
+        assert_eq!(pinned_rungs.len(), 1, "got: {pinned_rungs:?}");
+        assert!(pinned_rungs[0].contains("3840x2160"));
+        assert!(pinned_rungs[0].contains("vp09.00.50.08"));
+
+        let hevc_only = "\
+#EXTM3U
+#EXT-X-STREAM-INF:BANDWIDTH=18000000,CODECS=\"hvc1.1.6.L153.B0\",RESOLUTION=3840x2160
+v2160_hevc.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=3500000,CODECS=\"avc1.640028\",RESOLUTION=1920x1080
+v1080_h264.m3u8
+";
+        let with_hevc = proxy.rewrite_master_with_options(
+            hevc_only,
+            2160,
+            None,
+            "vp9",
+            false,
+            Some(&base),
+            stream_user_agent(base.as_str()),
+            HlsRewriteOptions {
+                pin_single: true,
+                allow_hevc: true,
+                strict_codec: false,
+            },
+        );
+        assert!(with_hevc.contains("3840x2160"), "{with_hevc}");
+        let without_hevc = proxy.rewrite_master_with_options(
+            hevc_only,
+            2160,
+            None,
+            "vp9",
+            false,
+            Some(&base),
+            stream_user_agent(base.as_str()),
+            HlsRewriteOptions {
+                pin_single: true,
+                allow_hevc: false,
+                strict_codec: false,
+            },
+        );
+        assert!(without_hevc.contains("1920x1080"), "{without_hevc}");
+
+        let explicit_4k_h264_pref = proxy.rewrite_master_with_options(
+            master,
+            2160,
+            None,
+            "h264",
+            false,
+            Some(&base),
+            stream_user_agent(base.as_str()),
+            HlsRewriteOptions {
+                pin_single: true,
+                allow_hevc: false,
+                strict_codec: false,
+            },
+        );
+        assert!(explicit_4k_h264_pref.contains("3840x2160"), "{explicit_4k_h264_pref}");
+
+        let strict_h264_fb = proxy.rewrite_master_with_options(
+            master,
+            2160,
+            None,
+            "h264",
+            false,
+            Some(&base),
+            stream_user_agent(base.as_str()),
+            HlsRewriteOptions {
+                pin_single: true,
+                allow_hevc: false,
+                strict_codec: true,
+            },
+        );
+        assert!(strict_h264_fb.contains("1920x1080"), "{strict_h264_fb}");
+        assert!(strict_h264_fb.contains("avc1.640028"), "{strict_h264_fb}");
+
+        let audio_low_only = proxy.rewrite_master_with_options(
+            master,
+            2160,
+            Some("Spanish"),
+            "vp9",
+            false,
+            Some(&base),
+            stream_user_agent(base.as_str()),
+            HlsRewriteOptions {
+                pin_single: true,
+                allow_hevc: false,
+                strict_codec: false,
+            },
+        );
+        assert!(audio_low_only.contains("3840x2160"), "{audio_low_only}");
     }
 }

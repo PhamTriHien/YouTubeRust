@@ -413,7 +413,14 @@ fn is_media_decode_error(msg: &str) -> bool {
 
 fn stream_has_h264_option(stream: &StreamInfo, skip_hls: bool) -> bool {
     if !skip_hls && stream.hls_url.is_some() {
-        return true;
+        if let Some((_, ref manifest)) = stream.hls_master_manifest {
+            let lower = manifest.to_ascii_lowercase();
+            return lower.contains("avc1") || lower.contains("avc3");
+        }
+        return stream.video.iter().any(|f| {
+            let c = f.codecs.to_ascii_lowercase();
+            c.contains("avc1") || c.contains("avc3")
+        });
     }
     stream.video.iter().chain(stream.muxed.iter()).any(|f| {
         if f.url.is_empty() {
@@ -425,12 +432,18 @@ fn stream_has_h264_option(stream: &StreamInfo, skip_hls: bool) -> bool {
 }
 
 fn stream_has_direct_formats(stream: &StreamInfo, audio_only: bool) -> bool {
+    if stream.hls_only {
+        return false;
+    }
+    let is_direct = |f: &yt_core::StreamFormat| {
+        !f.url.is_empty()
+            && !f.url.contains("manifest.googlevideo.com")
+            && !f.url.ends_with(".m3u8")
+    };
     if audio_only {
-        stream.audio.iter().any(|f| !f.url.is_empty())
-            || stream.muxed.iter().any(|f| !f.url.is_empty())
+        stream.audio.iter().any(is_direct) || stream.muxed.iter().any(is_direct)
     } else {
-        stream.video.iter().any(|f| !f.url.is_empty())
-            || stream.muxed.iter().any(|f| !f.url.is_empty())
+        stream.video.iter().any(is_direct) || stream.muxed.iter().any(is_direct)
     }
 }
 
@@ -488,13 +501,38 @@ fn enrich_video_item(
     item
 }
 
+fn is_hevc_only_codec(codecs: &str) -> bool {
+    let c = codecs.to_ascii_lowercase();
+    c.contains("hvc1") || c.contains("hev1") || c.contains("dvh1") || c.contains("dvhe")
+}
+
 fn compute_quality_options(stream: &StreamInfo) -> Vec<u32> {
-    let mut opts: Vec<u32> = stream
-        .video
-        .iter()
-        .map(fmt_class)
-        .filter(|h| *h > 0)
-        .collect();
+    let mut opts: Vec<u32> = if stream.hls_only {
+        let non_hevc: Vec<u32> = stream
+            .video
+            .iter()
+            .filter(|f| !is_hevc_only_codec(&f.codecs))
+            .map(fmt_class)
+            .filter(|h| *h > 0)
+            .collect();
+        if non_hevc.is_empty() {
+            stream
+                .video
+                .iter()
+                .map(fmt_class)
+                .filter(|h| *h > 0)
+                .collect()
+        } else {
+            non_hevc
+        }
+    } else {
+        stream
+            .video
+            .iter()
+            .map(fmt_class)
+            .filter(|h| *h > 0)
+            .collect()
+    };
     if opts.is_empty() {
         for m in &stream.muxed {
             let h = fmt_class(m);
@@ -713,7 +751,7 @@ fn resolve_online_playback(
         if !skip_hls && let Some(hls) = &stream.hls_url {
             let audio_pick = hls_audio_choice(stream, audio, st.original_audio, &st.language);
             return Some(OnlinePlaybackTarget {
-                video_url: proxy.register_hls_with_options_and_manifest(
+                video_url: proxy.register_hls_with_full_options(
                     hls,
                     q,
                     audio_pick.as_deref(),
@@ -721,6 +759,11 @@ fn resolve_online_playback(
                     true,
                     ua,
                     stream.hls_master_manifest.clone(),
+                    yt_proxy::HlsRewriteOptions {
+                        pin_single: q > 0,
+                        allow_hevc: false,
+                        strict_codec: codec_override.is_some(),
+                    },
                 ),
                 audio_url: None,
                 is_hls: true,
@@ -734,7 +777,7 @@ fn resolve_online_playback(
     if !skip_hls && let Some(hls) = &stream.hls_url {
         let audio_pick = hls_audio_choice(stream, audio, st.original_audio, &st.language);
         return Some(OnlinePlaybackTarget {
-            video_url: proxy.register_hls_with_options_and_manifest(
+            video_url: proxy.register_hls_with_full_options(
                 hls,
                 q,
                 audio_pick.as_deref(),
@@ -742,6 +785,11 @@ fn resolve_online_playback(
                 false,
                 ua,
                 stream.hls_master_manifest.clone(),
+                yt_proxy::HlsRewriteOptions {
+                    pin_single: q > 0,
+                    allow_hevc: false,
+                    strict_codec: codec_override.is_some(),
+                },
             ),
             audio_url: None,
             is_hls: true,
@@ -755,7 +803,29 @@ fn resolve_online_playback(
         });
     }
 
-    let (v_opt, a_opt) = pick_formats(stream, &prefs);
+    let (v_opt, a_opt) = if codec_override == Some("h264") {
+        let h264_videos: Vec<_> = stream
+            .video
+            .iter()
+            .filter(|f| {
+                let c = f.codecs.to_ascii_lowercase();
+                c.contains("avc1") || c.contains("avc3") || c.is_empty()
+            })
+            .cloned()
+            .collect();
+        if !h264_videos.is_empty() {
+            let mut filtered = stream.clone();
+            filtered.video = h264_videos;
+            let (v, a) = pick_formats(&filtered, &prefs);
+            let v_orig = v.and_then(|vf| stream.video.iter().find(|f| f.url == vf.url));
+            let a_orig = a.and_then(|af| stream.audio.iter().find(|f| f.url == af.url));
+            (v_orig, a_orig)
+        } else {
+            pick_formats(stream, &prefs)
+        }
+    } else {
+        pick_formats(stream, &prefs)
+    };
     let muxed_max_h = stream
         .muxed
         .iter()
@@ -767,7 +837,7 @@ fn resolve_online_playback(
     let a_usable = a_opt.filter(|f| !f.url.is_empty());
     let prefer_dash = v_usable.is_some()
         && a_usable.is_some()
-        && (stream.muxed.is_empty() || q == 0 || fmt_class(v_usable.unwrap()) > muxed_max_h);
+        && (stream.muxed.is_empty() || q == 0 || fmt_class(v_usable.unwrap()) >= muxed_max_h);
 
     if prefer_dash && let (Some(v), Some(a)) = (v_usable, a_usable) {
         return Some(OnlinePlaybackTarget {
@@ -1518,6 +1588,8 @@ fn build_playback_script(
                 volume: Math.round(reportVol * 100),
                 muted: !!video.muted,
                 sb_muted: !!window.__ytMutedBySb,
+                vw: video.videoWidth || 0,
+                vh: video.videoHeight || 0,
                 save: saveNow,
                 explicit_save: explicitSave,
             }});
@@ -2038,7 +2110,8 @@ fn build_playback_script(
                     backBufferLength: 12,
                     maxBufferLength: 15,
                     maxMaxBufferLength: 30,
-                    maxBufferSize: 15 * 1000 * 1000,
+                    maxBufferSize: 30 * 1000 * 1000,
+                    abrEwmaDefaultEstimate: 5000000,
                     frontBufferFlushThreshold: 30,
                     manifestLoadingTimeOut: 12000,
                     manifestLoadingMaxRetry: 2,
@@ -2075,6 +2148,10 @@ fn build_playback_script(
                 }};
                 hls.on(HlsCtor.Events.MANIFEST_PARSED, () => {{
                     manifestParsed = true;
+                    if (hls.levels && hls.levels.length === 1) {{
+                        hls.currentLevel = 0;
+                        hls.loadLevel = 0;
+                    }}
                     video.playbackRate = effectiveSpeed;
                     applyTracks(window.__ytWantCaption);
                     if (wasPaused) {{
@@ -2719,6 +2796,7 @@ pub fn PersistentPlayer() -> Element {
     let mut upnext_seq = use_signal(|| 0u64);
     let mut playback_error = use_signal(|| None::<String>);
     let mut playback_stats = use_signal(|| None::<(String, String, String)>);
+    let mut actual_video_res = use_signal(|| (0u32, 0u32));
 
     let mut caption_urls = use_signal(Vec::<CaptionEntry>::new);
     let mut storyboard_sheets = use_signal(Vec::<String>::new);
@@ -4136,6 +4214,7 @@ pub fn PersistentPlayer() -> Element {
             sb_fetched_key.set(None);
             sb_muted_active.set(false);
             playback_stats.set(None);
+            actual_video_res.set((0, 0));
             caption_urls.set(Vec::new());
             last_caption.set(None);
             translate_lang.set(String::new());
@@ -4183,6 +4262,7 @@ pub fn PersistentPlayer() -> Element {
             sb_fetched_key.set(None);
             sb_muted_active.set(false);
             playback_stats.set(None);
+            actual_video_res.set((0, 0));
             player.playing.set(false);
             caption_urls.set(Vec::new());
             last_caption.set(None);
@@ -4369,7 +4449,7 @@ pub fn PersistentPlayer() -> Element {
                                     .iter()
                                     .copied()
                                     .find(|&h| h <= st_s.default_quality)
-                                    .or_else(|| q_opts.first().copied())
+                                    .or_else(|| q_opts.last().copied())
                                     .unwrap_or(st_s.default_quality)
                             };
                             let init_audio = hls_audio_choice(
@@ -4403,7 +4483,7 @@ pub fn PersistentPlayer() -> Element {
                                     .iter()
                                     .copied()
                                     .find(|&h| h <= cur_q)
-                                    .or_else(|| q_opts.first().copied())
+                                    .or_else(|| q_opts.last().copied())
                                     .unwrap_or(cur_q);
                                 selected_quality.set(fallback_q);
                             }
@@ -4774,6 +4854,7 @@ pub fn PersistentPlayer() -> Element {
             };
 
         playback_stats.set(Some(stats_info));
+        actual_video_res.set((0, 0));
         let seq = *engine_seq.peek() + 1;
         engine_seq.set(seq);
         playback_error.set(None);
@@ -4870,6 +4951,11 @@ pub fn PersistentPlayer() -> Element {
                             .get("explicit_save")
                             .and_then(|v| v.as_bool())
                             .unwrap_or(false);
+                        let vw = val.get("vw").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+                        let vh = val.get("vh").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+                        if vw > 0 && vh > 0 && *actual_video_res.peek() != (vw, vh) {
+                            actual_video_res.set((vw, vh));
+                        }
 
                         if dur > 0.0 && (*player.duration.peek() - dur).abs() > 0.1 {
                             player.duration.set(dur);
@@ -5270,7 +5356,7 @@ pub fn PersistentPlayer() -> Element {
                                                     .iter()
                                                     .copied()
                                                     .find(|&h| h <= cur_q)
-                                                    .or_else(|| q_opts.first().copied())
+                                                    .or_else(|| q_opts.last().copied())
                                                     .unwrap_or(cur_q);
                                                 selected_quality.set(fallback_q);
                                             }
@@ -6193,6 +6279,7 @@ pub fn PersistentPlayer() -> Element {
                         active_vid_id: active_vid_id.clone(),
                         buffered_secs,
                         playback_stats,
+                        actual_video_res,
                         selected_speed,
                         volume,
                         is_muted,
@@ -6308,6 +6395,7 @@ pub fn PersistentPlayer() -> Element {
                                             let g = *track_switch_gen.peek() + 1;
                                             track_switch_gen.set(g);
                                             fallback_in_flight.set(false);
+                                            fallback_codec_override.set(None);
                                             selected_quality.set(q);
                                         }
                                         let _ = document::eval(
@@ -7715,6 +7803,7 @@ fn PlayerStatsOverlay(
     active_vid_id: String,
     buffered_secs: Signal<f64>,
     playback_stats: Signal<Option<(String, String, String)>>,
+    actual_video_res: Signal<(u32, u32)>,
     selected_speed: Signal<f64>,
     volume: Signal<f64>,
     is_muted: bool,
@@ -7723,9 +7812,26 @@ fn PlayerStatsOverlay(
     let mut player = use_context::<PlayerState>();
     let cur = (player.current_time)();
     let buf_s = buffered_secs();
-    let (mode_str, res_str, codec_str) = playback_stats().unwrap_or_else(|| {
+    let (mode_str, target_res_str, codec_str) = playback_stats().unwrap_or_else(|| {
         ("Unknown".into(), "Unknown".into(), "Unknown".into())
     });
+    let (vw, vh) = actual_video_res();
+    let res_str = if vw > 0 && vh > 0 {
+        let actual = format!("{vw}x{vh}");
+        if target_res_str.is_empty()
+            || target_res_str == "Unknown"
+            || target_res_str == "Local"
+            || target_res_str == "Audio Only"
+            || target_res_str == tr(&ui_lang, "Auto")
+            || target_res_str == actual
+        {
+            actual
+        } else {
+            format!("{actual} ({target_res_str})")
+        }
+    } else {
+        target_res_str
+    };
     let buf_ahead = (buf_s - cur).max(0.0);
     let is_live = player.active.read().as_ref().is_some_and(active_is_live);
     let spd = if is_live { 1.0 } else { selected_speed() };
@@ -7873,7 +7979,8 @@ mod tests {
                 assert!(script.contains("backBufferLength: 12,"));
                 assert!(script.contains("maxBufferLength: 15,"));
                 assert!(script.contains("maxMaxBufferLength: 30,"));
-                assert!(script.contains("maxBufferSize: 15 * 1000 * 1000,"));
+                assert!(script.contains("maxBufferSize: 30 * 1000 * 1000,"));
+                assert!(script.contains("abrEwmaDefaultEstimate: 5000000,"));
                 assert!(script.contains("frontBufferFlushThreshold: 30,"));
                 assert!(script.contains("let minGap = 500;"));
             }

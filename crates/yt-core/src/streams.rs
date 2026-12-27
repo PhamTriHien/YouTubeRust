@@ -761,7 +761,7 @@ impl YtClient {
         };
         let preferred = video
             .iter()
-            .find(|v| v.height <= 1080 && !is_hdr_codecs(&v.codecs) && should_probe_url(&resolve_variant(&v.url)))
+            .find(|v| fmt_class(v) <= 1080 && !is_hdr_codecs(&v.codecs) && should_probe_url(&resolve_variant(&v.url)))
             .or_else(|| video.iter().find(|v| should_probe_url(&resolve_variant(&v.url))));
         let Some(fmt) = preferred else {
             return Ok(());
@@ -997,10 +997,10 @@ impl YtClient {
                 Err(first_err) => {
                     let mut recovered = false;
                     if is_format_specific_probe_error(&first_err) && info.video.len() > 1 {
-                        let first_height = info.video[0].height;
+                        let first_class = fmt_class(&info.video[0]);
                         let first_codec = video_codec_family(&info.video[0].codecs);
                         let first_mime = info.video[0].mime.clone();
-                        let mut candidates: Vec<usize> = Vec::with_capacity(5);
+                        let mut candidates: Vec<usize> = Vec::with_capacity(7);
                         let push_candidate = |list: &mut Vec<usize>, idx: usize| {
                             if idx > 0
                                 && idx < info.video.len()
@@ -1012,80 +1012,90 @@ impl YtClient {
                             }
                         };
 
-                        if first_height > 0 {
-                            let mut seen_same_height_codecs: Vec<(String, String)> =
+                        if first_class > 0 {
+                            let mut seen_same_class_codecs: Vec<(String, String)> =
                                 vec![(first_codec.clone(), first_mime.clone())];
                             for (idx, f) in info.video.iter().enumerate().skip(1) {
-                                if seen_same_height_codecs.len() >= 3 {
+                                if seen_same_class_codecs.len() >= 3 {
                                     break;
                                 }
-                                if f.height != first_height || f.url == first_url {
+                                if fmt_class(f) != first_class || f.url == first_url {
                                     continue;
                                 }
                                 let fam = video_codec_family(&f.codecs);
                                 let key = (fam, f.mime.clone());
                                 let is_distinct = if !key.0.is_empty() || !first_codec.is_empty() {
-                                    !seen_same_height_codecs.iter().any(|(c, _)| c == &key.0)
+                                    !seen_same_class_codecs.iter().any(|(c, _)| c == &key.0)
                                 } else {
-                                    !seen_same_height_codecs.iter().any(|(_, m)| m == &key.1)
+                                    !seen_same_class_codecs.iter().any(|(_, m)| m == &key.1)
                                 };
                                 if is_distinct {
-                                    seen_same_height_codecs.push(key);
+                                    seen_same_class_codecs.push(key);
                                     push_candidate(&mut candidates, idx);
                                 }
                             }
                         }
 
-                        let mut has_lower_height = false;
-                        if first_height > 1080
-                            && let Some(idx) = info
-                                .video
-                                .iter()
-                                .enumerate()
-                                .skip(1)
-                                .find(|(_, f)| f.height <= 1080)
-                                .map(|(i, _)| i)
-                        {
-                            push_candidate(&mut candidates, idx);
-                            has_lower_height = true;
-                            let h1080 = info.video[idx].height;
-                            let c1080 = video_codec_family(&info.video[idx].codecs);
-                            if !first_codec.is_empty()
-                                && c1080 == first_codec
-                                && let Some(alt_idx) = info
+                        let mut has_lower_class = false;
+                        for step_cap in [2160u32, 1440, 1080] {
+                            if first_class > step_cap
+                                && let Some(idx) = info
                                     .video
                                     .iter()
                                     .enumerate()
                                     .skip(1)
                                     .find(|(_, f)| {
-                                        f.height == h1080
-                                            && video_codec_family(&f.codecs) != first_codec
+                                        let fc = fmt_class(f);
+                                        fc > 0 && fc <= step_cap
                                     })
                                     .map(|(i, _)| i)
                             {
-                                push_candidate(&mut candidates, alt_idx);
+                                push_candidate(&mut candidates, idx);
+                                has_lower_class = true;
+                                if step_cap == 1080 {
+                                    let c1080_class = fmt_class(&info.video[idx]);
+                                    let c1080 = video_codec_family(&info.video[idx].codecs);
+                                    if !first_codec.is_empty()
+                                        && c1080 == first_codec
+                                        && let Some(alt_idx) = info
+                                            .video
+                                            .iter()
+                                            .enumerate()
+                                            .skip(1)
+                                            .find(|(_, f)| {
+                                                fmt_class(f) == c1080_class
+                                                    && video_codec_family(&f.codecs) != first_codec
+                                            })
+                                            .map(|(i, _)| i)
+                                    {
+                                        push_candidate(&mut candidates, alt_idx);
+                                    }
+                                }
                             }
                         }
-                        if first_height > 720
+                        if first_class > 720
                             && let Some(idx) = info
                                 .video
                                 .iter()
                                 .enumerate()
                                 .skip(1)
-                                .find(|(_, f)| f.height <= 720)
+                                .find(|(_, f)| {
+                                    let fc = fmt_class(f);
+                                    fc > 0 && fc <= 720
+                                })
                                 .map(|(i, _)| i)
                         {
                             push_candidate(&mut candidates, idx);
-                            has_lower_height = true;
+                            has_lower_class = true;
                         }
-                        if !has_lower_height
-                            && first_height > 0
+                        if !has_lower_class
+                            && first_class > 0
                             && let Some(idx) = info
                                 .video
                                 .iter()
                                 .enumerate()
                                 .skip(1)
-                                .find(|(_, f)| f.height < first_height)
+                                .find(|(_, f)| fmt_class(f) < first_class)
                                 .map(|(i, _)| i)
                         {
                             push_candidate(&mut candidates, idx);
@@ -1094,7 +1104,7 @@ impl YtClient {
 
                         let mut failed_probes: Vec<(String, u32, String, String)> = vec![(
                             first_url,
-                            first_height,
+                            first_class,
                             first_codec,
                             first_mime,
                         )];
@@ -1102,19 +1112,20 @@ impl YtClient {
                             let url = info.video[idx].url.clone();
                             let cl = info.video[idx].content_length;
                             if self.probe_stream_url_with_len(&url, ua, cl).await.is_ok() {
-                                let ok_height = info.video[idx].height;
+                                let ok_class = fmt_class(&info.video[idx]);
                                 let ok_codec = video_codec_family(&info.video[idx].codecs);
                                 let ok_mime = info.video[idx].mime.clone();
                                 info.video.retain(|f| {
                                     if failed_probes.iter().any(|(u, _, _, _)| u == &f.url) {
                                         return false;
                                     }
-                                    if ok_height > 0 && f.height > ok_height {
+                                    let f_class = fmt_class(f);
+                                    if ok_class > 0 && f_class > ok_class {
                                         return false;
                                     }
                                     let f_codec = video_codec_family(&f.codecs);
                                     for (_, fh, fc, fm) in &failed_probes {
-                                        if *fh == ok_height {
+                                        if *fh == ok_class {
                                             if !fc.is_empty() && *fc != ok_codec {
                                                 if f_codec == *fc {
                                                     return false;
@@ -1135,7 +1146,7 @@ impl YtClient {
                             }
                             failed_probes.push((
                                 url,
-                                info.video[idx].height,
+                                fmt_class(&info.video[idx]),
                                 video_codec_family(&info.video[idx].codecs),
                                 info.video[idx].mime.clone(),
                             ));
@@ -2315,6 +2326,7 @@ pub fn parse_hls_master(text: &str) -> (Vec<StreamFormat>, Vec<StreamFormat>) {
     };
 
     let mut out: Vec<StreamFormat> = Vec::new();
+    let mut out_is_hdr: Vec<bool> = Vec::new();
     let mut audio: Vec<StreamFormat> = Vec::new();
     let mut lines = text.lines();
     while let Some(l) = lines.next() {
@@ -2355,18 +2367,40 @@ pub fn parse_hls_master(text: &str) -> (Vec<StreamFormat>, Vec<StreamFormat>) {
             .unwrap_or(0);
         let class = quality_class(w, h);
         let codecs = attr(l, "CODECS").unwrap_or_default();
-        if let Some(e) = out
-            .iter_mut()
-            .find(|e| quality_class(e.width, e.height) == class && e.fps == fps)
+        let is_hdr = is_hdr_codecs(&codecs)
+            || matches!(
+                attr(l, "VIDEO-RANGE")
+                    .unwrap_or_default()
+                    .to_ascii_uppercase()
+                    .as_str(),
+                "PQ" | "HLG"
+            );
+        let label = format!(
+            "{class}p{}",
+            if fps > 30 {
+                fps.to_string()
+            } else {
+                String::new()
+            }
+        );
+        if let Some(pos) = out
+            .iter()
+            .position(|e| quality_class(e.width, e.height) == class && e.fps == fps)
         {
-            let key = |c: &str, b: u64| (!is_hdr_codecs(c), b);
-            if key(&codecs, bitrate) > key(&e.codecs, e.bitrate) {
+            let e = &mut out[pos];
+            let e_is_hdr = out_is_hdr[pos];
+            if (!is_hdr, bitrate) > (!e_is_hdr, e.bitrate) {
                 e.bitrate = bitrate;
                 e.url = url.trim().to_string();
                 e.codecs = codecs;
+                e.width = w;
+                e.height = h;
+                e.quality_label = label;
+                out_is_hdr[pos] = is_hdr;
             }
             continue;
         }
+        out_is_hdr.push(is_hdr);
         out.push(StreamFormat {
             itag: 0,
             url: url.trim().to_string(),
@@ -2376,14 +2410,7 @@ pub fn parse_hls_master(text: &str) -> (Vec<StreamFormat>, Vec<StreamFormat>) {
             width: w,
             height: h,
             fps,
-            quality_label: format!(
-                "{class}p{}",
-                if fps > 30 {
-                    fps.to_string()
-                } else {
-                    String::new()
-                }
-            ),
+            quality_label: label,
             ..Default::default()
         });
     }
@@ -2581,6 +2608,9 @@ pub fn parse_storyboard(spec: &str) -> Option<Storyboard> {
 }
 
 pub fn quality_class(width: u32, height: u32) -> u32 {
+    if width == 0 && height == 0 {
+        return 0;
+    }
     const LADDER: [u32; 9] = [144, 240, 360, 480, 720, 1080, 1440, 2160, 4320];
     let (short, long) = (width.min(height), width.max(height));
     let eq = if width == 0 {
@@ -2601,9 +2631,23 @@ pub fn fmt_class(f: &StreamFormat) -> u32 {
 
 pub fn is_hdr_codecs(codecs: &str) -> bool {
     codecs.to_lowercase().split(',').map(str::trim).any(|c| {
-        c.starts_with("vp9.2")
+        if c.starts_with("vp9.2")
             || c.starts_with("vp09.02")
-            || (c.starts_with("av01") && c.split('.').nth(3) == Some("10"))
+            || c.starts_with("dvh1")
+            || c.starts_with("dvhe")
+            || c.starts_with("hvc1.2.4")
+            || c.starts_with("hev1.2.4")
+        {
+            return true;
+        }
+        if c.starts_with("av01") {
+            let mut parts = c.split('.');
+            if parts.nth(3) == Some("10") {
+                let transfer = parts.nth(3);
+                return transfer.is_none() || matches!(transfer, Some("16" | "18"));
+            }
+        }
+        false
     })
 }
 
@@ -3795,7 +3839,7 @@ v60.m3u8
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let server = tokio::spawn(async move {
-            for _ in 0..5 {
+            for _ in 0..4 {
                 let (mut sock, _) = listener.accept().await.unwrap();
                 let mut buf = [0u8; 1024];
                 let n = sock.read(&mut buf).await.unwrap_or(0);
@@ -3862,7 +3906,7 @@ v60.m3u8
 
         client.probe_stream_info(&mut info, ANDROID_UA).await.unwrap();
         let heights: Vec<u32> = info.video.iter().map(|v| v.height).collect();
-        assert_eq!(heights, vec![720, 360]);
+        assert_eq!(heights, vec![1440, 1080, 720, 360]);
         assert_eq!(info.audio.len(), 1);
         assert_eq!(info.audio[0].mime, "audio/mp4");
         server.await.unwrap();
@@ -4293,5 +4337,32 @@ v60.m3u8
         assert!(client.inner.visitor_cache.lock().is_none());
         assert!(client.inner.ios_visitor.lock().is_empty());
         assert!(client.cache_get_stream("abc12345678").is_none());
+    }
+
+    #[test]
+    fn quality_class_zero_hdr_profiles_and_hls_video_range() {
+        assert_eq!(quality_class(0, 0), 0);
+        assert_eq!(quality_class(1080, 1920), 1080);
+        assert_eq!(quality_class(2160, 3840), 2160);
+
+        assert!(is_hdr_codecs("dvh1.05.06"));
+        assert!(is_hdr_codecs("hvc1.2.4.L153.B0"));
+        assert!(is_hdr_codecs("av01.0.12M.10.0.110.09.16.09.0"));
+        assert!(is_hdr_codecs("av01.0.12M.10.0.110.09.18.09.0"));
+        assert!(is_hdr_codecs("av01.0.12M.10"));
+        assert!(!is_hdr_codecs("av01.0.12M.10.0.110.01.01.01.0"));
+
+        let master = "\
+#EXTM3U
+#EXT-X-STREAM-INF:BANDWIDTH=20000000,CODECS=\"avc1.640033\",RESOLUTION=3840x2160,FRAME-RATE=60,VIDEO-RANGE=PQ
+hdr.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=12000000,CODECS=\"vp09.00.50.08\",RESOLUTION=3840x2160,FRAME-RATE=60,VIDEO-RANGE=SDR
+sdr.m3u8
+";
+        let (video, _) = parse_hls_master(master);
+        assert_eq!(video.len(), 1);
+        assert_eq!(video[0].url, "sdr.m3u8");
+        assert_eq!(video[0].width, 3840);
+        assert_eq!(video[0].height, 2160);
     }
 }

@@ -232,6 +232,7 @@ pub struct PlayerController {
     pre_pip_size: Option<(u32, u32)>,
     last_caption_style: (u32, u32),
     last_hwdec: bool,
+    last_codec_pref: String,
 }
 
 impl PlayerController {
@@ -331,6 +332,7 @@ impl PlayerController {
             pre_pip_size: None,
             last_caption_style: (settings.caption_font_size, settings.caption_bg_opacity),
             last_hwdec: settings.hardware_acceleration,
+            last_codec_pref: settings.codec_pref.clone(),
         }
     }
 
@@ -626,6 +628,7 @@ impl PlayerController {
         settings: &Settings,
     ) {
         self.selected_quality = q;
+        self.fallback_codec_override = None;
         self.track_switch_gen = self.track_switch_gen.wrapping_add(1);
         self.fallback_in_flight = false;
         self.playback_error = None;
@@ -1089,6 +1092,25 @@ impl PlayerController {
                 }
                 if new_st.hardware_acceleration != self.last_hwdec {
                     self.set_hwdec(new_st.hardware_acceleration);
+                }
+                if new_st.codec_pref != self.last_codec_pref {
+                    self.last_codec_pref = new_st.codec_pref.clone();
+                    self.fallback_codec_override = None;
+                    if !self.offline_mode
+                        && queue.active.as_ref().and_then(|a| a.stream.as_ref()).is_some()
+                    {
+                        self.track_switch_gen = self.track_switch_gen.wrapping_add(1);
+                        self.fallback_in_flight = false;
+                        self.playback_error = None;
+                        let pos = if self.is_live(queue) {
+                            None
+                        } else {
+                            Some(self.current_time())
+                        };
+                        let paused = self.snap.paused;
+                        let next_settings = new_st.clone();
+                        self.load_online_media_with_pos(svc, queue, &next_settings, pos, paused);
+                    }
                 }
             }
             Some(AppEvent::Custom(any)) if any.is::<PlayerInternalEvent>() => {
@@ -1869,7 +1891,7 @@ impl PlayerController {
                             .iter()
                             .copied()
                             .find(|&h| h <= settings.default_quality)
-                            .or_else(|| q_opts.first().copied())
+                            .or_else(|| q_opts.last().copied())
                             .unwrap_or(settings.default_quality)
                     };
                     let init_audio =
@@ -1901,7 +1923,7 @@ impl PlayerController {
                         .iter()
                         .copied()
                         .find(|&h| h <= self.selected_quality)
-                        .or_else(|| q_opts.first().copied())
+                        .or_else(|| q_opts.last().copied())
                         .unwrap_or(self.selected_quality);
                 }
 
@@ -1994,7 +2016,7 @@ impl PlayerController {
                         .iter()
                         .copied()
                         .find(|&h| h <= self.selected_quality)
-                        .or_else(|| q_opts.first().copied())
+                        .or_else(|| q_opts.last().copied())
                         .unwrap_or(self.selected_quality);
                 }
                 if let Some(ref lang) = self.selected_audio
@@ -3259,7 +3281,14 @@ fn is_media_decode_error(msg: &str) -> bool {
 
 fn stream_has_h264_option(stream: &StreamInfo, skip_hls: bool) -> bool {
     if !skip_hls && stream.hls_url.is_some() {
-        return true;
+        if let Some((_, ref manifest)) = stream.hls_master_manifest {
+            let lower = manifest.to_ascii_lowercase();
+            return lower.contains("avc1") || lower.contains("avc3");
+        }
+        return stream.video.iter().any(|f| {
+            let c = f.codecs.to_ascii_lowercase();
+            c.contains("avc1") || c.contains("avc3")
+        });
     }
     stream.video.iter().chain(stream.muxed.iter()).any(|f| {
         if f.url.is_empty() {
@@ -3450,7 +3479,7 @@ fn resolve_online_playback(
         if !skip_hls && let Some(hls) = &stream.hls_url {
             let audio_pick = hls_audio_choice(stream, audio, st.original_audio, &st.language);
             return Some(OnlinePlaybackTarget {
-                video_url: proxy.register_hls_with_options_and_manifest(
+                video_url: proxy.register_hls_with_full_options(
                     hls,
                     q,
                     audio_pick.as_deref(),
@@ -3458,6 +3487,11 @@ fn resolve_online_playback(
                     true,
                     ua,
                     stream.hls_master_manifest.clone(),
+                    yt_proxy::HlsRewriteOptions {
+                        pin_single: true,
+                        allow_hevc: true,
+                        strict_codec: codec_override.is_some(),
+                    },
                 ),
                 audio_url: None,
                 mode_label: "Audio Only (HLS)",
@@ -3470,7 +3504,7 @@ fn resolve_online_playback(
     if !skip_hls && let Some(hls) = &stream.hls_url {
         let audio_pick = hls_audio_choice(stream, audio, st.original_audio, &st.language);
         return Some(OnlinePlaybackTarget {
-            video_url: proxy.register_hls_with_options_and_manifest(
+            video_url: proxy.register_hls_with_full_options(
                 hls,
                 q,
                 audio_pick.as_deref(),
@@ -3478,6 +3512,11 @@ fn resolve_online_playback(
                 false,
                 ua,
                 stream.hls_master_manifest.clone(),
+                yt_proxy::HlsRewriteOptions {
+                    pin_single: true,
+                    allow_hevc: true,
+                    strict_codec: codec_override.is_some(),
+                },
             ),
             audio_url: None,
             mode_label: "HLS",
@@ -3490,7 +3529,29 @@ fn resolve_online_playback(
         });
     }
 
-    let (v_opt, a_opt) = pick_formats(stream, &prefs);
+    let (v_opt, a_opt) = if codec_override == Some("h264") {
+        let h264_videos: Vec<_> = stream
+            .video
+            .iter()
+            .filter(|f| {
+                let c = f.codecs.to_ascii_lowercase();
+                c.contains("avc1") || c.contains("avc3") || c.is_empty()
+            })
+            .cloned()
+            .collect();
+        if !h264_videos.is_empty() {
+            let mut filtered = stream.clone();
+            filtered.video = h264_videos;
+            let (v, a) = pick_formats(&filtered, &prefs);
+            let v_orig = v.and_then(|vf| stream.video.iter().find(|f| f.url == vf.url));
+            let a_orig = a.and_then(|af| stream.audio.iter().find(|f| f.url == af.url));
+            (v_orig, a_orig)
+        } else {
+            pick_formats(stream, &prefs)
+        }
+    } else {
+        pick_formats(stream, &prefs)
+    };
     let muxed_max_h = stream
         .muxed
         .iter()
@@ -3502,7 +3563,7 @@ fn resolve_online_playback(
     let a_usable = a_opt.filter(|f| !f.url.is_empty());
     let prefer_dash = v_usable.is_some()
         && a_usable.is_some()
-        && (stream.muxed.is_empty() || q == 0 || fmt_class(v_usable.unwrap()) > muxed_max_h);
+        && (stream.muxed.is_empty() || q == 0 || fmt_class(v_usable.unwrap()) >= muxed_max_h);
 
     if prefer_dash && let (Some(v), Some(a)) = (v_usable, a_usable) {
         return Some(OnlinePlaybackTarget {

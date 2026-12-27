@@ -224,13 +224,10 @@ impl GlBackend {
             return false;
         }
 
-        let (target_w, target_h) = compute_target_fbo_size(
-            rect,
-            ui.ctx().pixels_per_point(),
-            native_video_size,
-            3840,
-            2160,
-        );
+        let (paint_rect, phys_w, phys_h) =
+            snap_rect_to_physical_pixels(rect, ui.ctx().pixels_per_point());
+        let (target_w, target_h) =
+            compute_target_fbo_size(phys_w, phys_h, native_video_size, 7680, 4320);
 
         let tex_id = {
             let mut inner = self.inner.lock();
@@ -251,7 +248,7 @@ impl GlBackend {
 
         let inner_arc = Arc::clone(&self.inner);
         let callback = egui::PaintCallback {
-            rect,
+            rect: paint_rect,
             callback: Arc::new(egui_glow::CallbackFn::new(move |_info, painter| {
                 render_gl_frame(&inner_arc, painter, target_w, target_h);
             })),
@@ -263,7 +260,7 @@ impl GlBackend {
         let uv = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
         let rounding = egui::CornerRadius::same(corner_radius.clamp(0.0, 255.0).round() as u8);
         ui.painter().add(
-            egui::epaint::RectShape::filled(rect, rounding, egui::Color32::WHITE)
+            egui::epaint::RectShape::filled(paint_rect, rounding, egui::Color32::WHITE)
                 .with_texture(tex_id, uv),
         );
 
@@ -410,15 +407,32 @@ fn create_fbo_and_texture(
     }
 }
 
+fn snap_rect_to_physical_pixels(rect: egui::Rect, ppp: f32) -> (egui::Rect, i32, i32) {
+    let safe_ppp = if ppp.is_finite() && ppp > 0.0 {
+        ppp
+    } else {
+        1.0
+    };
+    let min_x = (rect.min.x * safe_ppp).round();
+    let min_y = (rect.min.y * safe_ppp).round();
+    let max_x = (rect.max.x * safe_ppp).round().max(min_x + 1.0);
+    let max_y = (rect.max.y * safe_ppp).round().max(min_y + 1.0);
+    let snapped = egui::Rect::from_min_max(
+        egui::pos2(min_x / safe_ppp, min_y / safe_ppp),
+        egui::pos2(max_x / safe_ppp, max_y / safe_ppp),
+    );
+    (snapped, (max_x - min_x) as i32, (max_y - min_y) as i32)
+}
+
 fn compute_target_fbo_size(
-    rect: egui::Rect,
-    ppp: f32,
+    phys_w: i32,
+    phys_h: i32,
     native_video_size: (i64, i64),
     max_w: i32,
     max_h: i32,
 ) -> (i32, i32) {
-    let mut raw_w = (rect.width() * ppp).round().max(16.0);
-    let mut raw_h = (rect.height() * ppp).round().max(16.0);
+    let mut raw_w = (phys_w as f32).max(16.0);
+    let mut raw_h = (phys_h as f32).max(16.0);
     let (native_w, native_h) = native_video_size;
     if native_w > 0 && native_h > 0 {
         let fit_scale = (raw_w / native_w as f32).min(raw_h / native_h as f32);
@@ -745,12 +759,14 @@ impl SwBackend {
             return false;
         }
 
+        let (paint_rect, phys_w, phys_h) =
+            snap_rect_to_physical_pixels(rect, ui.ctx().pixels_per_point());
         let (tw, th) = compute_target_fbo_size(
-            rect,
-            ui.ctx().pixels_per_point(),
+            phys_w,
+            phys_h,
             native_video_size,
-            1920,
-            1080,
+            3840,
+            2160,
         );
         let target_w = tw as usize;
         let target_h = th as usize;
@@ -854,7 +870,7 @@ impl SwBackend {
             let uv = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
             let rounding = egui::CornerRadius::same(corner_radius.clamp(0.0, 255.0).round() as u8);
             ui.painter().add(
-                egui::epaint::RectShape::filled(rect, rounding, egui::Color32::WHITE)
+                egui::epaint::RectShape::filled(paint_rect, rounding, egui::Color32::WHITE)
                     .with_texture(handle.id(), uv),
             );
             return true;
@@ -1078,5 +1094,36 @@ impl Drop for MpvSurface {
             SurfaceBackend::Software(sw_backend) => sw_backend.shutdown(),
             SurfaceBackend::Disposed => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn snap_rect_aligns_to_physical_pixels_for_fractional_dpi() {
+        for ppp in [1.25_f32, 1.5, 1.75] {
+            let rect = egui::Rect::from_min_max(egui::pos2(13.3, 27.7), egui::pos2(853.9, 500.2));
+            let (snapped, phys_w, phys_h) = snap_rect_to_physical_pixels(rect, ppp);
+            assert!(phys_w >= 1 && phys_h >= 1);
+            assert!((snapped.min.x * ppp - (snapped.min.x * ppp).round()).abs() < 1e-4);
+            assert!((snapped.min.y * ppp - (snapped.min.y * ppp).round()).abs() < 1e-4);
+            assert!((snapped.max.x * ppp - (snapped.max.x * ppp).round()).abs() < 1e-4);
+            assert!((snapped.max.y * ppp - (snapped.max.y * ppp).round()).abs() < 1e-4);
+            assert!(((snapped.width() * ppp) - phys_w as f32).abs() < 1e-3);
+            assert!(((snapped.height() * ppp) - phys_h as f32).abs() < 1e-3);
+        }
+    }
+
+    #[test]
+    fn compute_target_fbo_size_respects_native_and_max_caps() {
+        assert_eq!(compute_target_fbo_size(1280, 720, (0, 0), 7680, 4320), (1280, 720));
+        assert_eq!(compute_target_fbo_size(1920, 1080, (640, 360), 7680, 4320), (640, 360));
+        assert_eq!(compute_target_fbo_size(1920, 1080, (3840, 2160), 7680, 4320), (1920, 1080));
+        assert_eq!(compute_target_fbo_size(3840, 2160, (3840, 2160), 3840, 2160), (3840, 2160));
+        assert_eq!(compute_target_fbo_size(7680, 4320, (7680, 4320), 7680, 4320), (7680, 4320));
+        assert_eq!(compute_target_fbo_size(7680, 4320, (7680, 4320), 3840, 2160), (3840, 2160));
+        assert_eq!(compute_target_fbo_size(4, 4, (0, 0), 3840, 2160), (16, 16));
     }
 }

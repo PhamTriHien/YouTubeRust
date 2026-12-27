@@ -794,7 +794,7 @@ fn paint_cover_image(
     rounding: CornerRadius,
     tint: Color32,
 ) {
-    let max_w = (rect.width() * ctx.pixels_per_point()).round().clamp(320.0, 640.0) as u32;
+    let max_w = (rect.width() * ctx.pixels_per_point()).round().clamp(320.0, 1280.0) as u32;
     if let Some(tex) = images.get_or_load(ctx, url, max_w) {
         painter.add(RectShape::filled(rect, rounding, tint).with_texture(tex, full_uv()));
     }

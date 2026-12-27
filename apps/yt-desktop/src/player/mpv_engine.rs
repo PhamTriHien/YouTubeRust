@@ -142,26 +142,27 @@ impl MpvEngine {
             ("gpu-api", "opengl"),
             #[cfg(target_os = "windows")]
             ("gpu-hwdec-interop", "no"),
-            ("gpu-dumb-mode", "yes"),
-            ("fbo-format", "rgba8"),
-            ("scale", "bilinear"),
+            ("gpu-dumb-mode", "no"),
+            ("scale", "spline36"),
             ("cscale", "bilinear"),
-            ("dscale", "bilinear"),
-            ("dither", "no"),
+            ("dscale", "mitchell"),
             ("deband", "no"),
-            ("correct-downscaling", "no"),
+            ("correct-downscaling", "yes"),
+            ("linear-downscaling", "yes"),
+            ("dither-depth", "auto"),
             ("sigmoid-upscaling", "no"),
             ("icc-profile-auto", "no"),
             ("gpu-shader-cache", "no"),
+            ("hls-bitrate", "max"),
             ("hwdec", hwdec),
             ("hwdec-codecs", if hardware_acceleration { "all" } else { "none" }),
-            ("vd-lavc-threads", "2"),
+            ("vd-lavc-threads", "4"),
             ("cache", "yes"),
-            ("demuxer-max-bytes", "6MiB"),
-            ("demuxer-max-back-bytes", "1MiB"),
-            ("demuxer-readahead-secs", "6"),
+            ("demuxer-max-bytes", "16MiB"),
+            ("demuxer-max-back-bytes", "2MiB"),
+            ("demuxer-readahead-secs", "8"),
             ("demuxer-donate-buffer", "no"),
-            ("cache-secs", "6"),
+            ("cache-secs", "8"),
             ("audio-buffer", "0.2"),
             ("demuxer-lavf-o", "allowed_extensions=ALL"),
             ("ytdl", "no"),
@@ -215,8 +216,8 @@ impl MpvEngine {
             (PROP_VOLUME, "volume", MPV_FORMAT_DOUBLE),
             (PROP_MUTE, "mute", MPV_FORMAT_FLAG),
             (PROP_SPEED, "speed", MPV_FORMAT_DOUBLE),
-            (PROP_VIDEO_W, "video-params/w", MPV_FORMAT_INT64),
-            (PROP_VIDEO_H, "video-params/h", MPV_FORMAT_INT64),
+            (PROP_VIDEO_W, "video-out-params/dw", MPV_FORMAT_INT64),
+            (PROP_VIDEO_H, "video-out-params/dh", MPV_FORMAT_INT64),
             (PROP_VIDEO_CODEC, "video-codec", MPV_FORMAT_STRING),
             (PROP_AUDIO_CODEC, "audio-codec-name", MPV_FORMAT_STRING),
             (PROP_SUB_TEXT, "sub-text", MPV_FORMAT_STRING),
@@ -566,6 +567,8 @@ fn execute_cmd(
                 snap.seeking = false;
                 snap.file_loaded = false;
                 snap.eof_reached = false;
+                snap.video_w = 0;
+                snap.video_h = 0;
                 snap.subtitle_text.clear();
             });
             egui_ctx.request_repaint();
@@ -618,6 +621,8 @@ fn execute_load_media(
         snap.eof_reached = false;
         snap.seeking = false;
         snap.file_loaded = false;
+        snap.video_w = 0;
+        snap.video_h = 0;
         snap.subtitle_text.clear();
         snap.last_error = None;
         snap.last_error_is_decode = false;
